@@ -1,0 +1,773 @@
+/**
+ * @file tests/wxtConfigHelpers.test.ts
+ * 文件职责：验证从 wxt.config.ts 拆出的清单、Vite/Rolldown 优化与产物资源辅助模块的行为等价性与重导出完整性。
+ * 主要内容：覆盖 Safari/Firefox/Chrome 清单片段、ONNX 变体、非字符转义、Chrome ZIP 校验、体积预算精确值与所有 wxt.config.ts 重导出标识。
+ * 模块边界：纯构建配置辅助模块单测，不启动完整 WXT/Vite 扩展打包流程。
+ */
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import JSZip from 'jszip';
+import {build as viteBuild, type Plugin} from 'vite';
+import {afterEach, describe, expect, it} from 'vitest';
+import * as wxtConfig from '@/wxt.config';
+import * as manifestHelpers from '@/scripts/testing/wxt-manifest-helpers';
+import * as viteHelpers from '@/scripts/testing/wxt-vite-helpers';
+import * as assetHelpers from '@/scripts/testing/wxt-asset-helpers';
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+}
+
+afterEach(() => {
+    while (tempDirs.length > 0) {
+        rmSync(tempDirs.pop()!, {recursive: true, force: true});
+    }
+});
+
+describe('wxt.config extracted helpers', () => {
+    it('wxt.config.ts 保持全部历史导出并与拆分模块引用一致', () => {
+        expect(wxtConfig.resolveOnnxWasmVariant).toBe(manifestHelpers.resolveOnnxWasmVariant);
+        expect(wxtConfig.createSafariBackgroundPage).toBe(manifestHelpers.createSafariBackgroundPage);
+        expect(wxtConfig.configureSafariBackgroundPage).toBe(manifestHelpers.configureSafariBackgroundPage);
+        expect(wxtConfig.configureSafariManifest).toBe(manifestHelpers.configureSafariManifest);
+        expect(wxtConfig.configureStableContentUiResources).toBe(manifestHelpers.configureStableContentUiResources);
+        expect(wxtConfig.assertNoSafariDisallowedOutputAssets).toBe(assetHelpers.assertNoSafariDisallowedOutputAssets);
+        expect(wxtConfig.finalizeExtensionZip).toBe(assetHelpers.finalizeExtensionZip);
+        expect(wxtConfig.isFastZipEnabled).toBe(assetHelpers.isFastZipEnabled);
+        expect(wxtConfig.pruneSafariDisallowedPublicAssets).toBe(assetHelpers.pruneSafariDisallowedPublicAssets);
+        expect(wxtConfig.safariAboutImagesStubBuildPlugin).toBe(assetHelpers.safariAboutImagesStubBuildPlugin);
+        expect(wxtConfig.aiSdkGatewayStubBuildPlugin).toBe(viteHelpers.aiSdkGatewayStubBuildPlugin);
+        expect(wxtConfig.remoteConfigStorageBuildPlugin).toBe(viteHelpers.remoteConfigStorageBuildPlugin);
+        expect(wxtConfig.extendRemoteConfigBuildConfig).toBe(viteHelpers.extendRemoteConfigBuildConfig);
+        expect(wxtConfig.subframePageContextBuildPlugin).toBe(viteHelpers.subframePageContextBuildPlugin);
+        expect(wxtConfig.extendSubframePageContextBuildConfig).toBe(viteHelpers.extendSubframePageContextBuildConfig);
+        expect(wxtConfig.subframeSiteCatalogBuildPlugin).toBe(viteHelpers.subframeSiteCatalogBuildPlugin);
+        expect(wxtConfig.extendSubframeSiteCatalogBuildConfig).toBe(viteHelpers.extendSubframeSiteCatalogBuildConfig);
+        expect(wxtConfig.subframeSiteRulesBuildPlugin).toBe(viteHelpers.subframeSiteRulesBuildPlugin);
+        expect(wxtConfig.extendSubframeSiteRulesBuildConfig).toBe(viteHelpers.extendSubframeSiteRulesBuildConfig);
+        expect(wxtConfig.extendScopedChineseCatalogBuildConfig).toBe(viteHelpers.extendScopedChineseCatalogBuildConfig);
+        expect(wxtConfig.pruneEntrypointVitePlugins).toBe(viteHelpers.pruneEntrypointVitePlugins);
+        expect(wxtConfig.configureContentScriptVuePlugin).toBe(viteHelpers.configureContentScriptVuePlugin);
+        expect(wxtConfig.attachRolldownTransformFilters).toBe(viteHelpers.attachRolldownTransformFilters);
+        expect(wxtConfig.groupModuleWorkers).toBe(viteHelpers.groupModuleWorkers);
+        expect(wxtConfig.groupContentScriptRuntimes).toBe(viteHelpers.groupContentScriptRuntimes);
+        expect(wxtConfig.sharedContentScriptBuildPlugin).toBe(viteHelpers.sharedContentScriptBuildPlugin);
+        expect(wxtConfig.configureSharedContentScriptBuild).toBe(viteHelpers.configureSharedContentScriptBuild);
+        expect(wxtConfig.configureExtensionUiChunks).toBe(viteHelpers.configureExtensionUiChunks);
+        expect(typeof wxtConfig.createExtensionManifest).toBe('function');
+    });
+
+    it('清单片段辅助函数按目标浏览器生成精确字段', () => {
+        expect(manifestHelpers.resolveOnnxWasmVariant('chrome')).toBe('jspi');
+        expect(manifestHelpers.resolveOnnxWasmVariant('edge')).toBe('jspi');
+        expect(manifestHelpers.resolveOnnxWasmVariant('firefox')).toBe('asyncify');
+        expect(manifestHelpers.resolveOnnxWasmVariant('safari')).toBe('asyncify');
+        expect(manifestHelpers.resolveOnnxWasmVariant('thunderbird')).toBe('asyncify');
+
+        expect(manifestHelpers.createChromiumManifest({browser: 'chrome'})).toEqual({minimum_chrome_version: '137'});
+        expect(manifestHelpers.createChromiumManifest({browser: 'edge'})).toEqual({minimum_chrome_version: '137'});
+        expect(manifestHelpers.createChromiumManifest({browser: 'firefox'})).toEqual({});
+        expect(manifestHelpers.createChromiumManifest({browser: 'safari'})).toEqual({});
+
+        expect(manifestHelpers.createSafariBackgroundPage({browser: 'chrome', manifestVersion: 3})).toEqual([]);
+        const safariPages = manifestHelpers.createSafariBackgroundPage({browser: 'safari', manifestVersion: 2});
+        expect(safariPages).toHaveLength(1);
+        expect(safariPages[0]!.relativeDest).toBe('safari-background.html');
+        expect(safariPages[0]!.contents).toContain('<meta charset="utf-8">');
+
+        const safariManifest = {background: {persistent: false, scripts: ['background.js']}} as {
+            background?: {scripts?: string[]; persistent?: boolean; page?: string; service_worker?: string};
+        };
+        manifestHelpers.configureSafariBackgroundPage({browser: 'safari', manifestVersion: 2}, safariManifest);
+        expect(safariManifest.background).toEqual({persistent: false, page: 'safari-background.html'});
+
+        const chromeDrive = manifestHelpers.createGoogleDriveManifest({browser: 'chrome'}, {
+            WXT_GOOGLE_CLIENT_ID: 'custom-client-id',
+            WXT_EXTENSION_KEY: 'custom-key',
+        }) as {oauth2?: {client_id: string}; key?: string};
+        expect(chromeDrive.oauth2?.client_id).toBe('custom-client-id');
+        expect(chromeDrive.key).toBe('custom-key');
+        expect(manifestHelpers.createGoogleDriveManifest({browser: 'firefox'})).toEqual({});
+        expect(manifestHelpers.resolveGoogleDriveWebClientId({WXT_GOOGLE_WEB_CLIENT_ID: '  custom-web-client  '})).toBe('custom-web-client');
+        expect(manifestHelpers.resolveGoogleDriveWebClientId({})).toBe('');
+        expect(manifestHelpers.resolveOneDriveClientId({WXT_ONEDRIVE_CLIENT_ID: '  onedrive-client-id  '})).toBe('onedrive-client-id');
+        expect(manifestHelpers.resolveOneDriveClientId({})).toBe('');
+        expect(manifestHelpers.resolveDropboxAppKey({WXT_DROPBOX_APP_KEY: '  dropbox-app-key  '})).toBe('dropbox-app-key');
+        expect(manifestHelpers.resolveDropboxAppKey({})).toBe('');
+
+        const firefox = manifestHelpers.createFirefoxManifest({browser: 'firefox'}) as {
+            optional_permissions?: string[];
+            browser_specific_settings?: {gecko?: {strict_min_version?: string}};
+        };
+        expect(firefox.optional_permissions).toEqual(['downloads']);
+        expect(firefox.browser_specific_settings?.gecko?.strict_min_version).toBe('140.0');
+
+        const safari = manifestHelpers.createSafariManifest({browser: 'safari', manifestVersion: 2}) as {
+            commands?: Record<string, {description: string}>;
+            optional_permissions?: string[];
+            browser_specific_settings?: {safari?: {strict_min_version?: string}};
+        };
+        expect(safari.browser_specific_settings?.safari?.strict_min_version).toBe('26.0');
+        expect(safari.commands).toEqual({
+            _execute_browser_action: {description: '__MSG_commandOpenPopup__'},
+            'toggle-page-translation': {description: '__MSG_commandTogglePageTranslation__'},
+        });
+        expect(Array.isArray(safari.optional_permissions)).toBe(true);
+        expect(safari.optional_permissions!.length).toBeGreaterThan(0);
+        expect(manifestHelpers.SAFARI_HOST_PERMISSIONS).toEqual(['<all_urls>']);
+
+        const safariPost = {
+            options_ui: {page: 'options.html', open_in_tab: true},
+            browser_action: {default_popup: 'popup.html', default_title: '__MSG_extensionToolbarTitle__'},
+            content_scripts: [
+                {matches: ['https://*.mail.163.com/*'], all_frames: true, match_about_blank: true, js: ['content-scripts/neteaseMailFrame.js']},
+                {matches: ['<all_urls>'], world: 'MAIN', js: ['content-scripts/shadowBridge.js']},
+            ],
+        };
+        manifestHelpers.configureSafariManifest({browser: 'safari', manifestVersion: 2}, safariPost);
+        expect(safariPost.options_ui).toEqual({page: 'options.html'});
+        expect(safariPost.browser_action).toMatchObject({
+            default_popup: 'popup.html',
+            default_icon: {'16': 'icon/16.png', '32': 'icon/32.png', '48': 'icon/48.png', '64': 'icon/64.png', '128': 'icon/128.png'},
+        });
+        expect(safariPost.content_scripts[0]).not.toHaveProperty('match_about_blank');
+        expect(safariPost.content_scripts[1]).toHaveProperty('world', 'MAIN');
+
+        const nonSafariPost = {options_ui: {page: 'options.html', open_in_tab: true}, content_scripts: [{match_about_blank: true}]};
+        manifestHelpers.configureSafariManifest({browser: 'firefox', manifestVersion: 2}, nonSafariPost);
+        expect(nonSafariPost.options_ui).toEqual({page: 'options.html', open_in_tab: true});
+        expect(nonSafariPost.content_scripts[0]).toHaveProperty('match_about_blank', true);
+
+        const chromeResources = manifestHelpers.createExtensionWebAccessibleResources({browser: 'chrome'}) as Array<{resources: string[]; matches: string[]; use_dynamic_url?: boolean}>;
+        const edgeResources = manifestHelpers.createExtensionWebAccessibleResources({browser: 'edge'}) as Array<{resources: string[]; matches: string[]; use_dynamic_url?: boolean}>;
+        const safariResources = manifestHelpers.createExtensionWebAccessibleResources({browser: 'safari'}) as Array<{resources: string[]; matches: string[]; use_dynamic_url?: boolean}>;
+        const firefoxResources = manifestHelpers.createExtensionWebAccessibleResources({browser: 'firefox'}) as Array<{resources: string[]; matches: string[]; use_dynamic_url?: boolean}>;
+        expect(chromeResources[2]!.use_dynamic_url).toBe(true);
+        expect(safariResources[2]!.use_dynamic_url).toBeUndefined();
+        expect(chromeResources[3]).toEqual({resources: ['content-scripts/chunks/*.js'], matches: ['<all_urls>'], use_dynamic_url: false});
+        expect(edgeResources[3]).toEqual({resources: ['content-scripts/chunks/*.js'], matches: ['<all_urls>'], use_dynamic_url: false});
+        expect(safariResources[3]).toEqual({resources: ['content-scripts/chunks/*.js'], matches: ['<all_urls>']});
+        expect(firefoxResources[3]).toEqual({resources: ['content-scripts/chunks/*.js'], matches: ['<all_urls>']});
+    });
+
+    it('escapeExtensionNoncharacters 仅转义 chunk 中的 U+FFFE 与 U+FFFF', () => {
+        const plugin = assetHelpers.escapeExtensionNoncharacters();
+        expect(plugin.name).toBe('escape-extension-noncharacters');
+        const bundle: Record<string, {type: string; code?: string}> = {
+            'bg.js': {type: 'chunk', code: 'const a = "\uFFFE\uFFFF";'},
+            'clean.js': {type: 'chunk', code: 'const b = "hello";'},
+            'style.css': {type: 'asset', code: '\uFFFF'},
+        };
+        plugin.generateBundle({}, bundle);
+        expect(bundle['bg.js']!.code).toBe('const a = "\\uFFFE\\uFFFF";');
+        expect(bundle['clean.js']!.code).toBe('const b = "hello";');
+        expect(bundle['style.css']!.code).toBe('\uFFFF');
+    });
+
+    it('resolveExtensionBuildBudget 与拆分前生产/开发各平台字节上限严格一致', () => {
+        expect(assetHelpers.resolveExtensionBuildBudget('chrome', true, false)).toBe(70_000_000);
+        expect(assetHelpers.resolveExtensionBuildBudget('chrome', true, true)).toBe(170_000_000);
+        expect(assetHelpers.resolveExtensionBuildBudget('chrome', false)).toBe(50_844_250);
+        expect(assetHelpers.resolveExtensionBuildBudget('edge', false)).toBe(50_839_250);
+        expect(assetHelpers.resolveExtensionBuildBudget('firefox', false)).toBe(59_899_250);
+        expect(assetHelpers.resolveExtensionBuildBudget('safari', false)).toBe(59_905_250);
+    });
+
+    it('pruneSafariDisallowedPublicAssets 仅在 Safari 构建中剔除赞赏二维码 misc/approve.jpg，保留其他平台', () => {
+        const safariFiles = [
+            {relativeDest: 'icon/128.png'},
+            {relativeDest: 'misc/approve.jpg'},
+            {relativeDest: 'misc\\approve.jpg'},
+            {relativeDest: '/misc/approve.jpg'},
+            {relativeDest: 'misc/other.png'},
+        ];
+        assetHelpers.pruneSafariDisallowedPublicAssets('safari', safariFiles);
+        expect(safariFiles.map(file => file.relativeDest)).toEqual(['icon/128.png', 'misc/other.png']);
+
+        for (const browser of ['chrome', 'edge', 'firefox']) {
+            const otherFiles = [
+                {relativeDest: 'icon/128.png'},
+                {relativeDest: 'misc/approve.jpg'},
+            ];
+            assetHelpers.pruneSafariDisallowedPublicAssets(browser, otherFiles);
+            expect(otherFiles.map(file => file.relativeDest)).toEqual(['icon/128.png', 'misc/approve.jpg']);
+        }
+    });
+
+    it('safariAboutImagesStubBuildPlugin 与 assertNoSafariDisallowedOutputAssets 阻止赞赏与微信二维码进入 Safari 产物', () => {
+        const stubPlugin = assetHelpers.safariAboutImagesStubBuildPlugin();
+        expect(stubPlugin.name).toBe('fluentread-safari-about-images-stub');
+        const resolvedRel = stubPlugin.resolveId('./aboutImages', '/repo/src/app/options/OptionsApp.vue?vue&type=script');
+        expect(resolvedRel).toBe('\0fluentread-safari-about-images-stub');
+        expect(stubPlugin.resolveId('@/src/app/options/aboutImages')).toBe('\0fluentread-safari-about-images-stub');
+        expect(stubPlugin.resolveId('./aboutImages', '/repo/src/app/popup/PopupApp.vue')).toBeNull();
+        expect(stubPlugin.resolveId('./other', '/repo/src/app/options/OptionsApp.vue')).toBeNull();
+        const stubCode = stubPlugin.load(resolvedRel!);
+        expect(stubCode).toContain('export function getSupportImageUrl() { return ""; }');
+        expect(stubCode).toContain('export function getContactImageUrl() { return ""; }');
+        expect(stubPlugin.load('\0other')).toBeNull();
+
+        const cleanDir = createTempDir('fluentread-safari-clean-');
+        mkdirSync(join(cleanDir, 'assets'), {recursive: true});
+        writeFileSync(join(cleanDir, 'assets', 'icon.png'), 'ok');
+        expect(() => assetHelpers.assertNoSafariDisallowedOutputAssets('safari', cleanDir)).not.toThrow();
+
+        const leakedContactDir = createTempDir('fluentread-safari-contact-');
+        mkdirSync(join(leakedContactDir, 'assets'), {recursive: true});
+        writeFileSync(join(leakedContactDir, 'assets', 'wechat-contact-4zAM1Vue.jpg'), 'qr');
+        expect(() => assetHelpers.assertNoSafariDisallowedOutputAssets('safari', leakedContactDir))
+            .toThrow(/wechat-contact-4zAM1Vue\.jpg/u);
+        // 非 Safari 平台允许保留联系与赞赏二维码
+        expect(() => assetHelpers.assertNoSafariDisallowedOutputAssets('chrome', leakedContactDir)).not.toThrow();
+
+        const leakedApproveDir = createTempDir('fluentread-safari-approve-');
+        mkdirSync(join(leakedApproveDir, 'misc'), {recursive: true});
+        writeFileSync(join(leakedApproveDir, 'misc', 'approve.jpg'), 'qr');
+        expect(() => assetHelpers.assertNoSafariDisallowedOutputAssets('safari', leakedApproveDir))
+            .toThrow(/misc\/approve\.jpg/u);
+    });
+
+    it('finalizeExtensionZip 验证 Chrome ZIP 固定身份并清理旧 store 包', async () => {
+        const dir = createTempDir('fluentread-zip-finalize-');
+        const zipPath = join(dir, 'fluent-read-0.0.42-chrome.zip');
+        const oldStoreZip = join(dir, 'fluent-read-0.0.42-chrome-store.zip');
+
+        const validZip = new JSZip();
+        validZip.file('manifest.json', JSON.stringify({name: 'FluentRead', key: 'MIIBIjANBgkqh'}));
+        writeFileSync(zipPath, await validZip.generateAsync({type: 'nodebuffer'}));
+        writeFileSync(oldStoreZip, 'legacy-store-package');
+
+        await assetHelpers.finalizeExtensionZip('chrome', zipPath);
+        expect(existsSync(oldStoreZip)).toBe(false);
+
+        // 非 Chrome 浏览器直接跳过
+        await expect(assetHelpers.finalizeExtensionZip('firefox', join(dir, 'missing.zip'))).resolves.toBeUndefined();
+
+        // 缺少 key 的 Chrome ZIP 必须拒绝
+        const noKeyZip = new JSZip();
+        noKeyZip.file('manifest.json', JSON.stringify({name: 'FluentRead'}));
+        const badZipPath = join(dir, 'bad.zip');
+        writeFileSync(badZipPath, await noKeyZip.generateAsync({type: 'nodebuffer'}));
+        await expect(assetHelpers.finalizeExtensionZip('chrome', badZipPath)).rejects.toThrow(/key/u);
+    });
+
+    it('Vite/Rolldown 辅助插件按入口组正确路由、裁剪、挂接过滤器与拆分扩展 UI 块', () => {
+        const remoteConfig: {plugins?: unknown[]} = {plugins: []};
+        viteHelpers.extendRemoteConfigBuildConfig([{type: 'popup'}], remoteConfig);
+        expect(remoteConfig.plugins).toHaveLength(1);
+
+        const namelessContentRemote: {plugins?: unknown[]} = {plugins: []};
+        viteHelpers.extendRemoteConfigBuildConfig([{type: 'content-script'}], namelessContentRemote);
+        expect(namelessContentRemote.plugins).toHaveLength(1);
+
+        const contentRemote: {plugins?: unknown[]} = {plugins: []};
+        viteHelpers.extendRemoteConfigBuildConfig([{type: 'content-script', name: 'content'}], contentRemote);
+        expect(contentRemote.plugins).toHaveLength(1);
+
+        const mixedConfig: {plugins?: unknown[]} = {plugins: []};
+        viteHelpers.extendRemoteConfigBuildConfig([{type: 'background'}], mixedConfig);
+        expect(mixedConfig.plugins).toHaveLength(0);
+
+        for (const name of ['bilibiliCaptionBridge', 'shadowBridge', 'xVideoBridge', 'youtubeBridge', 'youtubeEmbedBridge', 'videoPcmWorklet']) {
+            const type = name === 'videoPcmWorklet' ? 'unlisted-script' : 'content-script';
+            const bridgeRemote: {plugins?: unknown[]} = {plugins: []};
+            viteHelpers.extendRemoteConfigBuildConfig([{type, name}], bridgeRemote);
+            expect(bridgeRemote.plugins).toEqual([]);
+
+            const bridgeCatalog: {plugins?: unknown[]} = {plugins: []};
+            viteHelpers.extendScopedChineseCatalogBuildConfig([{type, name}], bridgeCatalog);
+            expect(bridgeCatalog.plugins).toEqual([]);
+        }
+
+        const pluginList = {
+            plugins: [
+                {name: 'vite:vue'},
+                {name: 'fluentread-shared-onnx'},
+                {name: 'fluentread-defuddle-entity-decoder', transform: () => null},
+                {name: 'keep-me'},
+            ],
+        };
+        viteHelpers.pruneEntrypointVitePlugins([{type: 'background', name: 'background'}], pluginList);
+        expect(pluginList.plugins.map(p => (p as {name: string}).name)).toEqual(['fluentread-shared-onnx', 'keep-me']);
+
+        const bridgePlugins = {
+            plugins: [
+                {name: 'vite:vue'},
+                {name: 'fluentread-deferred-franc-models'},
+                {name: 'fluentread-extension-csp-vendor'},
+                {name: 'escape-extension-noncharacters'},
+            ],
+        };
+        viteHelpers.pruneEntrypointVitePlugins([{type: 'content-script', name: 'youtubeBridge'}], bridgePlugins);
+        expect(bridgePlugins.plugins.map(p => (p as {name: string}).name)).toEqual(['escape-extension-noncharacters']);
+
+        const filterTarget = {
+            plugins: [
+                {name: 'fluentread-defuddle-entity-decoder', transform: (code: string) => code},
+                {name: 'fluentread-extension-csp-vendor', transform: (code: string) => code},
+            ],
+        };
+        viteHelpers.attachRolldownTransformFilters(filterTarget);
+        const transformedDefuddle = filterTarget.plugins[0] as unknown as {transform: {filter: {id: RegExp}; handler: unknown}};
+        expect(transformedDefuddle.transform.filter.id).toBeInstanceOf(RegExp);
+        expect(typeof transformedDefuddle.transform.handler).toBe('function');
+
+        const transformedCsp = filterTarget.plugins[1] as unknown as {transform: {filter: {id: RegExp}; handler: unknown}};
+        expect(transformedCsp.transform.filter.id.test('/app/node_modules/pdfjs-dist/legacy/build/pdf.mjs')).toBe(true);
+        expect(transformedCsp.transform.filter.id.test('/app/node_modules/jszip/dist/jszip.min.js')).toBe(true);
+        expect(transformedCsp.transform.filter.id.test('/app/node_modules/@vue/runtime-dom/dist/runtime-dom.esm-bundler.js')).toBe(true);
+        expect(transformedCsp.transform.filter.id.test('/app/node_modules/zod/v4/core/schemas.js')).toBe(false);
+        expect(transformedCsp.transform.filter.id.test('/app/src/app/popup/main.ts')).toBe(false);
+
+        const originalVuePlugin = {name: 'vite:vue', api: {options: {template: undefined}}};
+        const contentVueCfg: {plugins?: unknown[]} = {plugins: [{name: 'keep'}, originalVuePlugin]};
+        viteHelpers.configureContentScriptVuePlugin([{type: 'content-script', name: 'content'}], contentVueCfg);
+        expect(contentVueCfg.plugins![0]).toEqual({name: 'keep'});
+        expect(contentVueCfg.plugins![1]).not.toBe(originalVuePlugin);
+        expect((contentVueCfg.plugins![1] as {name: string; api: {options: {template?: {compilerOptions?: {hoistStatic?: boolean}}}}}).name).toBe('vite:vue');
+        expect((contentVueCfg.plugins![1] as {api: {options: {template?: {compilerOptions?: {hoistStatic?: boolean}}}}}).api.options.template?.compilerOptions?.hoistStatic).toBe(false);
+
+        const popupVueCfg: {plugins?: unknown[]} = {plugins: [originalVuePlugin]};
+        viteHelpers.configureContentScriptVuePlugin([{type: 'popup', name: 'popup'}], popupVueCfg);
+        expect(popupVueCfg.plugins![0]).toBe(originalVuePlugin);
+
+        const prunedBridgeCfg: {plugins?: unknown[]} = {plugins: [{name: 'keep'}]};
+        viteHelpers.configureContentScriptVuePlugin([{type: 'content-script', name: 'youtubeBridge'}], prunedBridgeCfg);
+        expect(prunedBridgeCfg.plugins).toEqual([{name: 'keep'}]);
+
+        const uiChunkConfig: {build?: {rolldownOptions?: {output?: {codeSplitting?: {groups: {name: string; test: RegExp}[]}}}}} = {};
+        viteHelpers.configureExtensionUiChunks([{type: 'popup'}, {type: 'options'}], uiChunkConfig);
+        const groups = uiChunkConfig.build!.rolldownOptions!.output!.codeSplitting!.groups;
+        expect(groups.map(group => group.name)).toEqual([
+            'vite-preload',
+            'vendor-storage',
+            'vue-runtime',
+            'domain-parser',
+            'zh-cn-catalog',
+            'pdf-export',
+            'pdf-reader',
+            'vendor-ai',
+            'vendor-utils',
+        ]);
+        const choose = (id: string) => groups.find(group => group.test.test(id))?.name;
+        expect(choose('\0vite/preload-helper.js')).toBe('vite-preload');
+        expect(choose('/app/src/core/i18n/messages/zh-CN.ts')).toBe('zh-cn-catalog');
+        expect(choose(String.raw`C:\app\src\core\i18n\messages\settings-copy\zh-CN.json`)).toBe('zh-cn-catalog');
+        expect(choose('/app/src/core/i18n/messages/pdfWorkspace.ts')).toBeUndefined();
+        expect(choose('/app/src/core/i18n/index.ts')).toBeUndefined();
+        expect(choose('/app/node_modules/@pdf-lib/fontkit/dist/fontkit.es.js')).toBe('pdf-export');
+        expect(choose('\0fluentread-kokoro-stub:empty')).toBe('vendor-ai');
+        expect(choose('/app/node_modules/@ctrl/tinycolor/dist/module/index.js')).toBe('vendor-utils');
+        expect(choose('/app/src/features/settings/ui/InterfaceSettings.vue')).toBeUndefined();
+        expect(choose('/app/src/features/image-translation/services/client.ts')).toBeUndefined();
+        expect(choose('/app/src/app/offscreen/imageTranslation.ts')).toBeUndefined();
+        expect(choose('/app/src/features/local-tts/offscreen/tts.worker.ts')).toBeUndefined();
+
+        const modernPdf = viteHelpers.pdfjsModernBuildPlugin('/repo');
+        const modernPdfFacadeId = modernPdf.resolveId('pdfjs-dist/legacy/build/pdf.mjs');
+        expect(modernPdfFacadeId).toBe('\0fluentread-pdfjs-modern-facade');
+        expect(modernPdf.load(modernPdfFacadeId!)).toContain('GlobalWorkerOptions, OPS, PDFDataRangeTransport, TextLayer, getDocument');
+        expect(modernPdf.load(modernPdfFacadeId!)).toContain('/repo/node_modules/pdfjs-dist/build/pdf.mjs');
+        const strippedPdf = modernPdf.transform.handler(
+            'const X = 1;\n{\n  globalThis._pdfjsTestingUtils = {HighlightOutliner};\n}\nglobalThis.pdfjsLib = {X};\nexport {X};',
+            '/repo/node_modules/pdfjs-dist/build/pdf.mjs',
+        );
+        expect(strippedPdf?.code).not.toContain('pdfjsLib');
+        expect(strippedPdf?.code).toContain('export {X};');
+        expect(modernPdf.resolveId('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url')).toBe('/repo/node_modules/pdfjs-dist/build/pdf.worker.min.mjs?url');
+        expect(modernPdf.resolveId('pdfjs-dist/build/pdf.mjs')).toBeNull();
+
+        const stdFontSlim = viteHelpers.pdfLibStandardFontsSlimBuildPlugin();
+        const stdFontId = stdFontSlim.resolveId('./Font', '/repo/node_modules/@pdf-lib/standard-fonts/es/index.js');
+        expect(stdFontId).toBe('\0fluentread-pdflib-standard-fonts-slim');
+        expect(stdFontSlim.resolveId('./Encoding', '/repo/node_modules/@pdf-lib/standard-fonts/es/index.js')).toBeNull();
+        expect(stdFontSlim.load(stdFontId!)).toContain('FontNames["Helvetica"] = "Helvetica"');
+
+        const sharedBridge = viteHelpers.extensionSharedContentBridgePlugin('/repo');
+        expect(viteHelpers.SHARED_CONTENT_BRIDGE_TARGETS).toHaveLength(4);
+        expect(sharedBridge.resolveId('vue')).toEqual({id: '/content-scripts/chunks/shared-vue.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('defuddle')).toEqual({id: '/content-scripts/chunks/shared-defuddle.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('franc-min')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/core/config/validation')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('entities')).toEqual({id: '/content-scripts/chunks/shared-markdown.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/services/translation/context/markdown')).toEqual({id: '/content-scripts/chunks/shared-markdown.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/shared/text/htmlEntities')).toEqual({id: '/content-scripts/chunks/shared-markdown.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('/repo/src/shared/text/htmlEntities.ts')).toEqual({id: '/content-scripts/chunks/shared-markdown.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/core/site-adaptation/catalog')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('/repo/src/core/site-adaptation/catalog')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/core/translation/engine')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/features/video-subtitle/transcription')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/core/language/technicalTokens')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/features/document-translation/core/materialLocator')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/features/selection-translation/ui/SelectionTranslator.vue')).toBeNull();
+        expect(sharedBridge.resolveId('@/src/ui/i18n/legacyDom')).toEqual({id: '/content-scripts/chunks/shared-vue.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/services/config/application')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/core/i18n/remoteLanguagePacks')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/core/config/model')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/core/config/sensitiveKeys')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/core/personal-corrections/store')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(sharedBridge.resolveId('@/src/core/personal-corrections/public')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        expect(viteHelpers.SHARED_CONTENT_BRIDGE_TARGETS.find((t) => t.entryName === 'shared-core')?.localFiles).toContain('src/core/personal-corrections/store.ts');
+        expect(sharedBridge.resolveId('@ctrl/tinycolor')).toEqual({id: '/content-scripts/chunks/shared-core.esm.js', external: 'absolute'});
+        // 含 WXT browser / webextension-polyfill 依赖的模块严禁进入纯 Worker 可共享的 shared-core 桥接。
+        expect(sharedBridge.resolveId('@/src/platform/storage/downloadProgress')).toBeNull();
+        expect(sharedBridge.resolveId('@/src/services/site-adaptation/officialClient')).toBeNull();
+        expect(sharedBridge.resolveId('@/src/features/image-translation/services/client')).toBeNull();
+        expect(sharedBridge.resolveId('other-pkg')).toBeNull();
+
+        const pakoDedup = viteHelpers.pdfLibPakoDedupBuildPlugin('/repo');
+        expect(pakoDedup.resolveId('pako', '/repo/node_modules/pdf-lib/es/core/PDFContext.js')).toBe('/repo/node_modules/pako/dist/pako.esm.mjs');
+        expect(pakoDedup.resolveId('pako', '/repo/node_modules/@pdf-lib/fontkit/dist/fontkit.es.js')).toBe('/repo/node_modules/pako/dist/pako.esm.mjs');
+        expect(pakoDedup.resolveId('pako', '/repo/node_modules/@pdf-lib/upng/UPNG.js')).toBe('/repo/node_modules/pako/dist/pako.esm.mjs');
+        expect(pakoDedup.resolveId('pako', '/repo/src/other.ts')).toBe('/repo/node_modules/pako/dist/pako.esm.mjs');
+        expect(pakoDedup.resolveId('pako', '/repo/node_modules/pako/dist/pako.esm.mjs')).toBeNull();
+        expect(pakoDedup.resolveId('jszip', '/repo/src/other.ts')).toBe('/repo/node_modules/jszip/lib/index.js');
+        expect(pakoDedup.load(pakoDedup.resolveId('lie', '/repo/node_modules/jszip/lib/external.js')!)).toBe('export default Promise;\n');
+        expect(pakoDedup.load(pakoDedup.resolveId('readable-stream', '/repo/node_modules/jszip/lib/support.js')!)).toBe('export default {};\n');
+        const patchedJszipUtils = pakoDedup.transform.handler(
+            'require("setimmediate");\nexports.delay = function(cb) { setImmediate(function () { cb(); }); };',
+            '/repo/node_modules/jszip/lib/utils.js',
+        );
+        expect(patchedJszipUtils?.code).not.toContain('setImmediate');
+        expect(patchedJszipUtils?.code).toContain('Promise.resolve().then(function () {');
+        const patchedJszipNode = pakoDedup.transform.handler(
+            'module.exports = { isNode : typeof Buffer !== "undefined" };',
+            '/repo/node_modules/jszip/lib/nodejsUtils.js',
+        );
+        expect(patchedJszipNode?.code).toContain('isNode : false');
+        const strippedUpng = pakoDedup.transform.handler(
+            "import pako from 'pako';\nUPNG.decode = function(){};\nUPNG.encode = function(bufs, w, h, ps, dels, tabs, forbidPlte) { return pako.deflate(bufs); };\nexport default UPNG;",
+            '/repo/node_modules/@pdf-lib/upng/UPNG.js',
+        );
+        expect(strippedUpng?.code).not.toContain("import pako from 'pako'");
+        expect(strippedUpng?.code).not.toContain('UPNG.encode');
+        expect(strippedUpng?.code).toContain('UPNG.decode');
+        expect(strippedUpng?.code).toContain('export default UPNG;');
+
+        const tldtsPlugin = viteHelpers.tldtsLabelTextNoInlineBuildPlugin();
+        expect(tldtsPlugin.name).toBe('fluentread-tldts-no-inline');
+        const tldtsId = '/app/node_modules/tldts/dist/es6/src/data/trie.js';
+        const transformedTrie = tldtsPlugin.transform.handler('export const labelText = "orgcom";\n', tldtsId);
+        expect(transformedTrie?.code).toContain('export let labelText = "orgcom";');
+        expect(tldtsPlugin.transform.handler('export const other = "x";', tldtsId)).toBeNull();
+        expect(tldtsPlugin.transform.handler('export const labelText = "orgcom";', '/app/src/other.ts')).toBeNull();
+
+        const gatewayPlugin = viteHelpers.aiSdkGatewayStubBuildPlugin();
+        expect(gatewayPlugin.name).toBe('fluentread-ai-sdk-gateway-stub');
+        const resolvedGateway = gatewayPlugin.resolveId('@ai-sdk/gateway', '/app/node_modules/.pnpm/ai@7.0.165/node_modules/ai/dist/index.js');
+        expect(resolvedGateway).toBe('\0fluentread-ai-sdk-gateway-stub');
+        expect(gatewayPlugin.resolveId('@ai-sdk/gateway', '/app/node_modules/ai/dist/index.js')).toBe('\0fluentread-ai-sdk-gateway-stub');
+        expect(gatewayPlugin.resolveId('@ai-sdk/gateway', '/app/node_modules/some-pkg/src/ai/index.js')).toBeNull();
+        expect(gatewayPlugin.resolveId('@ai-sdk/gateway', '/app/src/app/background/runtime.ts')).toBeNull();
+        expect(gatewayPlugin.resolveId('ai', '/app/node_modules/ai/dist/index.js')).toBeNull();
+        const stubCode = gatewayPlugin.load(resolvedGateway!);
+        expect(stubCode).toContain('GatewayError');
+        expect(stubCode).toContain('GatewayAuthenticationError');
+        expect(stubCode).toContain('createGateway');
+        expect(stubCode).toContain('specificationVersion: "v4"');
+        expect(stubCode).toContain('gateway');
+        expect(gatewayPlugin.load('\0other')).toBeNull();
+    });
+
+    it('共享内容脚本 ESM 构建组正确分组、改写 ENTRYPOINT/Shadow CSS 并重建各入口 CSS 与轻量 classic 加载器', () => {
+        const makeEntry = (name: string, type = 'content-script', cssInjectionMode?: string) => ({
+            name,
+            type,
+            inputPath: `/repo/entrypoints/${name}.ts`,
+            outputDir: '/repo/.output/chrome-mv3',
+            options: cssInjectionMode ? {cssInjectionMode} : {},
+        });
+        const content = makeEntry('content', 'content-script', 'ui');
+        const netease = makeEntry('neteaseMailFrame', 'content-script', 'ui');
+        const supported = makeEntry('supportedFrame', 'content-script', 'ui');
+        const video = makeEntry('videoSubtitleFrame', 'content-script', 'manual');
+        const bridge = makeEntry('youtubeBridge', 'content-script');
+        const background = makeEntry('background', 'background');
+        const groups = [background, content, bridge, netease, supported, video] as unknown as Parameters<typeof viteHelpers.groupContentScriptRuntimes>[0];
+
+        viteHelpers.groupContentScriptRuntimes(groups);
+        expect(groups).toEqual([background, [content, netease, supported, video], bridge]);
+        // 幂等：重复调用不会拆散或重排已分组内容脚本。
+        const snapshot = [...groups];
+        viteHelpers.groupContentScriptRuntimes(groups);
+        expect(groups).toEqual(snapshot);
+
+        // 少于 2 个共享内容脚本时保持原样。
+        const single = [content, bridge] as unknown as Parameters<typeof viteHelpers.groupContentScriptRuntimes>[0];
+        viteHelpers.groupContentScriptRuntimes(single);
+        expect(single).toEqual([content, bridge]);
+
+        const entries = [content, netease, supported, video];
+        expect(viteHelpers.isSharedContentScriptGroup(entries)).toBe(true);
+        expect(viteHelpers.isSharedContentScriptGroup([content])).toBe(false);
+        expect(viteHelpers.isSharedContentScriptGroup([content, bridge])).toBe(false);
+
+        const viteCfg: {mode?: string; build?: Record<string, unknown>; plugins?: unknown[]} = {
+            mode: 'production',
+            build: {rollupOptions: {output: {}}},
+            plugins: [],
+        };
+        viteHelpers.configureSharedContentScriptBuild([content], viteCfg as never);
+        expect(viteCfg.plugins).toEqual([]);
+
+        viteHelpers.configureSharedContentScriptBuild(entries, viteCfg as never);
+        expect(viteCfg.build!.modulePreload).toBe(false);
+        expect((viteCfg.build!.rolldownOptions as {preserveEntrySignatures?: unknown}).preserveEntrySignatures)
+            .toBe('exports-only');
+        expect((viteCfg.build!.rollupOptions as {preserveEntrySignatures?: unknown}).preserveEntrySignatures)
+            .toBe('exports-only');
+        expect((viteCfg.build!.rolldownOptions as {output: Record<string, unknown>}).output.entryFileNames)
+            .toBe('content-scripts/chunks/[name].esm.js');
+        expect((viteCfg.build!.rolldownOptions as {output: Record<string, unknown>}).output.chunkFileNames)
+            .toBe('content-scripts/chunks/[name]-[hash].js');
+        expect(viteCfg.plugins).toHaveLength(1);
+
+        const plugin = viteHelpers.sharedContentScriptBuildPlugin(entries, true);
+        expect(plugin.resolveId.handler('\0vite/preload-helper.js')).toBe('\0vite/preload-helper.js');
+        expect(plugin.resolveId.handler('vite/preload-helper.js')).toBe('\0vite/preload-helper.js');
+        expect(plugin.resolveId.handler('./other.js')).toBeNull();
+        expect(plugin.load.handler('\0vite/preload-helper.js')).toBe('export const __vitePreload = (baseModule) => baseModule();\n');
+        expect(plugin.load.handler('vite/preload-helper.js')).toBe('export const __vitePreload = (baseModule) => baseModule();\n');
+        expect(plugin.load.handler('./other.js')).toBeNull();
+        const virtualEntrySource = readFileSync(
+            join(process.cwd(), 'node_modules/wxt/dist/virtual/content-script-isolated-world-entrypoint.mjs'),
+            'utf8',
+        );
+        const virtualTransformed = plugin.transform.handler(
+            virtualEntrySource,
+            '\0virtual:wxt-content-script-isolated-world-entrypoint?/repo/entrypoints/neteaseMailFrame.ts',
+        );
+        expect(virtualTransformed?.code).toContain('export async function __fluentReadBoot()');
+        expect(virtualTransformed?.code).toContain('new ContentScriptContext("neteaseMailFrame", options)');
+        expect(virtualTransformed?.code).toContain('if (!__frPluginsInitialized)');
+        expect(virtualTransformed?.code).toContain('export default __fluentReadBoot;');
+        expect(virtualTransformed?.code).not.toContain('import.meta.env.ENTRYPOINT');
+        expect(() => plugin.transform.handler(
+            'changed upstream virtual entry',
+            '\0virtual:wxt-content-script-isolated-world-entrypoint?/repo/entrypoints/neteaseMailFrame.ts',
+        )).toThrow(/content-script-isolated-world-entrypoint\.mjs/u);
+        expect(plugin.transform.handler('plain', '/repo/src/app/content/runtime.ts')).toBeNull();
+
+        const customEventsSource = readFileSync(
+            join(process.cwd(), 'node_modules/wxt/dist/utils/internal/custom-events.mjs'),
+            'utf8',
+        );
+        const transformedCustomEvents = plugin.transform.handler(
+            customEventsSource,
+            '/repo/node_modules/wxt/dist/utils/internal/custom-events.mjs',
+        );
+        expect(transformedCustomEvents?.code).not.toContain('import.meta.env.ENTRYPOINT');
+        expect(transformedCustomEvents?.code).toContain('function getUniqueEventName(eventName, contentScriptName = "content")');
+        expect(transformedCustomEvents?.code).toContain('constructor(newUrl, oldUrl, contentScriptName)');
+        expect(() => plugin.transform.handler(
+            'changed upstream',
+            '/repo/node_modules/wxt/dist/utils/internal/custom-events.mjs',
+        )).toThrow(/custom-events\.mjs/u);
+
+        const contextSource = readFileSync(
+            join(process.cwd(), 'node_modules/wxt/dist/utils/content-script-context.mjs'),
+            'utf8',
+        );
+        const transformedContext = plugin.transform.handler(
+            contextSource,
+            '/repo/node_modules/wxt/dist/utils/content-script-context.mjs',
+        );
+        expect(transformedContext?.code).toContain('getUniqueEventName(type, this.contentScriptName)');
+        expect(transformedContext?.code).toContain('getUniqueEventName("wxt:content-script-started", this.contentScriptName)');
+        expect(() => plugin.transform.handler(
+            'changed upstream',
+            '/repo/node_modules/wxt/dist/utils/content-script-context.mjs',
+        )).toThrow(/content-script-context\.mjs/u);
+
+        const locationWatcherSource = readFileSync(
+            join(process.cwd(), 'node_modules/wxt/dist/utils/internal/location-watcher.mjs'),
+            'utf8',
+        );
+        const transformedWatcher = plugin.transform.handler(
+            locationWatcherSource,
+            '/repo/node_modules/wxt/dist/utils/internal/location-watcher.mjs',
+        );
+        expect(transformedWatcher?.code).toContain('new WxtLocationChangeEvent(newUrl, lastUrl, ctx.contentScriptName)');
+        expect(() => plugin.transform.handler(
+            'changed upstream',
+            '/repo/node_modules/wxt/dist/utils/internal/location-watcher.mjs',
+        )).toThrow(/location-watcher\.mjs/u);
+
+        const shadowRootSource = [
+            'async function createShadowRootUi(ctx, options) {',
+            '\tif (!options.inheritStyles) css.push(`/* WXT Shadow Root Reset */ :host{all:initial !important;}`);',
+            '\tif (ctx.options?.cssInjectionMode === "ui") {',
+            '\t\tconst entryCss = await loadCss();',
+            '\t}',
+            '}',
+            'async function loadCss() {',
+            '\tconst url = browser.runtime.getURL(`/content-scripts/${import.meta.env.ENTRYPOINT}.css`);',
+            '}',
+        ].join('\n');
+        const transformedShadow = plugin.transform.handler(
+            shadowRootSource,
+            '/repo/node_modules/wxt/dist/utils/content-script-ui/shadow-root.mjs',
+        );
+        expect(transformedShadow?.code).toContain('globalThis.__FLUENTREAD_CONTENT_UI_CSS__?.[ctx?.contentScriptName]');
+        expect(transformedShadow?.code).toContain('loadCss(ctx?.contentScriptName)');
+        expect(() => plugin.transform.handler(
+            'changed upstream',
+            '/repo/node_modules/wxt/dist/utils/content-script-ui/shadow-root.mjs',
+        )).toThrow(/shadow-root\.mjs/u);
+
+        const emitted: Array<{type: 'asset'; fileName: string; source: string}> = [];
+        const bundle: Record<string, any> = {
+            'content-scripts/chunks/content.esm.js': {
+                type: 'chunk',
+                fileName: 'content-scripts/chunks/content.esm.js',
+                code: 'const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/cs-writing.css","assets/cs-content.css"])))=>i.map(i=>d[i]);',
+                imports: ['content-scripts/chunks/shared.js'],
+                dynamicImports: ['content-scripts/chunks/writing.js'],
+                viteMetadata: {importedCss: new Set(['assets/cs-content.css'])},
+            },
+            'content-scripts/chunks/neteaseMailFrame.esm.js': {
+                type: 'chunk',
+                fileName: 'content-scripts/chunks/neteaseMailFrame.esm.js',
+                imports: ['content-scripts/chunks/shared.js'],
+                dynamicImports: [],
+                viteMetadata: {importedCss: new Set()},
+            },
+            'content-scripts/chunks/supportedFrame.esm.js': {
+                type: 'chunk',
+                fileName: 'content-scripts/chunks/supportedFrame.esm.js',
+                imports: [],
+                dynamicImports: ['content-scripts/chunks/edx.js'],
+                viteMetadata: {importedCss: new Set()},
+            },
+            'content-scripts/chunks/videoSubtitleFrame.esm.js': {
+                type: 'chunk',
+                fileName: 'content-scripts/chunks/videoSubtitleFrame.esm.js',
+                imports: ['content-scripts/chunks/edx.js'],
+                dynamicImports: [],
+                viteMetadata: {importedCss: new Set()},
+            },
+            'content-scripts/chunks/shared.js': {
+                type: 'chunk',
+                fileName: 'content-scripts/chunks/shared.js',
+                imports: [],
+                dynamicImports: [],
+                viteMetadata: {importedCss: new Set(['assets/cs-shared.css'])},
+            },
+            'content-scripts/chunks/writing.js': {
+                type: 'chunk',
+                fileName: 'content-scripts/chunks/writing.js',
+                imports: [],
+                dynamicImports: [],
+                viteMetadata: {importedCss: new Set(['assets/cs-writing.css'])},
+            },
+            'content-scripts/chunks/edx.js': {
+                type: 'chunk',
+                fileName: 'content-scripts/chunks/edx.js',
+                imports: [],
+                dynamicImports: [],
+                viteMetadata: {importedCss: new Set(['assets/cs-edx.css'])},
+            },
+            'assets/cs-shared.css': {type: 'asset', fileName: 'assets/cs-shared.css', source: '.shared{color:red}'},
+            'assets/cs-writing.css': {type: 'asset', fileName: 'assets/cs-writing.css', source: '.writing{color:blue}'},
+            'assets/cs-content.css': {type: 'asset', fileName: 'assets/cs-content.css', source: '.content{color:green}'},
+            'assets/cs-edx.css': {type: 'asset', fileName: 'assets/cs-edx.css', source: '.edx{color:orange}'},
+        };
+        plugin.generateBundle.handler.call({emitFile: (file) => emitted.push(file)}, {}, bundle);
+
+        const emittedByName = Object.fromEntries(emitted.map((item) => [item.fileName, item.source]));
+        expect(emittedByName['content-scripts/content.css']).toBe('.shared{color:red}\n.writing{color:blue}\n.content{color:green}');
+        expect(emittedByName['content-scripts/neteaseMailFrame.css']).toBe('.shared{color:red}');
+        expect(emittedByName['content-scripts/supportedFrame.css']).toBe('.edx{color:orange}');
+        expect(emittedByName['content-scripts/videoSubtitleFrame.css']).toBeUndefined();
+        expect(emittedByName['content-scripts/content.js']).toContain('/content-scripts/content.css');
+        expect(emittedByName['content-scripts/content.js']).toContain('WXT Shadow Root Reset');
+        expect(emittedByName['content-scripts/content.js']).toContain('content-scripts/chunks/content.esm.js');
+        expect(emittedByName['content-scripts/content.js']).toContain('__fluentReadBoot');
+        expect(emittedByName['content-scripts/content.js']).toContain('res.ok');
+        expect(emittedByName['content-scripts/content.js']).toContain('origin==="null"');
+        expect(emittedByName['content-scripts/content.js']).toContain('imap|mailbox|imap-message|mailbox-message|news|snews|nntp');
+        expect(emittedByName['content-scripts/content.js']).toContain('location?.protocol');
+        expect(emittedByName['content-scripts/neteaseMailFrame.js']).toContain('/content-scripts/neteaseMailFrame.css');
+        expect(emittedByName['content-scripts/neteaseMailFrame.js']).not.toContain('@fluentread-shared-css');
+        expect(emittedByName['content-scripts/supportedFrame.js']).not.toContain('__FLUENTREAD_SUPPORTED_FRAME_CSS_URL__');
+        expect(emittedByName['content-scripts/supportedFrame.js']).not.toContain('WXT Shadow Root Reset');
+        expect(emittedByName['content-scripts/supportedFrame.js']).toContain('content-scripts/chunks/supportedFrame.esm.js');
+        expect(emittedByName['content-scripts/videoSubtitleFrame.js']).toContain('content-scripts/chunks/videoSubtitleFrame.esm.js');
+        expect(emittedByName['content-scripts/videoSubtitleFrame.js']).toContain('__fluentReadBoot');
+        expect(Object.keys(bundle).filter((name) => name.startsWith('assets/cs-'))).toEqual([]);
+        expect((bundle['content-scripts/chunks/content.esm.js'] as {code?: string}).code).not.toContain('assets/cs-');
+
+        expect(() => plugin.generateBundle.handler.call({emitFile: () => undefined}, {}, {}))
+            .toThrow(/ESM 入口缺失/u);
+    });
+
+    it('共享内容脚本真实动态导入带 CSS 模块时不向宿主文档注入 <link> 预加载助手', async () => {
+        const virtualEntry = '\0test-cs-preload-entry.js';
+        const virtualLazy = '\0test-cs-preload-lazy.js';
+        const virtualCss = '\0test-cs-preload-lazy.css';
+        const harness: Plugin = {
+            name: 'test-cs-preload-harness',
+            enforce: 'pre',
+            resolveId(id) {
+                if (id === virtualEntry || id === virtualLazy || id === virtualCss) return id;
+                return null;
+            },
+            load(id) {
+                if (id === virtualEntry) return `export const openPanel = () => import(${JSON.stringify(virtualLazy)});`;
+                if (id === virtualLazy) return `import ${JSON.stringify(virtualCss)}; export const panel = "ready";`;
+                if (id === virtualCss) return '.fr-lazy-panel{color:red;}';
+                return null;
+            },
+        };
+        const csPlugin = viteHelpers.sharedContentScriptBuildPlugin([], true);
+        const result = await viteBuild({
+            configFile: false,
+            logLevel: 'error',
+            plugins: [
+                harness,
+                {
+                    name: csPlugin.name,
+                    resolveId: csPlugin.resolveId,
+                    load: csPlugin.load,
+                } as Plugin,
+            ],
+            build: {
+                write: false,
+                target: 'chrome137',
+                minify: false,
+                modulePreload: false,
+                rolldownOptions: {
+                    input: virtualEntry,
+                    preserveEntrySignatures: 'strict',
+                    output: {format: 'es'},
+                },
+            },
+        });
+        const first = Array.isArray(result) ? result[0]! : result;
+        if (!('output' in first)) throw new Error('Expected RollupOutput');
+        const bundledJs = first.output
+            .filter((item): item is Extract<typeof item, {type: 'chunk'}> => item.type === 'chunk')
+            .map((chunk) => chunk.code)
+            .join('\n');
+        expect(bundledJs).not.toContain('modulepreload');
+        expect(bundledJs).not.toContain('vite:preloadError');
+        expect(bundledJs).not.toContain('document.head.appendChild');
+    }, 20_000);
+
+    it('resolveMinimalOnnxWasmPair 与 resolveMinimalWllamaWasmPath 绝不自动发现 .wxt/minimal-wasm/，默认打包原版 WebGPU ORT 与 Wllama', () => {
+        const fakeRoot = createTempDir('fluentread-no-autodiscover-');
+        mkdirSync(join(fakeRoot, '.wxt/minimal-wasm/ort'), {recursive: true});
+        mkdirSync(join(fakeRoot, '.wxt/minimal-wasm/wllama'), {recursive: true});
+        writeFileSync(join(fakeRoot, '.wxt/minimal-wasm/ort/ort-wasm-simd-threaded.jspi.mjs'), 'export default () => {};');
+        writeFileSync(join(fakeRoot, '.wxt/minimal-wasm/ort/ort-wasm-simd-threaded.jspi.wasm'), new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+        writeFileSync(join(fakeRoot, '.wxt/minimal-wasm/wllama/wllama.wasm'), new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+
+        expect(assetHelpers.resolveMinimalOnnxWasmPair(fakeRoot, 'jspi', {})).toBeNull();
+        expect(assetHelpers.resolveMinimalWllamaWasmPath(fakeRoot, {})).toBeNull();
+    });
+});

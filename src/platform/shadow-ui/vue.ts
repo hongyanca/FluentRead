@@ -1,8 +1,8 @@
 /**
  * @file src/platform/shadow-ui/vue.ts
  *
- * 文件职责：把 Vue 应用挂载到扩展创建的隔离 Shadow DOM，并注入跨 feature 共享的基础样式与事件隔离设置。
- * 主要内容：定义 VueShadowMount 与 VueShadowUiOptions，依据 options 创建隔离宿主、样式和 app；异步创建前后检查扩展上下文，释放失败构建的 app 与 DOM，并按挂载归属返回由 WXT 管理的资源句柄。
+ * 文件职责：把 Vue 应用挂载到扩展创建的隔离 Shadow DOM，并注入跨 feature 基础样式、共享构造样式表令牌与 feature 明确提供的局部样式。
+ * 主要内容：定义 VueShadowMount 与 VueShadowUiOptions，预计算模块级浮层与全视口基础 CSS 常量；在浏览器支持 constructable CSSStyleSheet 与 adoptedStyleSheets 时懒建并复用跨 ShadowRoot 共享的 sharedTokensSheet，并通过 CSS @layer 保持与 feature 局部样式完全一致的层叠优先级，在旧环境或测试 DOM 中自动降级为内联 CSS 拼接；异步创建前后检查扩展上下文并释放失败构建资源。
  * 模块边界：本文件属于 platform 基础设施边界，只封装浏览器、网络、存储上下文或 Shadow DOM 机制；不决定翻译业务策略，不直接实现 feature，业务层通过类型化端口消费这里的能力。
  */
 
@@ -13,6 +13,7 @@ import {
   type ShadowRootContentScriptUi,
 } from 'wxt/utils/content-script-ui/shadow-root';
 import {createUiI18nPlugin} from '@/src/ui/i18n';
+import shadowTokensCss from '@/src/ui/styles/shadow-tokens.css?inline';
 
 export interface VueShadowMount {
   app: VueApp;
@@ -26,60 +27,58 @@ export interface VueShadowUiOptions {
   props?: Record<string, unknown> | ((container: HTMLElement) => Record<string, unknown>);
   zIndex?: number;
   mode?: 'open' | 'closed';
-  /** 将当前 app 的插件和全局组件注册交给调用方；默认只安装基础 i18n。 */
-  configureApp?: (app: VueApp) => void;
+  /** 追加到当前 ShadowRoot 的 feature 样式；避免把 SFC 样式错误注入宿主页的 document。 */
+  css?: string;
+  /** 将当前 app 与本次挂载的自有容器交给调用方注册插件和组件；默认只安装基础 i18n。 */
+  configureApp?: (app: VueApp, container: HTMLElement) => void;
   /** 让 Shadow UI 承载一个独立的全视口页面，而不是零尺寸浮层。 */
   viewport?: boolean;
+  /** userscript 分层样式作用域：默认仅注入轻量 page 核心样式，完整 Options 传入 'options' 按需解压。 */
+  cssScope?: 'page' | 'options';
+  /** 是否把 :root 选择器映射到 :host（全视口页面默认启用，快捷面板等需要皮肤变量的浮层也可显式开启）。 */
+  scopeRoot?: boolean;
+  /** 控制浮层宿主定位；static 可避免在 Safari 中与外层 !important 定位覆盖冲突或额外建立层叠上下文。 */
+  hostPosition?: 'relative' | 'static';
 }
 
-function buildShadowFoundation(viewport = false): string {
-  return `
-  :host {
-    all: initial !important;
-    display: block !important;
-    position: ${viewport ? 'fixed' : 'relative'} !important;
-    ${viewport ? 'left: 0 !important; top: 0 !important; width: 100vw !important; height: 100vh !important; overflow: hidden !important;' : 'width: 0 !important; height: 0 !important; overflow: visible !important;'}
-    contain: none !important;
-    color-scheme: light dark;
-  }
+const SHADOW_FOUNDATION_PREFIX = '@layer fr-f,fr-t;@layer fr-f{:host{all:initial!important;display:block!important;position:';
 
-  html,
-  body {
-    width: 0 !important;
-    height: 0 !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    overflow: visible !important;
-  }
+const SHADOW_FOUNDATION_SUFFIX = 'contain:none!important;color-scheme:light dark}html,body{width:0!important;height:0!important;margin:0!important;padding:0!important;overflow:visible!important}:host[data-fluent-read-viewport-ui="true"]{display:block!important;position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;overflow:hidden!important;pointer-events:auto!important}:host[data-fluent-read-viewport-ui="true"]>div{width:100%!important;height:100%!important;overflow:hidden!important}:host([data-fluent-read-ui-suspended="true"]){visibility:hidden!important;pointer-events:none!important}*,*::before,*::after{box-sizing:border-box}}';
 
-  :host[data-fluent-read-viewport-ui="true"] {
-    display: block !important;
-    position: fixed !important;
-    left: 0 !important;
-    top: 0 !important;
-    width: 100vw !important;
-    height: 100vh !important;
-    overflow: hidden !important;
-    pointer-events: auto !important;
+function buildShadowFoundationCss(viewport: boolean | undefined, hostPosition: 'relative' | 'static' | undefined, zIndex: number): string {
+  if (viewport) {
+    return `${SHADOW_FOUNDATION_PREFIX}fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;overflow:hidden!important;z-index:${zIndex}!important;${SHADOW_FOUNDATION_SUFFIX}`;
   }
+  const position = hostPosition === 'static' ? 'static' : 'relative';
+  const zIndexRule = position === 'static' ? '' : `z-index:${zIndex}!important;`;
+  return `${SHADOW_FOUNDATION_PREFIX}${position}!important;width:0!important;height:0!important;overflow:visible!important;${zIndexRule}${SHADOW_FOUNDATION_SUFFIX}`;
+}
 
-  :host[data-fluent-read-viewport-ui="true"] > div {
-    width: 100% !important;
-    height: 100% !important;
-    overflow: hidden !important;
-  }
+const LAYERED_SHADOW_TOKENS_CSS = `@layer fr-t{${shadowTokensCss}}`;
 
-  :host([data-fluent-read-ui-suspended="true"]) {
-    visibility: hidden !important;
-    pointer-events: none !important;
-  }
+let sharedTokensSheet: CSSStyleSheet | null = null;
+let sharedTokensSheetCtor: typeof CSSStyleSheet | null = null;
 
-  *,
-  *::before,
-  *::after {
-    box-sizing: border-box;
+function attachSharedTokensSheet(shadow: ShadowRoot | undefined): void {
+  if (!shadow) return;
+  if ('adoptedStyleSheets' in shadow) {
+    try {
+      if (!sharedTokensSheet || sharedTokensSheetCtor !== CSSStyleSheet) {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(LAYERED_SHADOW_TOKENS_CSS);
+        sharedTokensSheet = sheet;
+        sharedTokensSheetCtor = CSSStyleSheet;
+      }
+      shadow.adoptedStyleSheets = [sharedTokensSheet, ...shadow.adoptedStyleSheets];
+      return;
+    } catch {
+      sharedTokensSheet = null;
+      sharedTokensSheetCtor = null;
+    }
   }
-`;
+  const style = document.createElement('style');
+  style.textContent = LAYERED_SHADOW_TOKENS_CSS;
+  (shadow as ParentNode).append(style);
 }
 
 /**
@@ -96,19 +95,27 @@ export async function createVueShadowUi(
   if (ctx.isInvalid) throw new DOMException('扩展上下文已失效', 'AbortError');
   let currentMount: VueShadowMount | undefined;
   let initialMount: VueShadowMount | null | undefined;
+  const useConstructableTokens = typeof CSSStyleSheet === 'function' && 'replaceSync' in CSSStyleSheet.prototype;
+  const zIndex = options.zIndex ?? 2_147_483_647;
+  const foundationCss = buildShadowFoundationCss(options.viewport, options.hostPosition, zIndex)
+    + (useConstructableTokens ? '' : LAYERED_SHADOW_TOKENS_CSS);
   // `viewport` 是 userscript 对 WXT Shadow UI 契约的扩展字段；扩展构建使用 WXT
   // 类型，userscript alias 使用本地兼容实现，因此在边界处保留运行时字段并收窄类型。
   const shadowUiOptions = {
     name: options.name,
     position: 'overlay',
+    // Turbo 等软导航会在路由事件后替换整个 body；独立浮层放在 html 下，
+    // 保留同一 Vue 实例和交互状态，清理仍由 WXT 与 feature 生命周期负责。
+    anchor: 'html',
     alignment: 'top-left',
-    zIndex: options.zIndex ?? 2_147_483_647,
+    zIndex,
     mode: options.mode ?? 'open',
     viewport: options.viewport,
-    scopeRoot: options.viewport,
+    scopeRoot: options.scopeRoot ?? options.viewport,
+    cssScope: options.cssScope,
     inheritStyles: false,
     isolateEvents: ['keydown', 'keyup', 'keypress'],
-    css: buildShadowFoundation(Boolean(options.viewport)),
+    css: options.css ? foundationCss + options.css : foundationCss,
     onMount(container) {
       const props = typeof options.props === 'function' ? options.props(container) : options.props ?? {};
       const app = createApp(options.component, props);
@@ -117,8 +124,9 @@ export async function createVueShadowUi(
       currentMount = mounted;
       if (initialMount === undefined) initialMount = mounted;
       try {
-        if (options.configureApp) options.configureApp(app);
+        if (options.configureApp) options.configureApp(app, container);
         else app.use(createUiI18nPlugin());
+        if (ctx.isInvalid) throw new DOMException('扩展上下文已失效', 'AbortError');
         // 配置 hook 同步重装时，旧 app 不能再覆盖新 owner 的容器。
         if (currentMount === mounted) mounted.instance = app.mount(container);
         return mounted;
@@ -146,6 +154,7 @@ export async function createVueShadowUi(
   } as Parameters<typeof createShadowRootUi<VueShadowMount>>[1] & {
     viewport?: boolean;
     scopeRoot?: boolean;
+    cssScope?: 'page' | 'options';
   };
   const ui = await createShadowRootUi<VueShadowMount>(ctx, shadowUiOptions);
   // WXT 创建 Shadow UI 会等待样式资源；期间失效的旧脚本不能重新挂载 Vue。
@@ -153,15 +162,17 @@ export async function createVueShadowUi(
     ui.remove();
     throw new DOMException('扩展上下文已失效', 'AbortError');
   }
-
   try {
+    if (useConstructableTokens) attachSharedTokensSheet(ui.shadow);
     ui.shadowHost.id = options.hostId;
     ui.shadowHost.setAttribute('data-fluent-read-ui', options.name);
     if (options.viewport) ui.shadowHost.setAttribute('data-fluent-read-viewport-ui', 'true');
     ui.mount();
+    // WXT 在 onMount 返回后才记录 mounted；Vue 同步挂载时失效需要再清理一次已返回的 app。
+    if (ctx.isInvalid) throw new DOMException('扩展上下文已失效', 'AbortError');
   } catch (error) {
     // mount 端口可能在 app 已返回后抛错；新一代已接管时只保留新 UI。
-    if (!ui.mounted || ui.mounted === initialMount) {
+    if (ctx.isInvalid || !ui.mounted || ui.mounted === initialMount) {
       try { ui.remove(); } catch { /* 清理失败不能覆盖构建错误。 */ }
     }
     throw error;

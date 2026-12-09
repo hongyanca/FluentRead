@@ -2,13 +2,13 @@
  * @file src/providers/translation/ai-sdk/endpoints.ts
  *
  * 文件职责：解析使用 Vercel AI SDK 的 OpenAI 兼容服务端点，统一 common、custom、New API、Azure、MiniMax 与 MiMo 的路由差异。
- * 主要内容：声明 transport profile、服务 ID 和 endpoint 配置类型，补全自定义服务的根地址和版本 Base URL，保留完整或非标准接口，并由 resolveOpenAICompatibleEndpoint 返回 baseURL、route 与兼容参数。
+ * 主要内容：为翻译及阅读/写作共用官方 MiMo 端点的退役编号映射，保留第三方别名；声明 transport profile、服务 ID 和 endpoint 配置类型，补全自定义服务的根地址和版本 Base URL，保留完整或非标准接口，并由 resolveOpenAICompatibleEndpoint 返回 baseURL、route 与兼容参数。
  * 模块边界：本文件位于 provider 适配层，只把统一翻译请求转换为外部或浏览器服务协议；不管理页面 DOM、UI 生命周期或配置持久化，缓存、去重和超时总预算由 translation broker 统一协调。
  */
 
-import {getMimoEndpoint, MINIMAX_ENDPOINTS, urls} from '@/src/core/config/constants';
-import {config as runtimeConfig} from '@/src/services/config/store';
+import {getHuanYuanEndpoint, getMimoEndpoint, MIMO_ENDPOINTS, MINIMAX_ENDPOINTS, urls} from '@/src/core/config/constants';
 import {referenceAiPlatformServices, services} from '@/src/core/config/catalog';
+import {migrateModelIdentifier} from '@/src/core/config/model';
 import {normalizeAzureEndpoint} from '@/src/core/config/azure';
 import {
     getCustomOpenAIProvider,
@@ -31,6 +31,7 @@ export interface AiSdkEndpointConfig {
     minimaxRegion?: string;
     mimoBillingPlan?: string;
     mimoRegion?: string;
+    serviceRegion?: Record<string, string | undefined>;
 }
 
 export interface OpenAICompatibleEndpointResolution {
@@ -65,7 +66,6 @@ export const AI_SDK_COMMON_SERVICE_IDS = Object.freeze([
     services.siliconCloud,
     services.openrouter,
     services.grok,
-    services.localLlama,
     // OpenAI 兼容平台使用标准 chat/completions，直接复用通用路由。
     ...referenceAiPlatformServices,
 ]);
@@ -178,9 +178,6 @@ export function getAiSdkEndpointRoute(service: string): AiSdkEndpointRoute | nul
 
 function resolveCommonEndpoint(service: string, config: AiSdkEndpointConfig): string {
     const proxy = config.proxy?.[service]?.trim();
-    if (service === services.localLlama) {
-        return normalizeCustomEndpoint(proxy || urls[service], 'Local LLM Base URL');
-    }
     if (proxy) return proxy;
 
     if (service === services.minimax) {
@@ -193,6 +190,10 @@ function resolveCommonEndpoint(service: string, config: AiSdkEndpointConfig): st
         return getMimoEndpoint(config.mimoBillingPlan || 'payg', config.mimoRegion || 'cn');
     }
 
+    if (service === services.huanYuan) {
+        return getHuanYuanEndpoint(config.serviceRegion?.[services.huanYuan]);
+    }
+
     const endpoint = urls[service];
     if (typeof endpoint !== 'string' || !endpoint.trim()) {
         throw new Error(`未找到翻译服务接口: ${service}`);
@@ -202,7 +203,7 @@ function resolveCommonEndpoint(service: string, config: AiSdkEndpointConfig): st
 
 export function resolveOpenAICompatibleEndpoint(
     service: string,
-    config: AiSdkEndpointConfig = runtimeConfig,
+    config: AiSdkEndpointConfig,
 ): ResolvedOpenAICompatibleEndpoint {
     const route = getAiSdkEndpointRoute(service);
     if (!route) throw new Error(`翻译服务尚未纳入 AI SDK 端点解析: ${service}`);
@@ -230,4 +231,15 @@ export function resolveOpenAICompatibleEndpoint(
     }
 
     return parseChatCompletionsEndpoint(endpoint, `${service} 接口地址`);
+}
+
+const officialMimoOrigins = new Set(Object.values(MIMO_ENDPOINTS)
+    .flatMap(regions => Object.values(regions))
+    .map(endpoint => new URL(endpoint).origin));
+
+/** 端点已由解析器验证；只对精确官方 HTTPS origin 应用已登记迁移，不改保存配置。 */
+export function resolveOfficialMimoModel(endpoint: string, model: string): string {
+    return officialMimoOrigins.has(new URL(endpoint).origin)
+        ? migrateModelIdentifier(services.mimo, model)
+        : model;
 }

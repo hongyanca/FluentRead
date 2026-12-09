@@ -1,51 +1,44 @@
 # Smart Highlighting
 
-Automatically highlight words in the text to give your reading more focus. Once enabled, Smart Highlighting turns selected words into visual cues for scanning longer passages, locating details and revisiting the text. The complete text remains readable, selectable and copyable, with its original layout.
+Highlight key concepts and high-information terms on-device with a pure-local cross-paragraph TF-IDF engine—zero downloads, instant activation, and zero layout shift (off by default). Configure under **Settings → Translation & Interaction → Web translation → Reading assistance → Smart Highlighting**, and toggle with <kbd>Alt</kbd> + <kbd>H</kbd> (<kbd>Option</kbd> + <kbd>H</kbd> on Mac) once enabled.
 
-Smart Highlighting is a separate reading aid. Bilingual sentence highlighting links original and translated sentences; Smart Highlighting marks words in the text. Each has its own settings.
+<LiveDemo kind="highlight-live" en />
 
-## Use it
+::: info Smart Highlighting vs. Bilingual Sentence Highlight
+**Smart Highlighting** analyzes text locally to mark key terms for faster scanning; **Bilingual Sentence Highlight** lights up matching original and translated sentences on hover (see [Appearance](/en/config/appearance)). Both work independently.
+:::
 
-1. Open **Settings → Translation settings**, then use the **Smart Highlighting** anchor at the top or scroll down to its settings group.
-2. Choose mode, density, colour and drawing style, and check the illustrative preview.
-3. The shortcut is off by default. Turn on **Enable shortcut** to use **Alt+H** (Option+H on macOS) on a web page or in the FluentRead PDF reader. It toggles highlighting for the current page or document. While disabled, it does not intercept this key combination.
-4. You can also enable **Smart Highlighting** from the FluentRead PDF reader toolbar for the current document. Turn it off to clear the marks.
+## Quick start
 
-The top navigation scrolls within the continuous settings page. All groups remain displayed. Smart Highlighting and bilingual sentence highlighting have separate settings groups.
+1. Open **Settings → Translation & Interaction → Web translation → Reading assistance → Smart Highlighting**, adjust density, palette, intensity, and style, and test both **Light / Dark** surfaces and **Highlighted / Original** views in the live preview.
+2. Enable the shortcut, then press <kbd>Alt</kbd> + <kbd>H</kbd> (<kbd>Option</kbd> + <kbd>H</kbd> on Mac) or use the Command Palette on any article to toggle marks for that page. Shortcut-only marks clear on refresh or navigation.
+3. To highlight articles automatically, turn on **Highlight every page automatically**. The FluentRead PDF reader follows this setting and seeds full-document statistics upfront so page 1 immediately benefits from document-wide IDF (scanned PDFs without a text layer cannot be highlighted).
 
-The **Keywords**, **Surprisal** and **Reading aid** tags beside the title explain how it works and what it helps with. Hover, focus with the keyboard or tap a tag to view its explanation. Press Escape or click outside to close it.
+- **Click to look up**: Turn on **Click highlighted words to translate** (alongside [Selection translation](/en/guide/deepseek-harness)) to open the selection card whenever you click a highlighted word.
 
-Preferences are saved in Settings. Web pages stay off by default; changing preferences or downloading a model does not enable web-page highlighting. The popup has no Smart Highlighting entry.
+## How it works: pure-local cross-paragraph TF-IDF
 
-## Modes
+Smart Highlighting runs synchronously inside your browser with **0 MB of downloads, 100% offline execution, and zero text uploads**:
 
-| Mode | Purpose | Processing |
-| --- | --- | --- |
-| Keywords | Quickly spot topic words | Lightweight local algorithm; no model download |
-| Surprisal | Notice words that are less predictable in context | FluentRead downloads Qwen on demand and computes probabilities on your device |
+- **Cross-paragraph IDF**: Tracks document frequency across paragraphs in the active reading band (or across the entire PDF). Generic framing words repeated in every paragraph automatically fade, while paragraph-unique concepts stand out.
+- **Lexical rarity & structural cues**: Combines Han/Kana/Latin word rarity with cues for numbers and metrics, acronyms, camelCase technical terms, quoted or parenthetical terms, and lead-sentence context.
+- **Document-calibrated gradient**: Calibrates heatmap intensity against the document's overall information ceiling so low-information filler paragraphs are not over-emphasized.
 
-Both modes process page text locally. Downloading a model contacts its hosting service; scoring does not send page text there.
+::: tip How to read highlight intensity
+Highlight depth reflects how distinctive a term is within the passage to serve as a visual anchor—it does not establish importance or factual correctness. Unmarked negations, qualifiers, and conditions still matter.
+:::
 
-Surprisal is `−log₂ P(word | preceding text)`. A higher value means the model found the word harder to predict. It does not establish importance, correctness or factual accuracy. Names, rare words and typos can all score highly; unmarked conditions and negations may still matter.
+## Appearance & readability
 
-## Appearance and performance
+- **Styles & light/dark contrast**: Choose **Gradient (default)**, **Soft background**, or **Underline** across six palettes, with adjustable density and intensity. Opacity automatically adapts on dark web pages and PDF Night/OLED themes to keep all levels distinct and legible.
+- **Non-invasive rendering & exclusions**: Uses the native CSS Custom Highlight API so original DOM nodes and text stay untouched. Visible paragraphs process first; code, forms, equations, and navigation are excluded automatically.
+- **Attribution**: Heatmap visual reading cues were inspired by [InfoLens](https://github.com/dqy08/InfoLens/tree/205c45b8fac0b2ded7f8aac764fcba5f6b0719db), implemented independently inside FluentRead with a pure-local cross-paragraph TF-IDF engine.
 
-Manage mode, density, colour and drawing style in **Settings → Translation settings → Smart Highlighting**. In local-model mode, both **Qwen2.5 0.5B** (Basic model) and **Qwen3 0.6B** (Advanced model) cards are displayed side by side on wide screens and stacked on narrow screens. Use the radio beside a card title to select the analysis model; Qwen2.5 0.5B is the default. Each card has one action button in its bottom-right corner: **Download model (size)** before download and **Remove model** afterward. Download and resume first open a confirmation dialog; files are downloaded only after confirmation. Cancel, close or Escape leaves the files unchanged. Removal also requires confirmation and affects only that card’s model files. Choose **Keywords** from the analysis mode selector when a model is unavailable. The preview illustrates appearance rather than model output.
-
-Choose low, medium or high density (high by default; low marks only the key words, medium adds the next tier, high tints every informative word), amber, mint or blue, and a soft background or underline. Appearance and density changes reuse existing scores.
-
-The local model is downloaded and run by FluentRead. It does not depend on AI built into Edge, Firefox or another browser. Qwen2.5 0.5B needs about 490 MB and is the default; the optional Qwen3 0.6B needs about 579 MB. Each uses its own pinned q4f16 ONNX files. Selecting a model does not start a download, and downloaded files are kept separately. The extension uses ONNX Runtime Web in a dedicated Worker and your device's WebGPU to compute scores; analysis works offline once the files are downloaded.
-
-Model download starts only after you confirm the model and size in the download dialog. Model mode requires WebGPU with shader-f16 support. An unavailable page or model displays a reason; you can choose Keywords manually. Page text is never automatically sent to a cloud scorer.
-
-Saved parts are retained when a download is paused or interrupted. Choose **Resume download** and confirm to continue. Selecting another analysis model does not download or delete files; you can also download or manage the unselected card independently. Verification, storage and model-start errors display recovery guidance. Complete model files are not downloaded again. Highlight choices, speed and memory usage depend on the device and text; the newer model does not guarantee more useful reading cues.
-
-Long pages prioritize nearby text and defer analysis during fast scrolling. Turning the feature off cancels work and discards late results. Changes to page text trigger fresh analysis. Editors, forms, code and formulas are excluded from normal body highlighting.
-
-CSS Custom Highlight API support is required; unsupported browsers keep the normal page and show an unavailable state.
-
-## Source
-
-The design draws on [InfoLens](https://github.com/dqy08/InfoLens/tree/205c45b8fac0b2ded7f8aac764fcba5f6b0719db). FluentRead implements it in its own Vue and WXT architecture, with no runtime dependency on the reference repository. Keyword ranking and language-model surprisal remain distinct methods.
-
-In the FluentRead PDF reader, enable **Smart Highlighting** from the toolbar. It uses the selectable text layer and preserves the original page image and layout. Scanned pages without a text layer are excluded.
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/deepseek-harness">Selection translation →</a>
+    <a href="/en/config/appearance">Appearance →</a>
+    <a href="/en/guide/document-translation">Document translation →</a>
+  </div>
+</div>

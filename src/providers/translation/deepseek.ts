@@ -1,5 +1,6 @@
 /**
  * @file src/providers/translation/deepseek.ts
+ * 字幕参考：将后台规范化的相邻 cue 标记交给共用提示模板，供应商协议与返回结构保持原契约。
  *
  * 文件职责：适配 DeepSeek 官方或代理端点，并根据配置选择 Chat Completions 或 Responses 协议进行翻译。
  * 主要内容：从快照解析 thinking/API 模式和 endpoint，将受信选区图片传给 Chat/Responses 多模态模板，执行 Bearer 请求、HTTP/JSON 校验、上报协议对应的 token 用量并清理模型推理标记；路由改写与 Responses 输出读取复用 responses-api 共享模块。 可核对的公开符号包括 buildDeepSeekEndpoint、default:deepseek。
@@ -12,21 +13,14 @@ import {
     deepseekResponsesMsgTemplate,
     getCurrentModel,
 } from '@/src/services/translation/templates';
-import { config } from "@/src/services/config/store";
 import {stripTranslationReasoning as contentPostHandler} from '@/src/core/translation/prompts';
 import { appendOptionalBearer } from './auth';
-import {createHttpStatusError, createImageInputHttpError, readJsonResponse} from '@/src/platform/http/errors';
 import {abortErrorFromSignal, runtimeFetch} from '@/src/platform/http/runtime';
-import {
-    getTranslationProviderConfig,
-    getTranslationImageInput,
-    reportTranslationModelUsage,
-    reportTranslationModelUsageFailure,
-    type TranslationProviderRequest,
-} from '@/src/services/translation/requestSnapshot';
-import type {TranslationProviderConfigSnapshot} from '@/src/services/translation/types';
+import {requireTranslationProviderConfig} from '@/src/services/translation/requestSnapshot';
+import {TRANSLATION_COMPACT_BATCH, type TranslationProviderRequest, type TranslationProviderConfigSnapshot} from '@/src/services/translation/types';
+import {buildAiTemplateInput, createCompactBatchTruncatedError, executeAiJsonRequest} from './aiHttp';
 import {normalizeDeepSeekResponsesUsage, normalizeOpenAICompatibleUsage} from './usage';
-import {buildOpenAIApiEndpoint, readResponsesApiText} from './responses-api';
+import {buildOpenAIApiEndpoint, isIncompleteResponsesApiPayload, readResponsesApiText} from './responses-api';
 
 // 官方已支持 Chat Completion 和 Responses；保留用户所选协议，auto 继续使用 Chat。
 function useResponsesApi(current: TranslationProviderConfigSnapshot) {
@@ -36,70 +30,65 @@ function useResponsesApi(current: TranslationProviderConfigSnapshot) {
 }
 
 async function deepseek(message: TranslationProviderRequest<string>) {
-    const current = getTranslationProviderConfig(message, config);
+    const current = requireTranslationProviderConfig(message);
     const service = message.serviceOverride || current.service;
     if (message.abortSignal?.aborted) throw abortErrorFromSignal(message.abortSignal);
     const headers = new Headers({'Content-Type': 'application/json'});
     appendOptionalBearer(headers, current.token[service]);
 
-    const endpoint = current.proxy[service] || urls[service];
+    const endpoint = current.proxy[service]?.trim() || urls[service];
     const isResponses = useResponsesApi(current);
     const url = buildDeepSeekEndpoint(endpoint, isResponses);
-    const configuredModel = getCurrentModel(service, message.modelOverride, current);
-    const imageInput = getTranslationImageInput(message);
-
+    const configuredModel = getCurrentModel({serviceOverride: service, modelOverride: message.modelOverride, current});
+    const templateParams = buildAiTemplateInput(message, message.origin, service, current);
     const body = isResponses
-        ? deepseekResponsesMsgTemplate(message.origin, message.pageContext, message.summaryPrompt, message.summarySystemPrompt, service, message.targetLanguage, message.modelOverride, current, message.thinkingOverride, imageInput)
-        : deepseekMsgTemplate(message.origin, message.pageContext, message.summaryPrompt, message.summarySystemPrompt, service, message.targetLanguage, message.modelOverride, current, message.thinkingOverride, imageInput);
-    const startedAt = Date.now();
-    let attemptReported = false;
-    try {
-        const resp = await runtimeFetch(url, {
+        ? deepseekResponsesMsgTemplate(templateParams)
+        : deepseekMsgTemplate(templateParams);
+
+    return executeAiJsonRequest({
+        message,
+        current,
+        configuredModel,
+        httpErrorLabel: '翻译失败',
+        invalidJsonMessage: 'DeepSeek 返回的不是有效 JSON',
+        fetch: (abortSignal) => runtimeFetch(url, {
             method: method.POST,
             headers,
             body,
-            signal: message.abortSignal,
-        });
-        if (!resp.ok) {
-            reportTranslationModelUsageFailure(message, undefined, startedAt, configuredModel, resp.status);
-            attemptReported = true;
-            throw getTranslationImageInput(message) ? await createImageInputHttpError(resp, '翻译失败') : createHttpStatusError(resp, '翻译失败');
-        }
-
-        const result = await readJsonResponse<any>(resp, 'DeepSeek 返回的不是有效 JSON');
-        if (message.abortSignal?.aborted) throw abortErrorFromSignal(message.abortSignal);
-        const actualModel = typeof result?.model === 'string' && result.model.trim()
-            ? result.model
-            : configuredModel;
-        const translatedText = isResponses
-            ? extractResponsesContent(result)
-            : extractChatContent(result);
-        reportTranslationModelUsage(message, {
-            ...(isResponses
+            signal: abortSignal,
+        }),
+        resolveUsage: (result, actualModel) => (
+            isResponses
                 ? normalizeDeepSeekResponsesUsage(result?.usage, actualModel)
-                : normalizeOpenAICompatibleUsage(result?.usage, actualModel)),
-            startedAt,
-            durationMs: Math.max(0, Date.now() - startedAt),
-            outcome: 'success',
-            statusCode: resp.status,
-        });
-        attemptReported = true;
-        return translatedText;
-    } catch (error) {
-        if (!attemptReported) {
-            reportTranslationModelUsageFailure(message, error, startedAt, configuredModel);
-        }
-        throw error;
-    }
+                : normalizeOpenAICompatibleUsage(result?.usage, actualModel)
+        ),
+        parseResult: (result, status) => {
+            // 兼容省略 status 的旧代理；显式非完成状态或错误不能作为部分译文成功返回。
+            if (isResponses && isIncompleteResponsesApiPayload(result)) {
+                throw Object.assign(new Error('DeepSeek Responses 未完整完成，已拒绝部分输出'), {
+                    kind: 'response', retryable: false, statusCode: status,
+                });
+            }
+
+            const compactBatch = current[TRANSLATION_COMPACT_BATCH] === true;
+            if (!isResponses && compactBatch && result?.choices?.[0]?.finish_reason === 'length') {
+                throw createCompactBatchTruncatedError(status);
+            }
+            return isResponses
+                ? extractResponsesContent(result, compactBatch)
+                : extractChatContent(result, compactBatch);
+        },
+    });
 }
 
-function extractChatContent(result: any): string {
+function extractChatContent(result: any, compactBatch = false): string {
     const content = result?.choices?.[0]?.message?.content;
 
     if (typeof content !== 'string') {
         throw new Error('DeepSeek 返回数据格式异常：缺少 choices[0].message.content');
     }
 
+    if (compactBatch) return content;
     // 页面只渲染最终的 message.content；reasoning_content 等 DeepSeek 思考字段会被
     // 主动忽略，绝不能进入页面。
     const text = contentPostHandler(content);
@@ -107,8 +96,9 @@ function extractChatContent(result: any): string {
     return text;
 }
 
-function extractResponsesContent(result: any): string {
+function extractResponsesContent(result: any, compactBatch = false): string {
     const text = readResponsesApiText(result);
+    if (compactBatch) return text;
 
     const translated = contentPostHandler(text);
     if (!translated) {

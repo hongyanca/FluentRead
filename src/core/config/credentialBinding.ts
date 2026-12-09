@@ -12,6 +12,7 @@ import {
 } from './catalog';
 import {
     getAliyunTranslationEndpoint,
+    getHuanYuanEndpoint,
     getMimoEndpoint,
     MINIMAX_ENDPOINTS,
     tongyiTokenPlanUrl,
@@ -88,6 +89,7 @@ function configuredTongyiDestinations(config: Config): string {
     const configuredModels = [
         resolveConfiguredModel(config.model[service], config.customModel[service]),
         resolveConfiguredModel(config.documentModel[service], config.documentCustomModel[service]),
+        ...Object.values(config.featureModels).map(mapping => mapping[service] || ''),
     ];
     return Array.from(new Set(configuredModels.map((model) => (
         model === currentModelIds.tongyiTokenPlan
@@ -155,6 +157,9 @@ function tokenCredentialDestination(config: Config, service: string, customEndpo
     }
     if (service === services.mimo) {
         return urlDestination(service, getMimoEndpoint(config.mimoBillingPlan, config.mimoRegion));
+    }
+    if (service === services.huanYuan) {
+        return urlDestination(service, getHuanYuanEndpoint(config.serviceRegion?.[service]));
     }
     if (service === services.tongyi) {
         return `urls:${configuredTongyiDestinations(config)}`;

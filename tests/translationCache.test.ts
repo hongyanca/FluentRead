@@ -10,6 +10,7 @@ import {
   TRANSLATION_CACHE_MAX_ENTRY_BYTES,
   TRANSLATION_CACHE_MEMORY_ENTRIES,
   TRANSLATION_CACHE_TTL_MS,
+  TRANSLATION_CACHE_TOUCH_FLUSH_MS,
   buildTranslationCacheKey,
   canonicalize,
   translationCache,
@@ -540,6 +541,20 @@ describe('translation cache delayed operation races', () => {
     await expect(translationCache.get('victim', 2_001)).resolves.toBeNull();
   });
 
+  it('keeps batch cold hits that land after an unrelated write', async () => {
+    await translationCacheDb.entries.bulkPut([record('batch-a'), record('batch-b')]);
+    let resolveRead!: (value: (TranslationCacheRecord | undefined)[]) => void;
+    vi.spyOn(translationCacheDb.entries, 'bulkGet').mockReturnValueOnce(new Promise((resolve) => {
+      resolveRead = resolve;
+    }) as never);
+    const pending = translationCache.getMany(['batch-a', 'batch-b', 'missing'], 2_000);
+    await translationCache.set('unrelated', 'value', 2_000);
+    resolveRead([record('batch-a'), record('batch-b'), undefined]);
+    await expect(pending).resolves.toEqual([record('batch-a').translation, record('batch-b').translation, null]);
+    await translationCache.getStats(2_000);
+    await expect(translationCacheDb.entries.get('batch-a')).resolves.toMatchObject({ lastAccessedAt: 2_000 });
+  });
+
   it.each(['evicted', 'replaced', 'cleared'])('does not revive a committed write whose return is delayed until it is %s', async (state) => {
     await translationCacheDb.entries.bulkPut(Array.from({ length: 99 }, (_, index) => (
       record(`keep-${index}`, { lastAccessedAt: 2_000 + index })
@@ -649,5 +664,221 @@ describe('translation cache delayed operation races', () => {
     await vi.waitFor(() => expect(clearing).toBeDefined());
     await clearing;
     await expect(translationCacheDb.entries.count()).resolves.toBe(0);
+  });
+});
+
+describe('translation cache definite oversize rejection', () => {
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    await resetCache();
+  });
+
+  it.each([
+    ['ordinary key', `v3:${'a'.repeat(64)}`],
+    ['large key', 'k'.repeat(TRANSLATION_CACHE_MAX_ENTRY_BYTES - 1)],
+  ])('counts an exact-limit %s but skips encoding its MAX+1 replacement', async (_label, key) => {
+    const value = 'x'.repeat(TRANSLATION_CACHE_MAX_ENTRY_BYTES - key.length);
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+
+    await expect(translationCache.set(key, value, 1_000)).resolves.toBe(true);
+    expect(encode).toHaveBeenCalledTimes(2);
+    const before = await translationCacheDb.entries.get(key);
+    expect(before).toMatchObject({translation: value, byteSize: TRANSLATION_CACHE_MAX_ENTRY_BYTES});
+    encode.mockClear();
+
+    await expect(translationCache.set(key, `${value}x`, 2_000)).resolves.toBe(false);
+    await expect(translationCacheDb.entries.get(key)).resolves.toEqual(before);
+    await expect(translationCache.getStats(2_000)).resolves.toMatchObject({
+      bytes: TRANSLATION_CACHE_MAX_ENTRY_BYTES, entries: 1,
+    });
+    expect(encode).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Chinese', '中', 3],
+    ['lone high surrogate', '\ud800', 3],
+    ['lone low surrogate', '\udc00', 3],
+    ['valid surrogate pair', '\ud83d\ude42', 4],
+  ] as const)('keeps native byte accounting for %s with an inconclusive unit bound', async (_label, unit, unitBytes) => {
+    const key = `v3:${'a'.repeat(64)}`;
+    const value = unit.repeat(Math.floor((TRANSLATION_CACHE_MAX_ENTRY_BYTES - key.length) / unitBytes) + 1);
+    expect(key.length + value.length).toBeLessThan(TRANSLATION_CACHE_MAX_ENTRY_BYTES);
+    expect(new TextEncoder().encode(key).byteLength + new TextEncoder().encode(value).byteLength)
+      .toBeGreaterThan(TRANSLATION_CACHE_MAX_ENTRY_BYTES);
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+
+    await expect(translationCache.set(key, value, 1_000)).resolves.toBe(false);
+    await expect(translationCacheDb.entries.count()).resolves.toBe(0);
+    await expect(translationCache.getStats(1_000)).resolves.toMatchObject({bytes: 0, entries: 0});
+    expect(encode).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the old UTF-16 fallback limit when TextEncoder is unavailable', async () => {
+    vi.stubGlobal('TextEncoder', undefined);
+    const key = 'f';
+    const value = 'x'.repeat(TRANSLATION_CACHE_MAX_ENTRY_BYTES / 2 - key.length);
+
+    await expect(translationCache.set(key, value, 1_000)).resolves.toBe(true);
+    const before = await translationCacheDb.entries.get(key);
+    expect(before?.byteSize).toBe(TRANSLATION_CACHE_MAX_ENTRY_BYTES);
+    await expect(translationCache.set(key, `${value}x`, 2_000)).resolves.toBe(false);
+    await expect(translationCache.set(key, 'x'.repeat(TRANSLATION_CACHE_MAX_ENTRY_BYTES), 2_000)).resolves.toBe(false);
+    await expect(translationCacheDb.entries.get(key)).resolves.toEqual(before);
+    await expect(translationCache.getStats(2_000)).resolves.toMatchObject({
+      bytes: TRANSLATION_CACHE_MAX_ENTRY_BYTES, entries: 1,
+    });
+  });
+
+  it('keeps the existing row, hot value and pending touch until its original flush after an oversized replacement', async () => {
+    const key = 'pending-oversize';
+    await expect(translationCache.set(key, 'old value', 1_000)).resolves.toBe(true);
+    const before = await translationCacheDb.entries.get(key);
+    const totals = await translationCacheDb.totals.get('totals');
+    vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+    try {
+      const get = vi.spyOn(translationCacheDb.entries, 'get');
+      const transaction = vi.spyOn(translationCacheDb, 'transaction');
+      const bulkPut = vi.spyOn(translationCacheDb.entries, 'bulkPut');
+      const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+      await expect(translationCache.get(key, 2_000)).resolves.toBe('old value');
+      expect(get).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(1);
+
+      await expect(translationCache.set(key,
+        'x'.repeat(TRANSLATION_CACHE_MAX_ENTRY_BYTES - key.length + 1),
+        1_000 + TRANSLATION_CACHE_TTL_MS + 1)).resolves.toBe(false);
+      expect(transaction).not.toHaveBeenCalled();
+      await expect(translationCache.get(key, 2_000)).resolves.toBe('old value');
+      expect(get).not.toHaveBeenCalled();
+      await expect(translationCacheDb.entries.get(key)).resolves.toEqual(before);
+      await expect(translationCacheDb.totals.get('totals')).resolves.toEqual(totals);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(TRANSLATION_CACHE_TOUCH_FLUSH_MS - 1);
+      expect(bulkPut).not.toHaveBeenCalled();
+      await expect(translationCacheDb.entries.get(key)).resolves.toEqual(before);
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(async () => {
+        await expect(translationCacheDb.entries.get(key)).resolves.toEqual({...before, lastAccessedAt: 2_000});
+      });
+      expect(bulkPut).toHaveBeenCalledOnce();
+      await expect(translationCacheDb.totals.get('totals')).resolves.toEqual(totals);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(encode).not.toHaveBeenCalled();
+    } finally {
+      try {
+        await translationCache.clear();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it('retains non-string coercion and original coercion error identity on the native path', async () => {
+    const convert = vi.fn(() => 'x'.repeat(TRANSLATION_CACHE_MAX_ENTRY_BYTES));
+    const value = {toString: convert} as unknown as string;
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+    await expect(translationCache.set('coercion', value, 1_000)).resolves.toBe(false);
+    expect(convert).toHaveBeenCalledOnce();
+    expect(encode).toHaveBeenCalledTimes(2);
+
+    const failure = new Error('coercion failed');
+    const fail = vi.fn(() => {throw failure;});
+    encode.mockClear();
+    await expect(translationCache.set({toString: fail} as unknown as string, 'value', 1_000)).rejects.toBe(failure);
+    expect(fail).toHaveBeenCalledOnce();
+    expect(encode).toHaveBeenCalledOnce();
+    await expect(translationCacheDb.entries.count()).resolves.toBe(0);
+  });
+
+  it('keeps a normal encoder failure but safely rejects a definitely oversized primitive without encoding', async () => {
+    const failure = new RangeError('controlled encoding allocation failure');
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode').mockImplementation(() => {throw failure;});
+
+    await expect(translationCache.set('ordinary', 'value', 1_000)).rejects.toBe(failure);
+    expect(encode).toHaveBeenCalledOnce();
+    encode.mockClear();
+    await expect(translationCache.set('oversized', 'x'.repeat(TRANSLATION_CACHE_MAX_ENTRY_BYTES), 1_000)).resolves.toBe(false);
+    await expect(translationCacheDb.entries.count()).resolves.toBe(0);
+    expect(encode).not.toHaveBeenCalled();
+  });
+
+  it('throttles redundant expired scans on burst writes under capacity and coalesces startup cleanup', async () => {
+    await translationCache.setLimits({maxBytes: TRANSLATION_CACHE_MAX_BYTES, maxEntries: 100}, 10_000);
+    const whereSpy = vi.spyOn(translationCacheDb.entries, 'where');
+
+    // 启动紧邻的 cleanup 在 2 秒内与 setLimits 合并，不重复扫库。
+    await translationCache.cleanup(10_500);
+    expect(whereSpy).not.toHaveBeenCalled();
+
+    // 容量内 60 秒窗口内的连续单条与批量写入跳过重复过期全扫。
+    await expect(translationCache.set('burst-1', '译文1', 11_000)).resolves.toBe(true);
+    await expect(translationCache.setMany([
+      {key: 'burst-2', value: '译文2'},
+      {key: 'burst-3', value: '译文3'},
+    ], 11_500)).resolves.toBe(2);
+    expect(whereSpy).not.toHaveBeenCalled();
+
+    // 超过 60 秒或超过 2 秒维护合并窗后恢复扫描与清理。
+    await expect(translationCache.set('after-window', '译文4', 80_000)).resolves.toBe(true);
+    expect(whereSpy).toHaveBeenCalledTimes(1);
+    await translationCache.cleanup(90_000);
+    expect(whereSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('canonicalizes empty objects, reuses key shapes/memoized hashes, and evicts cleanly beyond capacity', () => {
+    expect(canonicalize({})).toBe('{}');
+    expect(canonicalize({a: 1, b: 2})).toBe('{"a":1,"b":2}');
+    expect(canonicalize({a: 3, b: 4})).toBe('{"a":3,"b":4}');
+    expect(canonicalize({c: 5})).toBe('{"c":5}');
+    expect(canonicalize({d: 6})).toBe('{"d":6}');
+    expect(canonicalize({e: 7})).toBe('{"e":7}');
+    expect(canonicalize({f: 8})).toBe('{"f":8}');
+    expect(canonicalize({a: 6, b: 7})).toBe('{"a":6,"b":7}');
+    expect(canonicalize({a: 'line\n"quoted"'})).toBe('{"a":"line\\n\\"quoted\\""}');
+    for (let i = 0; i < 270; i += 1) {
+      expect(canonicalize({[`k_${i}`]: i, a: true})).toBe(`{"a":true,"k_${i}":${i}}`);
+    }
+    const repeated = buildTranslationCacheKey({text: 'same-item', to: 'zh-CN'});
+    expect(buildTranslationCacheKey({text: 'same-item', to: 'zh-CN'})).toBe(repeated);
+    // 超长 payload（> 2048 字符）不进入键备忘录，仍生成精确 SHA-256 键
+    const hugeKey = buildTranslationCacheKey({text: 'x'.repeat(2100), to: 'zh-CN'});
+    expect(hugeKey).toMatch(/^v3:[0-9a-f]{64}$/);
+    expect(buildTranslationCacheKey({text: 'x'.repeat(2100), to: 'zh-CN'})).toBe(hugeKey);
+    for (let i = 0; i < 520; i += 1) {
+      expect(buildTranslationCacheKey({text: `memo-${i}`, to: 'zh-CN'})).toMatch(/^v3:[0-9a-f]{64}$/);
+    }
+  });
+
+  it('awaits an in-flight timer-triggered touch flush before maintenance reads persisted LRU order', async () => {
+    await translationCache.set('in-flight-touch', '译文', 1_000);
+    const actualBulkGet = translationCacheDb.entries.bulkGet.bind(translationCacheDb.entries);
+    let releaseFlush!: () => void;
+    let flushEntered!: () => void;
+    const flushStarted = new Promise<void>((resolve) => {flushEntered = resolve;});
+    const flushGate = new Promise<void>((resolve) => {releaseFlush = resolve;});
+    vi.spyOn(translationCacheDb.entries, 'bulkGet').mockImplementationOnce((async (keys: string[]) => {
+      flushEntered();
+      await flushGate;
+      return actualBulkGet(keys);
+    }) as never);
+
+    await translationCache.get('in-flight-touch', 9_000);
+    await flushStarted;
+    // 在首次 flush 仍阻塞在 bulkGet 期间再次命中缓存，会产生新的待刷 touch 与 timer；
+    // getStats 必须把两轮 touch 全部刷完后再返回。
+    await translationCache.get('in-flight-touch', 10_500);
+    let statsResolved = false;
+    const statsPromise = translationCache.getStats(10_500).then((stats) => {
+      statsResolved = true;
+      return stats;
+    });
+    await Promise.resolve();
+    expect(statsResolved).toBe(false);
+    releaseFlush();
+    await statsPromise;
+    await expect(translationCacheDb.entries.get('in-flight-touch')).resolves.toMatchObject({lastAccessedAt: 10_500});
   });
 });

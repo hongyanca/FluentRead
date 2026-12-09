@@ -1,24 +1,32 @@
 <!--
  @file src/app/options/OptionsApp.vue
  文件职责：实现扩展 Options 页的顶层布局，组织设置导航、全局搜索结果和学习中心入口，并把选中分区交给对应 feature UI。
- 主要内容：侧栏展示品牌与多语言宣传语；关于页以随界面语言显示产品名的宽幅品牌介绍、项目链接卡片、开源项目下方的微信交流按钮和独立赞赏区组织内容，联系二维码与赞赏码在当前页弹窗展示；渲染默认展开的分组侧栏、窄屏分类选择和全局搜索；普通设置连续展示并提供顶部滚动定位导航，统计保留任务视图切换，智能高亮锚点及搜索入口随脚本版能力隐藏，服务目录使用完整工作区，复用 settingsNavigation 的项目解析/过滤逻辑，在 SettingsSections 与 LearningCenter 之间切换并重置内容区滚动，同步 URL hash 的深链接与前进后退导航，兼容模型用量迁入翻译统计后的旧链接；界面根节点注册在卸载时只释放本页面句柄。
- 模块边界：组件负责页面壳、导航状态和主题、界面皮肤根属性同步，不定义具体配置字段、不直接写 browser.storage，也不实现词汇仓库；设置表单、收藏与阅读记录业务由各 feature 组件拥有。
+ 主要内容：页面名称由 main 辅助技术标签提供，内容直接从统一的紧凑页内导航或表单开始，不再渲染重复页面标题；侧栏展示品牌与多语言宣传语；关于页以随界面语言显示产品名的宽幅品牌介绍、项目链接卡片、开源项目下方的微信交流按钮和独立赞赏区组织内容，联系二维码与赞赏码在当前页弹窗展示；渲染默认展开的分组侧栏、窄屏分类选择和全局搜索，搜索只在同次派生内复用原始查询的小写值和语言入口判断，语言恢复查询优先展示现有软件语言入口并定位选择控件；普通设置连续展示并提供顶部滚动定位导航，统计保留任务视图切换，智能高亮锚点及搜索入口随脚本版能力隐藏，服务目录使用完整工作区，复用 settingsNavigation 的项目解析/过滤逻辑，在 SettingsSections 与 LearningCenter 之间切换并重置内容区滚动，通过当前导航 getter 向迟到学习面板提供可见性，同步 URL hash 的深链接与前进后退导航，URL 目标仅接受当前分区登记的具体设置或可用分类并复用已有滚动定位，兼容模型用量迁入翻译统计后的旧链接；界面根节点注册在卸载时只释放本页面句柄。
+ 模块边界：组件负责页面壳、导航状态和主题、界面字体根属性同步（Popup 皮肤仅作用于扩展弹窗与设置页内的局部预览容器，不改动 Options 根节点），不定义具体配置字段、不直接写 browser.storage，也不实现词汇仓库；设置表单、收藏与阅读记录业务由各 feature 组件拥有；学习栏目加载失败的重载动作在普通设置页保留栏目参数，页内设置只重载宿主文档。
 -->
 <template>
-  <div class="settings-app" :class="{'has-overlay-close': Boolean(props.onClose)}">
+  <div class="settings-app" :class="{'has-overlay-close': Boolean(props.onClose)}" @click="dismissSearchOutside">
     <aside class="sidebar">
       <a class="brand" :href="websiteUrl" target="_blank" rel="noopener noreferrer" :aria-label="t('options.aboutWebsite')" :title="t('options.aboutWebsite')">
         <img :src="iconUrl" alt="" />
         <div class="brand-copy">
-          <strong>流畅阅读</strong>
+          <strong data-i18n-ignore>{{ t('common.brand') }}</strong>
           <p class="sidebar-tagline" data-testid="brand-tagline" data-i18n-ignore>{{ t('brand.tagline') }}</p>
         </div>
       </a>
 
-          <label class="search-box">
-            <UiIcon name="search" :size="16" />
-            <input v-model.trim="query" type="search" :placeholder="t('options.search')" :aria-label="t('options.search')" @keydown.esc="query = ''" />
-          </label>
+      <label class="search-box">
+        <UiIcon name="search" :size="16" />
+        <input
+          ref="searchInput"
+          v-model.trim="query"
+          type="search"
+          :placeholder="t('options.search')"
+          :aria-label="t('options.search')"
+          @keydown.esc="query = ''"
+          @keydown.down="focusSearchResult"
+        />
+      </label>
 
       <nav ref="navigationElement" :aria-label="t('options.navLabel')">
         <section v-for="(group, index) in localizedNavigationGroups" :key="group.label" class="nav-group">
@@ -48,10 +56,9 @@
       </select>
     </aside>
 
-    <main class="workspace">
-      <h1 class="settings-content-title">{{ activeItem.title }}</h1>
-      <header v-show="((activePanels.length || hasSectionAnchors) && !userscriptUnavailableSection) || props.onClose" class="topbar">
-        <nav v-if="activePanels.length && !userscriptUnavailableSection" class="settings-page-tabs" :aria-label="t('options.categories')">
+    <main class="workspace" :aria-label="activeItem.title">
+      <header v-show="((activePanels.length || hasSectionAnchors) && !userscriptUnavailableSection) || props.onClose || props.onOpenInNewTab" class="topbar">
+        <nav v-if="activePanels.length && !userscriptUnavailableSection" class="settings-page-tabs settings-subnavigation" :aria-label="t('options.categories')">
         <button v-for="panel in activePanels" :key="panel.id" type="button" :data-settings-category="panel.id" :aria-current="activePanel === panel.id ? 'true' : undefined" @click="selectPanel(panel.id)">{{ t(panel.labelKey) }}</button>
       </nav>
         <SettingsSectionNavigation
@@ -63,19 +70,32 @@
           @availability-change="hasSectionAnchors = $event"
           @navigate="cancelPendingSearchReveal?.()"
         />
-        <button v-if="props.onClose" type="button" class="userscript-settings-close" :aria-label="t('common.close')" :title="t('common.close')" @click="props.onClose()">
-          <UiIcon name="close" :size="18" />
-        </button>
+        <div v-if="props.onOpenInNewTab || props.onClose" class="userscript-settings-topbar-actions">
+          <button
+            v-if="props.onOpenInNewTab"
+            type="button"
+            class="userscript-settings-newtab"
+            data-testid="userscript-open-in-new-tab"
+            :aria-label="t('userscript.quickPanel.openInNewTab')"
+            :title="t('userscript.quickPanel.openInNewTab')"
+            @click="props.onOpenInNewTab()"
+          >
+            <UiIcon name="external" :size="15" />
+            <span>{{ t('userscript.quickPanel.openInNewTab') }}</span>
+          </button>
+          <button v-if="props.onClose" type="button" class="userscript-settings-close" :aria-label="t('common.close')" :title="t('common.close')" @click="props.onClose()">
+            <UiIcon name="close" :size="18" />
+          </button>
+        </div>
       </header>
 
-      <div v-if="query && filteredResults.length" class="search-results">
-        <button v-for="result in filteredResults" :key="result.id" type="button" @click="selectResult(result)">
-          <span><strong>{{ result.label }}</strong><small>{{ result.searchDescription }}</small></span><b>{{ t('options.open') }} →</b>
+      <div v-if="query && filteredResults.length" ref="searchResultsElement" class="search-results" role="listbox" :aria-label="t('options.search')" @keydown="handleSearchResultsKeydown" @keydown.esc.stop.prevent="closeSearchResults">
+        <button v-for="result in filteredResults" :key="result.id" type="button" role="option" @click="selectResult(result)">
+          <span><strong>{{ result.label }}</strong><small>{{ result.searchDescription }}</small></span>
+          <UiIcon name="arrow-right" :size="14" />
         </button>
       </div>
       <div v-else-if="query" class="search-empty">{{ t('options.searchEmpty', {query}) }}</div>
-
-
 
       <section ref="settingsContentElement" class="settings-card" :class="{ 'services-view': activeSection === 'settings-services', 'translation-center-view': activeSection === 'settings-translation-center', 'vocabulary-view': activeSection === 'settings-vocabulary' }" :aria-label="activeItem.heading">
         <KeepAlive>
@@ -87,7 +107,7 @@
           <header class="about-hero">
             <div class="about-intro">
               <div class="about-identity">
-                <img class="about-logo" :src="iconUrl" alt="流畅阅读图标" />
+                <img class="about-logo" :src="iconUrl" alt="" />
                 <div>
                   <strong>{{ t('common.brand') }}</strong>
                   <span class="about-version">V{{ version }} · {{ t('options.aboutHeroDescription') }}</span>
@@ -96,7 +116,7 @@
               <h2 data-i18n-ignore>{{ t('brand.tagline') }}</h2>
             </div>
           </header>
-          <div class="about-grid">
+          <div class="about-grid" :class="{ 'about-grid-single': !sponsorEnabled }">
             <section class="about-panel about-links-panel" :aria-label="t('options.aboutLearnMore')">
               <h3>{{ t('options.aboutLearnMore') }}</h3>
               <p class="about-panel-description">{{ t('options.aboutLinksDescription') }}</p>
@@ -107,6 +127,7 @@
                   <UiIcon name="external" :size="16" />
                 </a>
                 <button
+                  v-if="sponsorEnabled"
                   ref="wechatContactTrigger"
                   class="about-wechat-contact"
                   type="button"
@@ -119,7 +140,7 @@
                 </button>
               </div>
             </section>
-            <article class="about-panel about-support-panel">
+            <article v-if="sponsorEnabled" class="about-panel about-support-panel">
               <h3>{{ t('popup.donationTitle') }}</h3>
               <p class="about-panel-description">{{ t('options.aboutThanks') }}</p>
               <div class="about-support-options">
@@ -133,7 +154,7 @@
                   @click="openQrPreview('support')"
                 >
                   <!-- 绑定表达式让模板编译器保留 public 路径，避免再打包一份带 hash 的同图。 -->
-                  <img class="about-support-qr" :src="approveUrl" :alt="t('popup.donationCodeAlt')" width="1152" height="1152" />
+                  <img class="about-support-qr" :src="getSupportImageUrl(approveUrl)" :alt="t('popup.donationCodeAlt')" width="1152" height="1152" />
                   <span>{{ t('popup.donationWechat') }}</span>
                 </button>
                 <a class="about-support-method about-support-kofi-link" data-support-method="kofi" href="https://ko-fi.com/thinkstu" target="_blank" rel="noopener noreferrer">
@@ -156,6 +177,7 @@
 
     </main>
     <el-dialog
+      v-if="sponsorEnabled"
       v-model="approvePreviewVisible"
       class="about-qr-dialog"
       :class="qrPreviewKind === 'contact' ? 'about-wechat-contact-dialog' : 'about-approve-dialog'"
@@ -169,7 +191,7 @@
     >
       <img
         class="about-approve-preview"
-        :src="qrPreviewKind === 'contact' ? wechatContactUrl : approveUrl"
+        :src="qrPreviewUrl"
         :alt="qrPreviewKind === 'contact' ? t('options.aboutWechatContactCodeAlt') : t('popup.donationCodeAlt')"
         :width="qrPreviewKind === 'contact' ? 888 : 1152"
         :height="qrPreviewKind === 'contact' ? 1131 : 1152"
@@ -179,9 +201,22 @@
 </template>
 
 <script setup lang="ts">
+import '@/src/features/settings/ui/components/settings-navigation.css'
 import UiIcon from '@/src/ui/components/UiIcon.vue'
-import wechatContactUrl from './assets/wechat-contact.jpg'
-import {SETTINGS_TABBED_SECTION_IDS, settingsPagePanels, resolveSettingsPanel, filterNavigationItems, filterSettingsSearchTargets, isUiLanguageSearch, settingsSearchTargets} from '@/src/features/settings/model/navigation';
+import {getSupportImageUrl, getContactImageUrl} from './aboutImages'
+import {
+  SETTINGS_TABBED_SECTION_IDS,
+  settingsPagePanels,
+  resolveSettingsPanel,
+  filterNavigationItems,
+  filterSettingsSearchTargets,
+  isUiLanguageSearch,
+  settingsSearchTargets,
+  navigationGroups,
+  navigationItems,
+  resolveNavigationItem,
+  resolveRequestedSection,
+} from '@/src/features/settings/model/navigation';
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import SettingsNavigationIcon from '@/src/features/settings/ui/SettingsNavigationIcon.vue'
 import SettingsSectionNavigation from '@/src/features/settings/ui/components/SettingsSectionNavigation.vue'
@@ -189,17 +224,11 @@ const SettingsSections = defineAsyncComponent(() => import('@/src/features/setti
 const LearningCenter = defineAsyncComponent(() => import('@/src/features/settings/ui/LearningCenter.vue'))
 import {useUiI18n} from '@/src/ui/i18n'
 import {
-  navigationGroups,
-  navigationItems,
-  resolveNavigationItem,
-  resolveRequestedSection,
-} from '@/src/features/settings/model/navigation'
-import {
   config as runtimeConfig,
   configReady,
   subscribeConfig,
 } from '@/src/services/config/store'
-import {applyInterfaceFont, applyInterfaceSkin, applyInterfaceTheme, registerInterfaceAppearanceRoot} from '@/src/ui/interfaceAppearance'
+import {applyInterfaceFont, applyInterfaceTheme, registerInterfaceAppearanceRoot} from '@/src/ui/interfaceAppearance'
 import {browserCapabilities} from '@/src/platform/browser/capabilities'
 
 const props = defineProps<{
@@ -207,20 +236,27 @@ const props = defineProps<{
   queryRoot?: ParentNode | null
   settingsHashPrefix?: string
   initialSection?: string
+  initialService?: string
   locationRouting?: 'internal'
   onClose?: () => void
+  onOpenInNewTab?: () => void
 }>()
 let disposed = false
 const version = process.env.VUE_APP_VERSION
+const sponsorEnabled = computed(() => browserCapabilities.browser !== 'safari')
 const websiteUrl = 'https://read.thinkstu.com'
 const iconUrl = globalThis.__FLUENTREAD_ICON_DATA__ || '/icon/128.png'
 const approveUrl = globalThis.__FLUENTREAD_APPROVE_DATA__ || '/misc/approve.jpg'
 const approvePreviewVisible = ref(false)
+const qrPreviewUrl = ref<string>()
 const approvePreviewTrigger = ref<HTMLButtonElement | null>(null)
 const wechatContactTrigger = ref<HTMLButtonElement | null>(null)
 const qrPreviewKind = ref<'contact' | 'support'>('support')
 function openQrPreview(kind: 'contact' | 'support') {
+  if (!sponsorEnabled.value) return
+  const nextUrl = kind === 'contact' ? getContactImageUrl() : getSupportImageUrl(approveUrl)
   qrPreviewKind.value = kind
+  qrPreviewUrl.value = nextUrl
   approvePreviewVisible.value = true
 }
 function restoreApprovePreviewFocus() {
@@ -230,12 +266,55 @@ function restoreApprovePreviewFocus() {
 }
 const aboutLinks = [
   {href: websiteUrl, icon: 'globe', label: 'options.aboutWebsite', description: 'options.aboutWebsiteDescription'},
-  {href: 'https://fluent.thinkstu.com/', icon: 'book', label: 'options.aboutDocs', description: 'options.aboutDocsDescription'},
+  {href: 'https://read.thinkstu.com/guide/getting-started', icon: 'book', label: 'options.aboutDocs', description: 'options.aboutDocsDescription'},
   {href: 'https://github.com/Bistutu/FluentRead', icon: 'card', label: 'options.aboutProject', description: 'options.aboutProjectDescription'},
   {href: 'https://github.com/Bistutu/FluentRead/issues', icon: 'info', label: 'options.aboutFeedback', description: 'options.aboutFeedbackDescription'},
 ]
 const {t, translateLegacy} = useUiI18n()
 const query = ref('')
+const searchInput = ref<HTMLInputElement>()
+const searchResultsElement = ref<HTMLElement>()
+
+function dismissSearchOutside(event: MouseEvent) {
+  if (query.value && event.target instanceof Element && !event.target.closest('.search-box, .search-results, .search-empty')) {
+    query.value = ''
+  }
+}
+
+function focusSearchResult(event: KeyboardEvent) {
+  const result = searchResultsElement.value?.querySelector('button')
+  if (event.isComposing || !result) return
+  event.preventDefault()
+  result.focus()
+}
+
+function handleSearchResultsKeydown(event: KeyboardEvent) {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  const buttons = Array.from(searchResultsElement.value?.querySelectorAll<HTMLButtonElement>('button') ?? [])
+  if (!buttons.length) return
+  event.preventDefault()
+  const current = buttons.indexOf(event.target as HTMLButtonElement)
+  if (event.key === 'Home') {
+    buttons[0].focus()
+    return
+  }
+  if (event.key === 'End') {
+    buttons[buttons.length - 1].focus()
+    return
+  }
+  if (event.key === 'ArrowUp') {
+    if (current <= 0) searchInput.value?.focus()
+    else buttons[current - 1].focus()
+    return
+  }
+  buttons[(current + 1) % buttons.length].focus()
+}
+
+function closeSearchResults() {
+  query.value = ''
+  searchInput.value?.focus()
+}
+
 function sectionFromHash(hash: string): string {
   if (!props.settingsHashPrefix) return hash.replace(/^#/, '')
   const prefix = `${props.settingsHashPrefix}/`
@@ -258,25 +337,38 @@ function toggleGroup(index: number): void {
   else next.add(index)
   expandedGroups.value = next
 }
-const selectedPanels = ref<Record<string, string>>({[activeSection.value]: resolveSettingsPanel(initialDestination)})
-const informationHighlightAvailable = import.meta.env.BROWSER !== 'userscript' && browserCapabilities.browser !== 'userscript'
-const isAvailableSettingsEntry = (entry: {id: string}) => entry.id !== 'information-highlight' || informationHighlightAvailable
-const sectionPanels = computed(() => (settingsPagePanels[activeSection.value] || [])
-  .filter(isAvailableSettingsEntry))
-const activePanels = computed(() => SETTINGS_TABBED_SECTION_IDS.has(activeSection.value) ? settingsPagePanels[activeSection.value] : [])
-const activePanel = computed(() => resolveSettingsPanel(activeSection.value, selectedPanels.value[activeSection.value]))
-function selectPanel(id: string): void {
-  selectSection(activeSection.value, id)
-}
+const isUserscript = import.meta.env.BROWSER === 'userscript' || browserCapabilities.browser === 'userscript'
+const extensionOnlyPanelAvailable = !isUserscript
+const contextMenuAvailable = !isUserscript && browserCapabilities.browser !== 'thunderbird'
 const userscriptUnavailableSections = new Set([
   'settings-image-translation',
   'settings-area-translation',
   'settings-video',
-  'settings-writing',
   'settings-translation-stats',
   'settings-model-usage',
 ])
-const userscriptUnavailableSection = computed(() => browserCapabilities.browser === 'userscript'
+const userscriptUnavailablePanels = new Set(['writing', 'context-menu', 'layout'])
+const isAvailableSettingsEntry = (entry: {id: string; sectionId?: string}) => ((entry.id !== 'information-highlight' && entry.id !== 'edge-ai' && entry.id !== 'scenario-presets') || extensionOnlyPanelAvailable)
+  && (entry.id !== 'context-menu' || contextMenuAvailable)
+  && (!isUserscript || (!userscriptUnavailablePanels.has(entry.id) && (!entry.sectionId || !userscriptUnavailableSections.has(entry.sectionId))))
+function resolveAvailablePanel(sectionId: string, panelOrTargetId?: string): string {
+  const panel = resolveSettingsPanel(sectionId, panelOrTargetId)
+  if (panel === 'context-menu' && !contextMenuAvailable) return 'floating-ball'
+  if (isUserscript && panel === 'writing') return 'input'
+  if (isUserscript && panel === 'layout') return 'translation'
+  return panel
+}
+const selectedPanels = ref<Record<string, string>>({[activeSection.value]: resolveAvailablePanel(initialDestination)})
+const sectionPanels = computed(() => (settingsPagePanels[activeSection.value] || [])
+  .filter(isAvailableSettingsEntry))
+const activePanels = computed(() => SETTINGS_TABBED_SECTION_IDS.has(activeSection.value)
+  ? (settingsPagePanels[activeSection.value] || []).filter(isAvailableSettingsEntry)
+  : [])
+const activePanel = computed(() => resolveAvailablePanel(activeSection.value, selectedPanels.value[activeSection.value]))
+function selectPanel(id: string): void {
+  selectSection(activeSection.value, id)
+}
+const userscriptUnavailableSection = computed(() => isUserscript
   && userscriptUnavailableSections.has(activeSection.value))
 const navigationElement = ref<HTMLElement | null>(null)
 const settingsContentElement = ref<HTMLElement | null>(null)
@@ -297,33 +389,53 @@ let cancelPendingSearchReveal: (() => void) | null = null
 const releaseInterfaceAppearanceRoot = props.appearanceRoot ? registerInterfaceAppearanceRoot(props.appearanceRoot) : () => {}
 
 const navigation = navigationItems
+function reloadLearningPage(tab: string): void {
+  if (props.locationRouting !== 'internal') {
+    const url = new URL(window.location.href)
+    url.searchParams.set('learningTab', tab)
+    window.history.replaceState(window.history.state, '', url)
+  }
+  window.location.reload()
+}
+// getter 在旧 KeepAlive VNode 中仍读取当前导航，异步面板迟到挂载时不会使用过期的布尔快照。
+function isLearningVisible(): boolean {return activeSection.value === 'settings-vocabulary'}
 const contentComponentProps = computed(() => activeSection.value === 'settings-vocabulary'
-  ? {onNavigate: selectSection, initialTab: new URLSearchParams(window.location.search).get('learningTab') || 'saved'}
+  ? {onNavigate: selectSection, onReload: reloadLearningPage, isVisible: isLearningVisible, initialTab: new URLSearchParams(window.location.search).get('learningTab') || 'saved'}
   : {
       activeSection: activeSection.value,
       activePanel: activePanels.value.length ? activePanel.value : undefined,
       appearanceRoot: props.appearanceRoot,
       queryRoot: props.queryRoot,
       settingsHashPrefix: props.settingsHashPrefix,
+      initialService: props.initialService,
       onNavigateSection: selectSection,
     })
 const localizedNavigationGroups = computed(() => navigationGroups.map((group) => ({
   ...group,
   label: translateLegacy(group.label),
-  items: group.items.map((item) => ({
-    ...item,
-    label: translateLegacy(item.label),
-    description: translateLegacy(item.description),
-    heading: translateLegacy(item.heading),
-    summary: translateLegacy(item.summary),
-    kicker: translateLegacy(item.kicker),
-    title: translateLegacy(item.title),
-    detail: translateLegacy(item.detail),
-    searchDescription: item.id === 'settings-interface'
-      ? `${translateLegacy(item.searchDescription)} ${t('settings.interface.font.label')} Inter Noto Sans SC Roboto Source Sans 3 IBM Plex Sans Manrope Nunito Sans LXGW WenKai Noto Serif SC`
-      : translateLegacy(item.searchDescription),
-  })),
-})))
+  items: group.items
+    .filter((item) => !isUserscript || !userscriptUnavailableSections.has(item.id))
+    .map((item) => {
+      const label = isUserscript && item.id === 'settings-writing'
+        ? t('userscript.options.navInput')
+        : isUserscript && item.id === 'settings-interactions'
+          ? t('userscript.options.navFloatingBall')
+          : translateLegacy(item.label)
+      return {
+        ...item,
+        label,
+        description: translateLegacy(item.description),
+        heading: translateLegacy(item.heading).replace('FluentRead', t('common.brand')),
+        summary: translateLegacy(item.summary),
+        kicker: translateLegacy(item.kicker),
+        title: translateLegacy(item.title),
+        detail: translateLegacy(item.detail),
+        searchDescription: item.id === 'settings-interface'
+          ? `${translateLegacy(item.searchDescription)} ${t('settings.interface.font.label')} Inter Noto Sans SC Roboto Source Sans 3 IBM Plex Sans Manrope Nunito Sans LXGW WenKai Noto Serif SC`
+          : translateLegacy(item.searchDescription),
+      }
+    }),
+})).filter((group) => group.items.length > 0))
 const localizedNavigationItems = computed(() => localizedNavigationGroups.value.flatMap((group) => group.items))
 const localizedSearchTargets = computed(() => settingsSearchTargets.filter(isAvailableSettingsEntry).map((target) => ({
   ...target,
@@ -336,7 +448,6 @@ const activeItem = computed(() => localizedNavigationItems.value.find((item) => 
 const unsubscribeInterfaceConfig = subscribeConfig((nextConfig) => {
   if (disposed) return
   syncInterfaceTheme(nextConfig.theme)
-  applyInterfaceSkin(nextConfig.interfaceSkin, props.appearanceRoot)
   applyInterfaceFont(nextConfig.interfaceFont, props.appearanceRoot)
 })
 
@@ -344,39 +455,59 @@ void configReady
   .then(() => {
     if (disposed) return
     syncInterfaceTheme(runtimeConfig.theme)
-    applyInterfaceSkin(runtimeConfig.interfaceSkin, props.appearanceRoot)
     applyInterfaceFont(runtimeConfig.interfaceFont, props.appearanceRoot)
   })
   .catch(() => {
     if (disposed) return
     syncInterfaceTheme('auto')
-    applyInterfaceSkin('default', props.appearanceRoot)
     applyInterfaceFont('system', props.appearanceRoot)
   })
 
 type SearchResult = {id: string; sectionId: string; targetId?: string; panelId?: string; label: string; searchDescription: string}
-const filteredResults = computed<SearchResult[]>(() => [
-  ...Object.entries(settingsPagePanels).flatMap(([sectionId, panels]) => panels
-    .filter(panel => isAvailableSettingsEntry(panel) && query.value && `${t(panel.labelKey)} ${panel.searchTerms}`.toLocaleLowerCase().includes(query.value.toLocaleLowerCase()))
-    .map(panel => ({id: `${sectionId}/${panel.id}`, sectionId, panelId: panel.id, label: t(panel.labelKey), searchDescription: localizedNavigationItems.value.find(item => item.id === sectionId)?.label ?? ''}))),
-  ...filterSettingsSearchTargets(query.value, localizedSearchTargets.value).map(target => ({
-    id: target.id,
-    sectionId: target.sectionId,
-    targetId: target.targetId,
-    label: target.label,
-    searchDescription: target.description,
-  })),
-  ...filterNavigationItems(query.value, localizedNavigationItems.value).map(item => ({
-    id: item.id,
-    sectionId: item.id,
-    label: item.id === 'settings-general' && isUiLanguageSearch(query.value)
-      ? `${t('language.selectorLabel')} / Language`
-      : item.label,
-    searchDescription: item.id === 'settings-general' && isUiLanguageSearch(query.value)
-      ? t('language.settingsDescription')
-      : item.description,
-  })),
-])
+const filteredResults = computed<SearchResult[]>(() => {
+  const searchQuery = query.value
+  if (!searchQuery) return []
+  const keyword = searchQuery.toLocaleLowerCase()
+  const languageSearch = isUiLanguageSearch(searchQuery)
+  const navLabelById = new Map<string, string>(localizedNavigationItems.value.map(item => [item.id, item.label]))
+  const rawResults: SearchResult[] = [
+    ...Object.entries(settingsPagePanels)
+      .filter(([sectionId]) => !isUserscript || !userscriptUnavailableSections.has(sectionId))
+      .flatMap(([sectionId, panels]) => panels
+        .filter(panel => isAvailableSettingsEntry(panel) && `${t(panel.labelKey)} ${panel.searchTerms}`.toLocaleLowerCase().includes(keyword))
+        .map(panel => ({id: `${sectionId}/${panel.id}`, sectionId, panelId: panel.id, label: t(panel.labelKey), searchDescription: navLabelById.get(sectionId) ?? ''}))),
+    ...filterSettingsSearchTargets(searchQuery, localizedSearchTargets.value).map(target => ({
+      id: target.id,
+      sectionId: target.sectionId,
+      targetId: target.targetId,
+      label: target.label,
+      searchDescription: target.description,
+    })),
+    ...filterNavigationItems(searchQuery, localizedNavigationItems.value).map(item => ({
+      id: item.id,
+      sectionId: item.id,
+      label: item.id === 'settings-general' && languageSearch
+        ? `${t('language.selectorLabel')} / Language`
+        : item.label,
+      searchDescription: item.id === 'settings-general' && languageSearch
+        ? t('language.settingsDescription')
+        : item.description,
+    })),
+  ]
+  if (languageSearch) {
+    const languageIndex = rawResults.findIndex(result => result.id === 'settings-general')
+    if (languageIndex > 0) rawResults.unshift(...rawResults.splice(languageIndex, 1))
+  }
+  const seenDestinations = new Set<string>()
+  const results: SearchResult[] = []
+  for (const result of rawResults) {
+    const destination = `${result.sectionId}:${result.targetId ?? ''}:${result.panelId ?? ''}`
+    if (seenDestinations.has(destination)) continue
+    seenDestinations.add(destination)
+    results.push(result)
+  }
+  return results
+})
 
 function selectSection(requestedId: string, panelOrTargetId?: string) {
   if (disposed) return
@@ -387,7 +518,7 @@ function selectSection(requestedId: string, panelOrTargetId?: string) {
   sectionNavigationElement.value?.cancelPendingAnchor()
   searchRevealGeneration += 1
   cancelPendingSearchReveal?.()
-  selectedPanels.value[id] = resolveSettingsPanel(id, panelOrTargetId)
+  selectedPanels.value[id] = resolveAvailablePanel(panelOrTargetId ? id : requestedId, panelOrTargetId)
   expandedGroups.value = new Set([...expandedGroups.value, navigationGroups.findIndex(group => group.items.some(item => item.id === id))])
   activeSection.value = id
   query.value = ''
@@ -434,6 +565,7 @@ async function revealSettingsTarget(result: SearchResult) {
       // 连续表单可能由多个同级 section 组成，目标不一定是首个 section 的后代。
       const target = Array.from(content.querySelectorAll<HTMLElement>(selector)).find(element => element.getClientRects().length)
       if (!target?.getClientRects().length) return
+      if (target.tagName === 'DETAILS' && !target.hasAttribute('open')) target.setAttribute('open', '')
       const targetRect = target.getBoundingClientRect()
       const contentTop = content.getBoundingClientRect().top
       const centerOffset = result.targetId && !target.matches('.settings-section, .settings-page-panel') && targetRect.height < content.clientHeight
@@ -497,9 +629,10 @@ function syncSectionFromHash() {
   const requested = sectionFromHash(window.location.hash)
   const section = resolveRequestedSection(requested)
   const targetId = new URLSearchParams(window.location.search).get('target')
-  // 仅允许导航目录中登记且属于当前分区的目标；不把 URL 当任意 CSS 选择器。
+  // 优先具体设置，再接受当前分区已登记且可用的分类；URL 永远不能成为任意 CSS 或跨分区目标。
   const target = localizedSearchTargets.value.find(item => item.sectionId === section && item.targetId === targetId)
-  selectSection(requested, target?.targetId)
+  const panel = settingsPagePanels[section]?.find(item => item.id === targetId && isAvailableSettingsEntry(item))
+  selectSection(requested, target?.targetId ?? panel?.id)
 }
 
 onMounted(() => {

@@ -1,3 +1,4 @@
+import './helpers/vueDomFixture';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 // Real Vue runtime-dom and client templates; only browser, config and rendering environment ports are controlled.
@@ -8,8 +9,8 @@ const dom = await vi.hoisted(async () => {
         Object.defineProperty(globalThis, name, {configurable: true, writable: true, value: (window as any)[name]});
     }
     const frames = new Map<number, FrameRequestCallback>(); let nextFrame = 0;
-    Object.defineProperty(globalThis, 'requestAnimationFrame', {configurable: true, value: (fn: FrameRequestCallback) => {frames.set(++nextFrame, fn); return nextFrame;}});
-    Object.defineProperty(globalThis, 'cancelAnimationFrame', {configurable: true, value: (id: number) => frames.delete(id)});
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {configurable: true, writable: true, value: (fn: FrameRequestCallback) => {frames.set(++nextFrame, fn); return nextFrame;}});
+    Object.defineProperty(globalThis, 'cancelAnimationFrame', {configurable: true, writable: true, value: (id: number) => frames.delete(id)});
     Object.defineProperty(globalThis, 'ResizeObserver', {configurable: true, value: class {observe() {} unobserve() {} disconnect() {}}});
     Object.defineProperty(globalThis, 'matchMedia', {configurable: true, value: () => ({matches: false})});
     Object.defineProperty(globalThis, 'navigator', {configurable: true, value: {platform: 'Mac', clipboard: {writeText: async () => undefined}}});
@@ -17,7 +18,8 @@ const dom = await vi.hoisted(async () => {
 });
 const external = vi.hoisted(() => ({
     ports: [] as any[], config: {} as any, subscribers: new Set<(value: any) => void>(),
-    connect: vi.fn(), sendMessage: vi.fn(), onConnect: new Set<(port: any) => void>(),
+    configReady: Promise.resolve() as Promise<void>, echoOnSubscribe: false,
+    connect: vi.fn(), sendMessage: vi.fn(), savePreferences: vi.fn(), onConnect: new Set<(port: any) => void>(),
     removed: new Set<Function>(), updated: new Set<Function>(), alarms: new Set<Function>(),
     requests: [] as Array<{url: string; headers: Headers; body: any; signal: AbortSignal; settle: () => void; complete: () => void}>,
 }));
@@ -27,9 +29,14 @@ vi.mock('webextension-polyfill', () => ({default: {extension: {inIncognitoContex
 }, tabs: {onRemoved: {addListener: (fn: Function) => external.removed.add(fn)}, onUpdated: {addListener: (fn: Function) => external.updated.add(fn)}},
 alarms: {create: async () => undefined, onAlarm: {addListener: (fn: Function) => external.alarms.add(fn)}}}}));
 vi.mock('@/src/services/config/store', () => ({
-    config: external.config, configReady: Promise.resolve(),
-    subscribeConfig: (listener: (value: any) => void) => {external.subscribers.add(listener); return () => external.subscribers.delete(listener);},
-    requestConfigPatch: async (patch: any) => {Object.assign(external.config, patch); external.subscribers.forEach(listener => listener({...external.config}));},
+    config: external.config,
+    get configReady() { return external.configReady; },
+    subscribeConfig: (listener: (value: any) => void) => {
+        external.subscribers.add(listener);
+        if (external.echoOnSubscribe) listener({...external.config});
+        return () => external.subscribers.delete(listener);
+    },
+    requestConfigPatch: (patch: unknown) => external.savePreferences(patch),
 }));
 vi.mock('@/src/ui/i18n', async () => {
     const {ref} = await import('vue');
@@ -42,13 +49,14 @@ vi.mock('@/src/platform/storage/harnessSessionRepository', () => ({harnessSessio
     upsertTurn: async () => true, get: async () => null, list: async () => ({sessions: [], hasMore: false}), delete: async () => undefined, clear: async () => undefined,
 }}));
 vi.mock('@/src/platform/storage/learningMemoryRepository', () => ({learningMemoryRepository: {list: async () => []}}));
-vi.mock('@/src/platform/storage/modelUsageRepository', () => ({modelUsageRepository: {captureGeneration: () => 0, recordMany: async () => undefined}}));
+vi.mock('@/src/platform/storage/modelUsageRepository', () => ({getModelUsageRepository: () => ({captureGeneration: () => 0, recordMany: async () => undefined})}));
 
-import {createApp, h, nextTick, reactive, type App, type Component} from 'vue';
+import {createApp, h, markRaw, nextTick, reactive, type App, type Component} from 'vue';
 import {Config} from '@/src/core/config/model';
+import {WRITING_LANGUAGES} from '@/src/core/config/writing';
 import {DEFAULT_HARNESS_PREFERENCES} from '@/src/core/config/harness';
 import {runHarnessLoop, type HarnessGenerateInput} from '@/src/core/harness/loop';
-import {rankRecords, explainRecord, type MemoryRecord} from '@/src/core/harness/memorySearch';
+import {rankRecords, type MemoryRecord} from '@/src/core/harness/memorySearch';
 import {readMemory} from '@/src/services/harness/memoryRecall';
 import {createHarnessConversationRuntime} from '@/src/services/harness/conversation';
 import {streamReading} from '@/src/features/reading-assistant/client';
@@ -87,16 +95,21 @@ function button(host: Element, label: string) {
 function readingRequest(requestId = 'reading-fixture'): ReadingRequest {
     return {type: 'fluentReadHarness', action: 'run', requestId, intent: 'meaning', selection: {text: 'First source.', context: '', sentence: 'First source.'}, question: ''};
 }
-const writingRequest: WritingRequest = {type: 'fluentReadWriting', action: 'run', requestId: 'writing-fixture', intent: 'draft', draft: '', context: '', instruction: 'Write a reply', language: 'en', tone: 'natural', history: []};
+const writingRequest: WritingRequest = {type: 'fluentReadWriting', action: 'run', requestId: 'writing-fixture', intent: 'draft', draft: '', context: '', instruction: 'Write a reply', language: 'en', tone: 'auto'};
 const result = {success: true as const, text: 'Finished', service: 'deepseek', model: 'fixture-model'};
 const generated = {assistant: {role: 'assistant' as const, content: [{type: 'text', text: 'Finished'}]}, text: 'Finished', toolCalls: []};
 
 beforeEach(() => {
+    // LinkeDOM HTML 节点标记为普通 Object；防止 Vue ref 把节点代理化，保持真实浏览器的事件 target 恒等性。
+    const createElement = dom.document.createElement.bind(dom.document);
+    vi.spyOn(dom.document, 'createElement').mockImplementation((name, ...options) => markRaw(createElement(name, ...options)));
     Object.assign(external.config, new Config(), {on: true});
     external.config.service = 'deepseek'; external.config.writing = {...external.config.writing, enabled: true, referenceLanguage: 'off'};
+    external.configReady = Promise.resolve(); external.echoOnSubscribe = false;
     external.ports = []; external.sendMessage.mockReset().mockResolvedValue({success: true});
     external.connect.mockReset().mockImplementation(({name}) => {const port = makePort(name); external.ports.push(port); return port;});
     external.requests = [];
+    external.savePreferences.mockReset().mockImplementation(async (patch: any) => {Object.assign(external.config, patch);external.subscribers.forEach(listener => listener({...external.config}));});
     setRuntimeFetch((input, init) => new Promise((resolve, reject) => {
         const signal = init!.signal as AbortSignal;
         const abort = () => {signal.removeEventListener('abort', abort); reject(new DOMException('fixture request cancelled', 'AbortError'));};
@@ -373,8 +386,10 @@ describe('audit49B actual client SFC interactions', () => {
     });
     it('initializes optional-session writing drafts through the actual client and sends the provided source', async () => {
         const {host} = mount(WritingPanel, {active: true, initialDraft: 'Existing source draft', initialContext: '', initialIntent: 'polish'}); await flush();
+        expect(external.ports).toHaveLength(0);
+        await writingChip(host, 'polish');
         expect(external.ports).toHaveLength(1); const port = external.ports[0], request = port.postMessage.mock.calls[0][0];
-        expect(request.draft).toBe('Existing source draft'); expect(request.intent).toBe('polish'); port.onMessage.fire({type: 'result', requestId: request.requestId, response: result}); await flush(); expect(host.textContent).toContain('Finished');
+        expect(request.draft).toBe('Existing source draft'); expect(request.intent).toBe('polish'); port.onMessage.fire({type: 'result', requestId: request.requestId, response: result}); flushFrames(); await flush(); expect(host.textContent).toContain('Finished');
     });
     it('preserves completed reading results when the same action is clicked twice', async () => {
         const {host} = mount(ReadingPanel, panelProps()); await flush(); const port = external.ports[0], request = port.postMessage.mock.calls[0][0];
@@ -408,11 +423,15 @@ describe('audit49B actual client SFC interactions', () => {
 });
 
 describe('audit49B real lexical ranking contracts', () => {
-    it('keeps standalone explanation identical to ranked scores and reasons, including expiry and stable ties', () => {
+    it('returns retrieval evidence for ranked hits, excluding expiry and keeping equal scores stable', () => {
         const now = Date.parse('2026-10-06T00:00:00Z');
         const records: MemoryRecord[] = ['a', 'b', 'expired', 'other'].map(id => ({id, content: id === 'other' ? 'unrelated shopping' : 'Grammar 苹果 helps grammar practice', kind: 'lesson', tags: ['grammar'], scope: 'user', project: null, importance: 2, createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString(), accessedAt: null, accessCount: 2, expiresAt: id === 'expired' ? new Date(now).toISOString() : null}));
         const ranked = rankRecords(records, 'Grammar 苹果', 3, {now}); expect(ranked.map(hit => hit.record.id)).toEqual(['a', 'b']);
-        expect(ranked.map(hit => ({score: hit.score, reasons: hit.reasons}))).toEqual(records.slice(0, 2).map(record => explainRecord(record, 'Grammar 苹果', {now})));
+        expect(ranked[0].score).toBeGreaterThan(0);
+        expect(ranked[0].score).toBe(ranked[1].score);
+        expect(ranked[0].reasons).toEqual(ranked[1].reasons);
+        expect(ranked[0].reasons).toContain('substring:整串命中(+3.0)');
+        expect(ranked[0].reasons).toContainEqual(expect.stringMatching(/^bm25:/));
         expect(rankRecords(records, '   ', 3, {now})).toEqual([]); expect(rankRecords(records, 'Grammar 苹果', 0, {now})).toEqual([]);
     });
 });
@@ -432,7 +451,7 @@ async function untilFixture(predicate: () => boolean) {
 }
 async function openBackgroundPort(kind: BackgroundKind) {
     const index = external.requests.length;
-    const port = makePort(kind === 'reading' ? 'fluentReadHarnessStream' : 'fluentReadWritingStream', {id: 'fixture', tab: {id: 92}, frameId: 0, documentId: 'fixture-document', url: 'https://github.com/fixture/repository/issues/1'});
+    const port = makePort(kind === 'reading' ? 'fluentReadHarnessStream' : 'fluentReadWritingStream', {id: 'fixture', tab: {id: 92, url: 'https://github.com/fixture/repository/issues/1'}, frameId: 0, documentId: 'fixture-document', url: 'https://github.com/fixture/repository/issues/1'});
     external.ports.push(port); external.onConnect.forEach(listener => listener(port));
     port.onMessage.fire(kind === 'reading' ? readingRequest(`background-reading-${index}`) : {...writingRequest, requestId: `background-writing-${index}`});
     await untilFixture(() => external.requests.length > index);
@@ -490,6 +509,90 @@ const rotationChange = () => {external.config.apiKeyRotationEnabled.deepseek = f
 const thinkingSetup = () => {external.config.modelThinking.deepseek = {'fixture-model': false};};
 const thinkingChange = () => {external.config.modelThinking.deepseek['fixture-model'] = true;};
 describe('audit49B real installed background generation ownership', () => {
+    it('显式目标的忠实翻译不因全局目标或无关写作偏好变化取消', async () => {
+        configureBackground();installBackground('writing');
+        const port=makePort('fluentReadWritingStream',{id:'fixture',tab:{id:92,url:'https://github.com/fixture/repository/issues/1'},frameId:0,documentId:'translation-doc',url:'https://github.com/fixture/repository/issues/1'});
+        external.onConnect.forEach(listener=>listener(port));
+        port.onMessage.fire({...writingRequest,requestId:'explicit-reference',intent:'translate',draft:'English reply',instruction:'',language:'zh-Hans'});
+        await untilFixture(()=>external.requests.length===1);const request=external.requests[0];
+        external.config.to='ja';external.config.harness.memoryEnabled=true;
+        external.config.writing={...external.config.writing,tone:'friendly',length:'detailed'};
+        notifyConfiguration();expect(request.signal.aborted).toBe(false);
+        request.complete();await untilFixture(()=>port.postMessage.mock.calls.some(([value])=>value.type==='result'));
+        expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({type:'result',response:expect.objectContaining({success:true})}));
+    });
+    it('跟随全局目标的忠实翻译在目标变化后仍会取消', async () => {
+        configureBackground();installBackground('writing');
+        const port=makePort('fluentReadWritingStream',{id:'fixture',tab:{id:92,url:'https://github.com/fixture/repository/issues/1'},frameId:0,documentId:'target-doc',url:'https://github.com/fixture/repository/issues/1'});
+        external.onConnect.forEach(listener=>listener(port));
+        port.onMessage.fire({...writingRequest,requestId:'target-reference',intent:'translate',draft:'English reply',instruction:'',language:'target'});
+        await untilFixture(()=>external.requests.length===1);const request=external.requests[0];
+        external.config.to='ja';notifyConfiguration();expect(request.signal.aborted).toBe(true);
+    });
+    it('忠实翻译仍因实际认证变化而取消，取消回执不泄露密钥', async () => {
+        configureBackground();external.config.apiKeys.deepseek=['fixture-secret-first'];installBackground('writing');
+        const port=makePort('fluentReadWritingStream',{id:'fixture',tab:{id:92,url:'https://github.com/fixture/repository/issues/1'},frameId:0,documentId:'credentials-doc',url:'https://github.com/fixture/repository/issues/1'});
+        external.onConnect.forEach(listener=>listener(port));
+        port.onMessage.fire({...writingRequest,requestId:'credential-reference',intent:'translate',draft:'English reply',instruction:'',language:'zh-Hans'});
+        await untilFixture(()=>external.requests.length===1);const request=external.requests[0];
+        external.config.apiKeys.deepseek=['fixture-secret-next'];notifyConfiguration();expect(request.signal.aborted).toBe(true);
+        await untilFixture(()=>port.postMessage.mock.calls.some(([value])=>value.type==='result'));
+        expect(JSON.stringify(port.postMessage.mock.calls)).not.toContain('fixture-secret');
+        expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({response:expect.objectContaining({cancelled:true})}));
+        expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({response:expect.objectContaining({reason:'configuration-changed'})}));
+    });
+    it('公开模型设置同时变化时不发送私有变更恢复信号', async () => {
+        configureBackground();external.config.apiKeys.deepseek=['fixture-secret-first'];external.config.modelThinking.deepseek={'fixture-model':false};installBackground('writing');
+        const port=makePort('fluentReadWritingStream',{id:'fixture',tab:{id:92,url:'https://github.com/fixture/repository/issues/1'},frameId:0,documentId:'public-change-doc',url:'https://github.com/fixture/repository/issues/1'});
+        external.onConnect.forEach(listener=>listener(port));port.onMessage.fire({...writingRequest,requestId:'combined-change',intent:'translate',draft:'English reply',instruction:'',language:'zh-Hans'});
+        await untilFixture(()=>external.requests.length===1);
+        external.config.apiKeys.deepseek=['fixture-secret-next'];external.config.modelThinking.deepseek['fixture-model']=true;notifyConfiguration();
+        expect(external.requests[0].signal.aborted).toBe(true);await untilFixture(()=>port.postMessage.mock.calls.some(([value])=>value.type==='result'));
+        const response=port.postMessage.mock.calls.find(([value])=>value.type==='result')![0].response;
+        expect(response.cancelled).toBe(true);expect(response).not.toHaveProperty('reason');expect(JSON.stringify(response)).not.toContain('fixture-secret');
+    });
+    it.each(['once','ABA'])('私有变更取消期间同步发生公开模型 %s 变化时不发送旧恢复信号', async mode => {
+        configureBackground();external.config.apiKeys.deepseek=['fixture-secret-first'];external.config.modelThinking.deepseek={'fixture-model':false};installBackground('writing');
+        const port=makePort('fluentReadWritingStream',{id:'fixture',tab:{id:92,url:'https://github.com/fixture/repository/issues/1'},frameId:0,documentId:'reentrant-change-doc',url:'https://github.com/fixture/repository/issues/1'});
+        external.onConnect.forEach(listener=>listener(port));port.onMessage.fire({...writingRequest,requestId:'reentrant-change',intent:'translate',draft:'English reply',instruction:'',language:'zh-Hans'});
+        await untilFixture(()=>external.requests.length===1);
+        external.requests[0].signal.addEventListener('abort',()=>{external.config.modelThinking.deepseek['fixture-model']=true;notifyConfiguration();
+            if(mode==='ABA'){external.config.modelThinking.deepseek['fixture-model']=false;notifyConfiguration();}},{once:true});
+        external.config.apiKeys.deepseek=['fixture-secret-next'];notifyConfiguration();
+        await untilFixture(()=>port.postMessage.mock.calls.some(([value])=>value.type==='result'));
+        const response=port.postMessage.mock.calls.find(([value])=>value.type==='result')![0].response;
+        expect(response.cancelled).toBe(true);expect(response).not.toHaveProperty('reason');
+    });
+    it('先变更其他服务代理后，私有认证变化仍能识别并恢复', async () => {
+        configureBackground();external.config.apiKeys.deepseek=['fixture-secret-first'];installBackground('writing');
+        const port=makePort('fluentReadWritingStream',{id:'fixture',tab:{id:92,url:'https://github.com/fixture/repository/issues/1'},frameId:0,documentId:'other-proxy-doc',url:'https://github.com/fixture/repository/issues/1'});
+        external.onConnect.forEach(listener=>listener(port));port.onMessage.fire({...writingRequest,requestId:'other-proxy',intent:'translate',draft:'English reply',instruction:'',language:'zh-Hans'});
+        await untilFixture(()=>external.requests.length===1);
+        external.config.proxy.openai='https://unused.example.test';notifyConfiguration();expect(external.requests[0].signal.aborted).toBe(false);
+        external.config.apiKeys.deepseek=['fixture-secret-next'];notifyConfiguration();
+        await untilFixture(()=>port.postMessage.mock.calls.some(([value])=>value.type==='result'));
+        expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({response:expect.objectContaining({reason:'configuration-changed'})}));
+    });
+    it('私有取消同步重入其他服务代理 ABA 时不发旧恢复信号', async () => {
+        configureBackground();external.config.apiKeys.deepseek=['fixture-secret-first'];installBackground('writing');
+        const port=makePort('fluentReadWritingStream',{id:'fixture',tab:{id:92,url:'https://github.com/fixture/repository/issues/1'},frameId:0,documentId:'other-proxy-aba-doc',url:'https://github.com/fixture/repository/issues/1'});
+        external.onConnect.forEach(listener=>listener(port));port.onMessage.fire({...writingRequest,requestId:'other-proxy-aba',intent:'translate',draft:'English reply',instruction:'',language:'zh-Hans'});
+        await untilFixture(()=>external.requests.length===1);const original=external.config.proxy.openai;
+        external.requests[0].signal.addEventListener('abort',()=>{external.config.proxy.openai='https://unused.example.test';notifyConfiguration();external.config.proxy.openai=original;notifyConfiguration();},{once:true});
+        external.config.apiKeys.deepseek=['fixture-secret-next'];notifyConfiguration();
+        await untilFixture(()=>port.postMessage.mock.calls.some(([value])=>value.type==='result'));
+        expect(port.postMessage.mock.calls.find(([value])=>value.type==='result')![0].response).not.toHaveProperty('reason');
+    });
+    it('私有取消期间仅有计数回声时仍发送安全恢复信号', async () => {
+        configureBackground();external.config.apiKeys.deepseek=['fixture-secret-first'];installBackground('writing');
+        const port=makePort('fluentReadWritingStream',{id:'fixture',tab:{id:92,url:'https://github.com/fixture/repository/issues/1'},frameId:0,documentId:'count-echo-doc',url:'https://github.com/fixture/repository/issues/1'});
+        external.onConnect.forEach(listener=>listener(port));port.onMessage.fire({...writingRequest,requestId:'count-echo',intent:'translate',draft:'English reply',instruction:'',language:'zh-Hans'});
+        await untilFixture(()=>external.requests.length===1);
+        external.requests[0].signal.addEventListener('abort',()=>{external.config.count+=1;notifyConfiguration();},{once:true});
+        external.config.apiKeys.deepseek=['fixture-secret-next'];notifyConfiguration();
+        await untilFixture(()=>port.postMessage.mock.calls.some(([value])=>value.type==='result'));
+        expect(port.postMessage).toHaveBeenCalledWith(expect.objectContaining({response:expect.objectContaining({reason:'configuration-changed'})}));
+    });
     it('reading cancels changed active custom headers and the next real HTTP request uses the new header', () => proveEffectiveChange('reading', headerSetup, headerChange, request => expect(request.headers.get('x-fixture')).toBe('fixture-header-first'), request => expect(request.headers.get('x-fixture')).toBe('fixture-header-next')));
     it('writing cancels changed active custom headers and the next real HTTP request uses the new header', () => proveEffectiveChange('writing', headerSetup, headerChange, request => expect(request.headers.get('x-fixture')).toBe('fixture-header-first'), request => expect(request.headers.get('x-fixture')).toBe('fixture-header-next')));
     it('reading cancels a changed effective apiKeys row and the next request uses that key', () => proveEffectiveChange('reading', keySetup, keyChange, request => expect(request.headers.get('authorization')).toBe('Bearer fixture-secret-first'), request => expect(request.headers.get('authorization')).toBe('Bearer fixture-secret-next')));
@@ -503,4 +606,322 @@ describe('audit49B real installed background generation ownership', () => {
     it('writing keeps active work through unrelated UI and inactive or overridden profiles', () => proveInactiveProfiles('writing'));
     it('reading keeps active work for equivalent headers and disabled secondary credentials', () => proveEquivalentInputs('reading'));
     it('writing keeps active work for equivalent headers and disabled secondary credentials', () => proveEquivalentInputs('writing'));
+    it.each<BackgroundKind>(['writing', 'reading'])('冷启动 SW 首个 %s 请求等待 configReady 完成水合后正常成功，不被误取消', async kind => {
+        // 模拟 MV3 冷启动：尚未水合时只有默认配置，configReady 挂起，随后存储水合才写入用户配置并同步回放订阅。
+        Object.assign(external.config, new Config());
+        let resolveReady!: () => void;
+        external.configReady = new Promise<void>(resolve => { resolveReady = resolve; });
+        installBackground(kind);
+
+        const port = makePort(kind === 'reading' ? 'fluentReadHarnessStream' : 'fluentReadWritingStream', {
+            id: 'fixture',
+            tab: {id: 92, url: 'https://github.com/fixture/repository/issues/1'},
+            frameId: 0,
+            documentId: `cold-start-${kind}`,
+            url: 'https://github.com/fixture/repository/issues/1',
+        });
+        external.ports.push(port);
+        external.onConnect.forEach(listener => listener(port));
+        port.onMessage.fire(kind === 'reading' ? readingRequest('cold-start-reading') : {...writingRequest, requestId: 'cold-start-writing'});
+        await flush();
+
+        // 水合期间：配置从默认值更新为用户真实配置，并广播给早注册订阅者；随后 configReady 完成且后续 subscribeConfig 同步回放。
+        configureBackground('deepseek');
+        external.config.writing.tone = 'professional';
+        notifyConfiguration();
+        external.echoOnSubscribe = true;
+        resolveReady();
+
+        await untilFixture(() => external.requests.length === 1);
+        const first = external.requests[0];
+        expect(first.signal.aborted).toBe(false);
+        expect(port.postMessage.mock.calls.some(([value]) => value.type === 'result')).toBe(false);
+        first.complete();
+        await untilFixture(() => port.postMessage.mock.calls.some(([value]) => value.type === 'result'));
+        const resultMessage = port.postMessage.mock.calls.find(([value]) => value.type === 'result')![0];
+        expect(resultMessage.response).toMatchObject({success: true, text: 'Finished'});
+        expect(resultMessage.response.cancelled).not.toBe(true);
+    });
+});
+
+function writingDeferred<T=void>() {let resolve!:(value:T)=>void,reject!:(error:unknown)=>void;const promise=new Promise<T>((yes,no)=>{resolve=yes;reject=no});return {promise,resolve,reject};}
+function flushFrames() {const pending=[...dom.frames.values()];dom.frames.clear();pending.forEach(fn=>fn(16));}
+async function writingInput(host:Element,label:string,value:string) {const input=host.querySelector<HTMLTextAreaElement>(`[aria-label="${label}"]`)!;expect(input,label).not.toBeNull();input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));await flush();}
+async function writingComplete(text='Finished', index=external.ports.length-1) {const port=external.ports[index],request=port.postMessage.mock.calls[0][0];port.onMessage.fire({type:'result',requestId:request.requestId,response:{...result,text}});flushFrames();await flush();return request;}
+async function writingLanguage(host:Element,value:string) {button(host,'inputWriting.writing.outputLanguage').click();await flush();const option=host.querySelector<HTMLButtonElement>(`[data-language="${value}"]`) ?? button(host,WRITING_LANGUAGES.find(item=>item.value===value)!.label);option.click();await flush();}
+async function writingClick(host:Element,label:string) {const target=button(host,label);expect(target.disabled,label).toBe(false);target.click();await flush();}
+async function writingChip(host:Element,id:string) {const chip=host.querySelector<HTMLButtonElement>(`[data-chip-id="${id}"]`)!;expect(chip,id).not.toBeNull();chip.click();await flush();}
+async function writingKey(target:Element,key:string,fields:Record<string,unknown>={}) {const event=new Event('keydown',{bubbles:true,cancelable:true});Object.defineProperties(event,Object.fromEntries(Object.entries({key,...fields}).map(([name,value])=>[name,{value}])));target.dispatchEvent(event);await flush();return event;}
+function writingRequestAt(index=external.ports.length-1) {const port=external.ports[index];return {port,request:port.postMessage.mock.calls[0][0] as WritingRequest};}
+async function writingFailure(error:string,cancelled=false,errorCode?:string) {const {port,request}=writingRequestAt();port.onMessage.fire({type:'result',requestId:request.requestId,response:{success:false,error,cancelled,...(errorCode?{errorCode}:{})}});flushFrames();await flush();}
+
+describe('audit49B WritingPanel pending UI ownership',()=>{
+    it('changes session language locally without mutating global persistent writing preferences',async()=>{
+        const {host,props}=mount(WritingPanel,{active:true,sessionKey:1,initialIntent:'draft'});await flush();
+        await writingLanguage(host,'ja');
+        expect(external.savePreferences).not.toHaveBeenCalled();
+        expect(button(host,'inputWriting.writing.outputLanguage').textContent).toContain('日本語');
+        props.sessionKey=2;await flush();
+        expect(external.ports).toHaveLength(0);
+    });
+    it('does not report an edited draft as copied when an older clipboard promise finishes',async()=>{
+        const pending=writingDeferred();vi.spyOn(navigator.clipboard,'writeText').mockReturnValueOnce(pending.promise);
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source',initialIntent:'polish'});await flush();
+        await writingChip(host,'polish');await writingComplete('Original generated draft');
+        button(host,'inputWriting.writing.copy').click();await flush();
+        button(host,'inputWriting.writing.edit').click();await flush();
+        await writingInput(host,'inputWriting.writing.edit','New edited draft');
+        pending.resolve();await flush();
+        expect(navigator.clipboard.writeText).toHaveBeenCalledWith('Original generated draft');
+        expect(button(host,'inputWriting.writing.copy').getAttribute('aria-label')).toBe('inputWriting.writing.copy');
+    });
+    it('ignores an old open-settings rejection after switching the writing session',async()=>{
+        const pending=writingDeferred();external.sendMessage.mockReturnValueOnce(pending.promise);
+        const {host,props}=mount(WritingPanel,{active:true,sessionKey:1,initialIntent:'draft'});await flush();
+        await writingClick(host,'inputWriting.writing.openSettings');
+        const settingsItem=[...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(node=>node.textContent?.includes('inputWriting.writing.openSettings'))!;
+        settingsItem.click();await flush();
+        props.sessionKey=2;await flush();pending.reject(Error('obsolete settings failure'));await flush();
+        expect(host.textContent).not.toContain('请从扩展菜单打开完整设置。');
+    });
+});
+
+describe('audit49B WritingPanel actual drafting workflows',()=>{
+    it('私有凭据变化后真实页面端口与后台重新请求当前对照，回执不暴露密钥',async()=>{
+        configureBackground();external.config.apiKeys.deepseek=['fixture-secret-first'];
+        external.config.writing={...external.config.writing,language:'en',referenceLanguage:'zh-Hans'};
+        installBackground('writing');await flush();const backgroundListener=[...external.subscribers][0];const sent: unknown[]=[];
+        external.connect.mockImplementation(({name})=>{
+            const client=makePort(name),server=makePort(name,{id:'fixture',tab:{id:92,url:'https://github.com/fixture/repository/issues/1'},frameId:0,documentId:'panel-doc',url:'https://github.com/fixture/repository/issues/1'});
+            client.postMessage.mockImplementation(value=>queueMicrotask(()=>server.onMessage.fire(value)));
+            server.postMessage.mockImplementation(value=>{sent.push(value);queueMicrotask(()=>client.onMessage.fire(value));});
+            client.disconnect.mockImplementation(()=>queueMicrotask(()=>server.onDisconnect.fire()));
+            external.ports.push(client);external.onConnect.forEach(listener=>listener(server));return client;
+        });
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source'});await flush();
+        expect(external.requests).toHaveLength(0);
+        await writingChip(host,'polish');
+        await untilFixture(()=>external.requests.length===1);external.requests[0].complete();
+        await untilFixture(()=>external.requests.length===2);const old=external.requests[1];
+        expect(old.headers.get('authorization')).toBe('Bearer fixture-secret-first');
+        external.config.apiKeys.deepseek=['fixture-secret-next'];backgroundListener(external.config);
+        expect(old.signal.aborted).toBe(true);await untilFixture(()=>external.requests.length===3);
+        expect(external.requests[2].headers.get('authorization')).toBe('Bearer fixture-secret-next');
+        external.requests[2].complete();await untilFixture(()=>host.querySelector('[data-writing-reference]')?.textContent?.includes('Finished') === true);
+        expect(external.requests).toHaveLength(3);expect(JSON.stringify(sent)).not.toContain('fixture-secret');
+    });
+    it('私有变更回执到达后同栈关闭或公开模型变化，不重启过期对照',async()=>{
+        external.config.writing.language='en';external.config.writing.referenceLanguage='zh-Hans';external.config.model.deepseek='fixture-model';
+        const {host,props}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source'});await flush();
+        await writingChip(host,'polish');await writingComplete('English reply');
+        const first=writingRequestAt();first.port.onMessage.fire({type:'result',requestId:first.request.requestId,response:{success:false,error:'已停止生成',cancelled:true,reason:'configuration-changed'}});
+        props.active=false;await flush();expect(external.ports).toHaveLength(2);
+        props.active=true;await flush();expect(external.ports).toHaveLength(3);
+        const second=writingRequestAt();second.port.onMessage.fire({type:'result',requestId:second.request.requestId,response:{success:false,error:'已停止生成',cancelled:true,reason:'configuration-changed'}});
+        external.config.modelThinking={...external.config.modelThinking,deepseek:{'fixture-model':true}};
+        external.subscribers.forEach(listener=>listener({...external.config}));await flush();
+        expect(external.ports).toHaveLength(4);await writingComplete('当前对照');expect(host.querySelector('[data-writing-reference]')?.textContent).toContain('当前对照');
+    });
+    it('有效模型思考设置变化后重新请求对照，迟到旧结果不能覆盖新对照',async()=>{
+        external.config.writing.language='en';external.config.writing.referenceLanguage='zh-Hans';
+        external.config.model.deepseek='fixture-model';external.config.modelThinking.deepseek={'fixture-model':false};
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source'});await flush();
+        await writingChip(host,'polish');await writingComplete('English reply');
+        const {port:old,request}=writingRequestAt();expect(request.intent).toBe('translate');expect(request.purpose).toBe('reference');
+        external.config.modelThinking={...external.config.modelThinking,deepseek:{'fixture-model':true}};
+        external.subscribers.forEach(listener=>listener({...external.config}));await flush();
+        expect(old.disconnect).toHaveBeenCalledOnce();expect(external.ports).toHaveLength(3);
+        old.onMessage.fire({type:'result',requestId:request.requestId,response:{...result,text:'obsolete'}});await flush();
+        expect(host.querySelector('[data-writing-reference]')?.textContent).not.toContain('obsolete');
+        await writingComplete('新对照');expect(host.querySelector('[data-writing-reference]')?.textContent).toContain('新对照');
+    });
+    it('已完成对照只因当前模型的有效思考设置改变而重新生成',async()=>{
+        external.config.writing.language='en';external.config.writing.referenceLanguage='zh-Hans';
+        external.config.model.deepseek='fixture-model';external.config.modelThinking.deepseek={'fixture-model':false};
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source'});await flush();
+        await writingChip(host,'polish');await writingComplete('English reply');await writingComplete('旧对照');
+        external.config.modelThinking={...external.config.modelThinking,deepseek:{'fixture-model':false,'other-model':true}};
+        external.subscribers.forEach(listener=>listener({...external.config}));await flush();
+        expect(external.ports).toHaveLength(2);expect(host.querySelector('[data-writing-reference]')?.textContent).toContain('旧对照');
+        external.config.modelThinking={...external.config.modelThinking,deepseek:{'fixture-model':true,'other-model':true}};
+        external.subscribers.forEach(listener=>listener({...external.config}));await flush();
+        expect(external.ports).toHaveLength(3);expect(host.querySelector('[data-writing-reference]')?.textContent).not.toContain('旧对照');
+        await writingComplete('新对照');expect(host.querySelector('[data-writing-reference]')?.textContent).toContain('新对照');
+    });
+    it('restores edited output, instructions and versions after hiding the same session, and resets on new session', async () => {
+        const {host, props} = mount(WritingPanel, {active: true, sessionKey: 1, initialDraft: 'Source'});
+        await flush(); await writingChip(host, 'polish'); await writingComplete('First reply');
+        await writingClick(host, 'inputWriting.writing.regenerate'); await writingComplete('Second reply');
+        await writingInput(host, 'inputWriting.writing.panelPlaceholder', 'Unsubmitted instruction');
+        await writingClick(host, 'inputWriting.writing.edit'); await writingInput(host, 'inputWriting.writing.edit', 'User edited reply');
+        const output = host.querySelector('[aria-label="inputWriting.writing.edit"]');
+        const requestCount = external.ports.length;
+        props.active = false; await flush(); props.active = true; await flush();
+        expect(host.querySelector('[aria-label="inputWriting.writing.edit"]')).toBe(output);
+        expect((output as HTMLTextAreaElement).value).toBe('User edited reply');
+        expect((host.querySelector('[aria-label="inputWriting.writing.panelPlaceholder"]') as HTMLTextAreaElement).value).toBe('Unsubmitted instruction');
+        expect(host.querySelector('.writing-version-label')?.textContent).toContain('2/2');
+        expect(external.ports).toHaveLength(requestCount);
+        await writingClick(host, 'inputWriting.writing.preview');
+        expect(host.querySelector('[aria-label="inputWriting.writing.preview"]')?.textContent).toContain('User edited reply');
+        await writingClick(host, '上一版');
+        expect(host.querySelector('[aria-label="inputWriting.writing.preview"]')?.textContent).toContain('First reply');
+        props.active = false; props.sessionKey = 2; props.initialDraft = ''; props.initialContext = ''; props.initialIntent = 'draft'; await flush();
+        props.active = true; await flush();
+        expect(host.querySelector('.writing-versions')).toBeNull();
+        expect(host.querySelector('[aria-label="inputWriting.writing.preview"]')).toBeNull();
+        expect((host.querySelector('[aria-label="inputWriting.writing.panelPlaceholder"]') as HTMLTextAreaElement).value).toBe('');
+    });
+
+    it('submits composer via Enter, renders streaming model identity, and inserts plain text with mode',async()=>{
+        const applyDraft=vi.fn();const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialIntent:'draft',plainTextOutput:true,applyDraft});await flush();
+        const instruction=host.querySelector('[aria-label="inputWriting.writing.panelPlaceholder"]')!;
+        await writingInput(host,'inputWriting.writing.panelPlaceholder','Write a concise thank-you note');
+        const keyEvent=await writingKey(instruction,'Enter');expect(keyEvent.defaultPrevented).toBe(true);
+        const {port,request}=writingRequestAt();expect(request).toMatchObject({intent:'draft',draft:'',instruction:'Write a concise thank-you note'});
+        port.onMessage.fire({type:'progress',requestId:request.requestId,progress:{kind:'model',service:'openai',model:'actual-writer'}});port.onMessage.fire({type:'progress',requestId:request.requestId,progress:{kind:'text',text:'**Partial** reply'}});flushFrames();await flush();
+        expect(host.querySelector('.writing-provider')?.getAttribute('title')).toBe('actual-writer');expect(host.querySelector('[aria-label="inputWriting.writing.preview"]')?.textContent).toContain('Partial');expect(button(host,'inputWriting.writing.outputLanguage').disabled).toBe(true);
+        await writingComplete('**Ready** reply');expect((instruction as HTMLTextAreaElement).value).toBe('');await writingClick(host,'inputWriting.writing.insertDraft');expect(applyDraft).toHaveBeenCalledWith('Ready reply','replace');
+    });
+    it('keeps a stopped partial draft as incomplete and retry repeats the original task and instruction',async()=>{
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialIntent:'draft'});await flush();await writingInput(host,'inputWriting.writing.panelPlaceholder','Explain the schedule');
+        host.querySelector('form')!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));await flush();const {port,request}=writingRequestAt();
+        port.onMessage.fire({type:'progress',requestId:request.requestId,progress:{kind:'text',text:'First partial'}});flushFrames();await flush();await writingClick(host,'inputWriting.writing.stop');
+        expect(host.textContent).toContain('First partial');expect(host.textContent).toContain('inputWriting.writing.stoppedKept');expect(port.disconnect).toHaveBeenCalledOnce();
+        port.onMessage.fire({type:'result',requestId:request.requestId,response:{...result,text:'Obsolete completion'}});flushFrames();await flush();expect(host.textContent).not.toContain('Obsolete completion');
+        await writingClick(host,'inputWriting.writing.regenerate');expect(writingRequestAt().request).toMatchObject({intent:'polish',draft:'First partial',instruction:'Explain the schedule'});await writingFailure('temporary model failure');
+        await writingClick(host,'inputWriting.input.tooltipRetry');expect(writingRequestAt().request).toMatchObject({intent:'polish',draft:'First partial',instruction:'Explain the schedule'});await writingComplete('Complete answer');expect(host.textContent).not.toContain('inputWriting.writing.stoppedKept');
+    });
+    it('retries a failed rewrite using a user-edited draft while retaining the failed task and language',async()=>{
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source',initialIntent:'polish'});await flush();await writingChip(host,'polish');await writingComplete('First version');
+        await writingInput(host,'inputWriting.writing.panelPlaceholder','Make it shorter');host.querySelector('form')!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));await flush();const failed=writingRequestAt().request;await writingFailure('temporary failure');
+        expect(host.textContent).toContain('First version');await writingClick(host,'inputWriting.writing.edit');await writingInput(host,'inputWriting.writing.edit','Edited retry source');await writingClick(host,'inputWriting.writing.preview');await writingClick(host,'inputWriting.input.tooltipRetry');
+        expect(writingRequestAt().request).toMatchObject({intent:failed.intent,language:failed.language,instruction:'Make it shorter',draft:'Edited retry source'});await writingComplete('Recovered');expect(host.textContent).toContain('Recovered');
+    });
+    it('retains only five versions and remembers edits when browsing their real navigation buttons',async()=>{
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source'});await flush();await writingChip(host,'polish');await writingComplete('Version 1');
+        for(let index=2;index<=6;index++){await writingClick(host,'inputWriting.writing.regenerate');await writingComplete(`Version ${index}`);}
+        expect(host.querySelector('.writing-version-label')?.textContent).toContain('5/5');await writingClick(host,'inputWriting.writing.edit');await writingInput(host,'inputWriting.writing.edit','Edited sixth');await writingClick(host,'inputWriting.writing.preview');
+        await writingClick(host,'上一版');expect(host.textContent).toContain('Version 5');await writingClick(host,'下一版');expect(host.textContent).toContain('Edited sixth');
+        for(let index=0;index<4;index++)await writingClick(host,'上一版');expect(host.textContent).toContain('Version 2');expect(button(host,'上一版').disabled).toBe(true);expect(host.querySelector('.writing-version-label')?.textContent).toContain('1/5');
+    });
+    it('applies session-only refinement chips without mutating global preferences or consuming pending instruction',async()=>{
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source'});await flush();await writingChip(host,'polish');await writingComplete('Reply');
+        await writingInput(host,'inputWriting.writing.panelPlaceholder','Unsubmitted instruction');
+        await writingChip(host,'formal');
+        expect(external.savePreferences).not.toHaveBeenCalled();
+        expect(writingRequestAt().request).toMatchObject({intent:'polish',draft:'Reply',instruction:'',tone:'professional'});
+        await writingComplete('Formal reply');
+        expect((host.querySelector('[aria-label="inputWriting.writing.panelPlaceholder"]') as HTMLTextAreaElement).value).toBe('Unsubmitted instruction');
+    });
+    it('updates session output language without mutating global config and supports explicit draft translation',async()=>{
+        external.config.writing.language='en';const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source'});await flush();await writingChip(host,'polish');await writingComplete('English reply');
+        await writingLanguage(host,'ja');expect(external.savePreferences).not.toHaveBeenCalled();expect(writingRequestAt().request).toMatchObject({intent:'translate',draft:'English reply',language:'ja'});await writingComplete('日本語の返信');
+        expect(host.querySelector('.writing-lang-pill')?.textContent).toContain('日本語');
+        const countBefore=external.ports.length;await writingLanguage(host,'ja');expect(external.ports).toHaveLength(countBefore);
+        await writingClick(host,'上一版');expect(host.querySelector('.writing-lang-pill')?.textContent).toContain('English');
+        await writingClick(host,'inputWriting.writing.outputLanguage');await writingKey(host.querySelector('.writing-panel')!,'Escape');expect(host.querySelector('.writing-lang-dropdown')).toBeNull();
+    });
+    it('allows editing captured context before drafting',async()=>{
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Original source',initialContext:'Old discussion',initialIntent:'reply'});await flush();
+        await writingClick(host,'inputWriting.writing.panelContextReady');
+        await writingInput(host,'inputWriting.writing.panelContextReady','Updated discussion');
+        await writingChip(host,'reply');
+        expect(writingRequestAt().request).toMatchObject({intent:'reply',draft:'Original source',context:'Updated discussion'});await writingComplete('Rebased reply');expect(host.textContent).toContain('Rebased reply');
+    });
+    it('inserts bilingual text only after on-demand or configured reference translation succeeds, and retries independently',async()=>{
+        external.config.writing.language='en';external.config.writing.referenceLanguage='zh-Hans';const applyDraft=vi.fn();const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source',applyDraft});await flush();
+        await writingChip(host,'polish');await writingComplete('English reply');
+        expect(writingRequestAt().request).toMatchObject({intent:'translate',purpose:'reference',draft:'English reply',language:'zh-Hans'});expect(external.ports).toHaveLength(2);await writingFailure('reference failed');
+        expect(host.querySelector('[data-writing-reference]')?.textContent).toContain('writing.referenceError');await writingClick(host,'writing.referenceRetry');expect(external.ports).toHaveLength(3);expect(writingRequestAt().request.draft).toBe('English reply');await writingComplete('中文对照');
+        await writingClick(host,'inputWriting.writing.insertAppend');await writingClick(host,'inputWriting.writing.insertBilingual');expect(applyDraft).toHaveBeenCalledWith('English reply\n\n中文对照','replace');expect(host.querySelector('[role="menu"]')).toBeNull();
+        await writingClick(host,'inputWriting.writing.toggleReference');expect(host.querySelector('[data-writing-reference]')).toBeNull();expect(host.querySelector('[aria-label="inputWriting.writing.preview"]')?.textContent).toContain('English reply');
+    });
+    it('handles empty successes and structured credential errors distinctly and retries the unchanged failed request',async()=>{
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source'});await flush();await writingChip(host,'polish');await writingComplete('  ');expect(host.textContent).toContain('inputWriting.input.errorGeneric');await writingClick(host,'inputWriting.input.tooltipRetry');expect(writingRequestAt().request.draft).toBe('Source');
+        await writingFailure('请先在翻译服务中配置这个服务的 API Key',false,'credential');expect(host.querySelector('.writing-setup')).not.toBeNull();await writingClick(host,'inputWriting.writing.configureService');expect(external.sendMessage).toHaveBeenCalledWith({type:'openOptionsPage',section:'settings-writing',target:'writing-assistant-settings'});
+        await writingClick(host,'inputWriting.input.tooltipRetry');await writingComplete('Configured reply');expect(host.querySelector('.writing-setup')).toBeNull();expect(host.textContent).toContain('Configured reply');
+    });
+    it('recovers a synchronous connection failure and uses layered Escape without submitting composing input',async()=>{
+        external.connect.mockImplementationOnce(()=>{throw Error('unavailable runtime')});const close=vi.fn();const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source',onClose:close});await flush();await writingChip(host,'polish');expect(host.textContent).toContain('inputWriting.input.errorGeneric');
+        await writingChip(host,'polish');await writingComplete();
+        await writingClick(host,'inputWriting.writing.outputLanguage');await writingKey(host.querySelector('.writing-panel')!,'Escape');expect(host.querySelector('.writing-lang-dropdown')).toBeNull();expect(close).not.toHaveBeenCalled();
+        await writingInput(host,'inputWriting.writing.panelPlaceholder','Later instruction');const count=external.ports.length;await writingKey(host.querySelector('[aria-label="inputWriting.writing.panelPlaceholder"]')!,'Enter',{isComposing:true});expect(external.ports).toHaveLength(count);
+        await writingKey(host.querySelector('.writing-panel')!,'Escape');expect(close).toHaveBeenCalledOnce();await writingClick(host,'inputWriting.writing.close');expect(close).toHaveBeenCalledTimes(2);
+    });
+});
+
+
+describe('audit49B WritingPanel insertion and feedback', () => {
+    it('opens the insert menu by keyboard, disables unavailable bilingual output and closes only when focus leaves', async () => {
+        let focused: Element | null = null;
+        vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function(this: HTMLElement) {focused = this;});
+        Object.defineProperty(dom.document, 'activeElement', {configurable: true, get: () => focused});
+        const applyDraft = vi.fn();const {host} = mount(WritingPanel, {active:true, sessionKey:1, initialDraft:'Source', applyDraft});await flush();await writingChip(host,'polish');await writingComplete('Reply');
+        const toggle = button(host, 'inputWriting.writing.insertAppend');await writingKey(toggle, 'ArrowDown');
+        const menu = host.querySelector('[role="menu"]')!;const items = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+        expect(focused).toBe(items[0]);expect(items[items.length - 1].disabled).toBe(true);
+        await writingKey(menu, 'ArrowDown');expect(focused).toBe(items[1]);await writingKey(menu, 'ArrowUp');expect(focused).toBe(items[0]);
+        const within = new Event('focusout', {bubbles:true});Object.defineProperty(within, 'relatedTarget', {value:toggle});items[0].dispatchEvent(within);await flush();expect(host.querySelector('[role="menu"]')).not.toBeNull();
+        await writingKey(menu, 'Escape');expect(host.querySelector('[role="menu"]')).toBeNull();expect(focused).toBe(toggle);
+        await writingClick(host, 'inputWriting.writing.insertAppend');const outside = new Event('focusout', {bubbles:true});Object.defineProperty(outside, 'relatedTarget', {value:dom.document.body});toggle.dispatchEvent(outside);await flush();expect(host.querySelector('[role="menu"]')).toBeNull();
+        await writingClick(host, 'inputWriting.writing.insertAppend');await writingClick(host, 'inputWriting.writing.insertAppend');expect(host.querySelector('[role="menu"]')).toBeNull();expect(applyDraft).not.toHaveBeenCalled();
+        delete (dom.document as unknown as {activeElement?:Element}).activeElement;
+    });
+    it('copies plain text when no editor insertion is available and reports current clipboard failure', async () => {
+        const write = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+        const {host} = mount(WritingPanel, {active:true, sessionKey:1, initialDraft:'Source', plainTextOutput:true});await flush();await writingChip(host,'polish');await writingComplete('**Reply**');
+        expect(host.textContent).toContain('inputWriting.writing.copyHintRichEditor');await writingClick(host,'inputWriting.writing.copyToPaste');expect(write).toHaveBeenLastCalledWith('Reply');
+        write.mockRejectedValueOnce(Error('permission denied'));await writingClick(host,'inputWriting.writing.copied');expect(host.textContent).toContain('inputWriting.input.tooltipCopyFailed');
+    });
+    it('copies the current bilingual pair via the insert menu when applyDraft is unavailable', async () => {
+        external.config.writing.language='en';external.config.writing.referenceLanguage='zh-Hans';const write=vi.spyOn(navigator.clipboard,'writeText').mockResolvedValue(undefined);
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source'});await flush();await writingChip(host,'polish');await writingComplete('English reply');await writingComplete('中文对照');
+        await writingClick(host,'inputWriting.writing.insertAppend');
+        await writingClick(host,'inputWriting.writing.insertBilingual');expect(write).toHaveBeenCalledWith('English reply\n\n中文对照');expect(host.querySelector('[role="menu"]')).toBeNull();
+    });
+    it('keeps the draft on editor insertion failure and shows settings-open errors in the current session', async () => {
+        const applyDraft=vi.fn(()=> '当前编辑器已更新，请重新打开写作助手。');const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source',applyDraft});await flush();await writingChip(host,'polish');await writingComplete('Reply');await writingClick(host,'inputWriting.writing.insertReplace');
+        expect(applyDraft).toHaveBeenCalledWith('Reply','replace');expect(host.textContent).toContain('当前编辑器已更新');expect(host.querySelector('[aria-label="inputWriting.writing.preview"]')?.textContent).toContain('Reply');
+        external.sendMessage.mockRejectedValueOnce(Error('runtime unavailable'));await writingClick(host,'inputWriting.writing.openSettings');
+        const settingsItem=[...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(node=>node.textContent?.includes('inputWriting.writing.openSettings'))!;
+        settingsItem.click();await flush();expect(host.textContent).toContain('inputWriting.writing.configureService');
+    });
+});
+
+
+describe('audit49B WritingPanel deferred drafting and interrupted output', () => {
+    it('stops closed generation, retains the partial draft and instruction, and ignores late output when reopened', async () => {
+        const {host, props} = mount(WritingPanel, {active: true, sessionKey: 1, initialIntent: 'draft'});
+        await flush(); await writingInput(host, 'inputWriting.writing.panelPlaceholder', 'Keep these requirements');
+        host.querySelector('form')!.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true})); await flush();
+        const {port, request} = writingRequestAt();
+        port.onMessage.fire({type: 'progress', requestId: request.requestId, progress: {kind: 'text', text: 'Partial reply'}}); flushFrames(); await flush();
+        await writingClick(host, 'inputWriting.writing.close');
+        props.active = false; await flush();
+        expect(port.disconnect).toHaveBeenCalledOnce();
+        port.onMessage.fire({type: 'result', requestId: request.requestId, response: {...result, text: 'Late obsolete reply'}});
+        props.active = true; await flush();
+        expect(external.ports).toHaveLength(1);
+        expect(host.querySelector('[aria-label="inputWriting.writing.preview"]')?.textContent).toContain('Partial reply');
+        expect(host.textContent).not.toContain('Late obsolete reply');
+        expect(host.textContent).toContain('inputWriting.writing.stoppedKept');
+        expect((host.querySelector('[aria-label="inputWriting.writing.panelPlaceholder"]') as HTMLTextAreaElement).value).toBe('Keep these requirements');
+        await writingClick(host, 'inputWriting.writing.regenerate');
+        expect(external.ports).toHaveLength(2);
+        expect(writingRequestAt().request).toMatchObject({draft: 'Partial reply', instruction: 'Keep these requirements'});
+    });
+
+    it('waits for explicit generation when a draft task starts with discussion context only', async () => {
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialIntent:'draft',initialContext:'Meeting context'});await flush();expect(external.ports).toHaveLength(0);
+        await writingChip(host,'reply');expect(writingRequestAt().request).toMatchObject({intent:'reply',draft:'',context:'Meeting context',instruction:''});await writingComplete('Context-based draft');expect(host.textContent).toContain('Context-based draft');
+    });
+    it.each([false,true])('keeps streamed partial text when the provider terminates with cancelled=%s', async cancelled => {
+        const {host}=mount(WritingPanel,{active:true,sessionKey:1,initialDraft:'Source',applyDraft:vi.fn()});await flush();await writingChip(host,'polish');const {port,request}=writingRequestAt();
+        port.onMessage.fire({type:'progress',requestId:request.requestId,progress:{kind:'text',text:'Partial response'}});flushFrames();await flush();
+        port.onMessage.fire({type:'result',requestId:request.requestId,response:{success:false,error:cancelled?'Provider cancelled':'Provider interrupted',cancelled}});flushFrames();await flush();
+        expect(host.querySelector('[aria-label="inputWriting.writing.preview"]')?.textContent).toContain('Partial response');expect(host.textContent).toContain('inputWriting.writing.stoppedKept');
+        expect(host.querySelector(cancelled?'.writing-notice':'.writing-error')?.textContent).toContain(cancelled?'Provider cancelled':'Provider interrupted');expect(button(host,'inputWriting.writing.regenerate').disabled).toBe(false);
+        await writingClick(host,'inputWriting.writing.regenerate');expect(writingRequestAt().request.draft).toBe('Partial response');await writingComplete('Complete response');expect(host.textContent).not.toContain('inputWriting.writing.stoppedKept');
+    });
 });

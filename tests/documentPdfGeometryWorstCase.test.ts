@@ -26,10 +26,27 @@ function worstCaseChild(kind: string) {
     const sourcePath = process.env.FLUENTREAD_PDF_BINARY_SOURCE ?? fileURLToPath(new URL('../src/features/document-translation/services/binary.ts', import.meta.url));
     const typescriptPath = createRequire(import.meta.url).resolve('typescript');
     const program = `
-const fs = require('node:fs'), crypto = require('node:crypto'), ts = require(${JSON.stringify(typescriptPath)});
-const source = fs.readFileSync(${JSON.stringify(sourcePath)}, 'utf8');
-const exportsPort = {};
-new Function('require', 'exports', ts.transpileModule(source, {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText)(() => ({}), exportsPort);
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto'), ts = require(${JSON.stringify(typescriptPath)});
+const sourcePath = ${JSON.stringify(sourcePath)};
+const source = fs.readFileSync(sourcePath, 'utf8');
+const moduleCache = new Map();
+function loadLocalTs(filePath) {
+    const resolved = path.resolve(filePath);
+    if (moduleCache.has(resolved)) return moduleCache.get(resolved);
+    const modExports = {};
+    moduleCache.set(resolved, modExports);
+    const code = fs.readFileSync(resolved, 'utf8');
+    const localRequire = (specifier) => {
+        if (specifier.startsWith('.')) {
+            const candidate = path.resolve(path.dirname(resolved), specifier.endsWith('.ts') ? specifier : specifier + '.ts');
+            if (fs.existsSync(candidate)) return loadLocalTs(candidate);
+        }
+        return {};
+    };
+    new Function('require', 'exports', ts.transpileModule(code, {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText)(localRequire, modExports);
+    return modExports;
+}
+const exportsPort = loadLocalTs(sourcePath);
 console.log('loaded-before-call:' + JSON.stringify({sha256: crypto.createHash('sha256').update(source).digest('hex'), publicFunctions: ['pdfTextBlocks','pdfTextLines','pdfTextAtoms'].map(name => [name, typeof exportsPort[name]])}));
 const kind = ${JSON.stringify(kind)};
 const hugeRow = kind === 'huge-row', hugeBlock = kind === 'huge-block';
@@ -155,6 +172,25 @@ describe('PDF paragraph geometry worst cases through actual public functions', (
         expect(blocks.map(block => block.source)).toEqual(['标题 中文', 'multilingual 中文 结束。', '右栏 续文 row', '新段']);
         expect(blocks[0]).toMatchObject({fontWeight: 700, textAlign: 'center', lineCount: 1});
         expect(blocks[1]).toMatchObject({fontFamily: 'sans-serif', fontSize: 13, lineHeight: 12, lineCount: 3});
+    });
+
+    it.each([
+        {label: 'ASCII hyphen', fragments: ['multi-', 'lingual'], source: 'multilingual'},
+        {label: 'Unicode hyphen', fragments: ['multi‐', 'lingual'], source: 'multilingual'},
+        {label: 'nonbreaking hyphen', fragments: ['multi‑', 'lingual'], source: 'multilingual'},
+        {label: 'initial empty fragments', fragments: ['', '', 'multi-', 'lingual'], source: 'multilingual'},
+        {label: 'intervening empty fragment', fragments: ['multi-', '', 'lingual'], source: 'multi- lingual'},
+        {label: 'trailing empty fragments', fragments: ['multi-', 'lingual', '', ''], source: 'multilingual'},
+        {label: 'uppercase continuation', fragments: ['multi-', 'Lingual'], source: 'multi- Lingual'},
+        {label: 'Unicode continuation', fragments: ['multi-', '中文'], source: 'multi- 中文'},
+        {label: 'newline following hyphen', fragments: ['multi-\n', 'lingual'], source: 'multi- lingual'},
+        {label: 'newline preceding continuation', fragments: ['multi-', '\nlingual'], source: 'multi- lingual'},
+        {label: 'Unicode line separator following hyphen', fragments: ['multi-\u2028', 'lingual'], source: 'multi- lingual'},
+        {label: 'empty paragraph', fragments: ['', '', ''], source: undefined},
+    ])('preserves $label when assembling a paragraph from fragments', ({fragments, source}) => {
+        const blocks = pdfTextBlocks(fragments.map((text, index) => line(text, 20, index * 12)), 500);
+        expect(blocks.map(block => block.source)).toEqual(source === undefined ? [] : [source]);
+        if (source !== undefined) expect(blocks[0].lineCount).toBe(fragments.length);
     });
 
     it.each([

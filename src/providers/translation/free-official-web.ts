@@ -1,49 +1,52 @@
 /**
  * @file src/providers/translation/free-official-web.ts
- * 文件职责：直连阿里翻译、ModernMT、Lara 与 Lingvanex 的官方匿名网页服务。
- * 主要内容：按供应商协议处理临时网页参数、公开校验签名、语言映射与安全错误，保留文本槽、换行和空白；所有请求省略 Cookie，官网参数仅在本次调用中使用。
+ * 文件职责：直连阿里翻译与 Lara 的官方匿名网页服务。
+ * 主要内容：按码点预算且不切术语标记，按供应商协议处理短期缓存的阿里 CSRF 令牌（5 分钟 TTL，401/403 或 CSRF 业务失效时清缓存并重试一次）、语言映射与安全错误，保留文本槽、换行和空白；所有请求省略 Cookie，失败或迟到取消时直接取消未读正文，避免等待错误页 EOF。
  * 模块边界：只访问固定供应商官方端点，不读取用户凭据、代理或存储；超时、并发、竞争和冷却由免费翻译编排层负责。
  */
-import MD5 from 'crypto-js/md5';
-import {serializeTranslationSlots} from '@/src/core/translation/serialization';
-import {getTranslationGlossarySourceText, type TranslationProviderRequest} from '@/src/services/translation/requestSnapshot';
-import {abortErrorFromSignal, runtimeFetch} from '@/src/platform/http/runtime';
-import {createHttpStatusError, readJsonResponse} from '@/src/platform/http/errors';
+import {translateFreeTextChunks} from './freeTextChunks';
+import {getTranslationGlossarySourceSlots} from '@/src/services/translation/requestSnapshot';
+import type {TranslationProviderRequest} from '@/src/services/translation/types';
+import {
+    assertFreeWebNotAborted as checkAbort,
+    classifyFreeHttpFailure,
+    fetchFreeJson,
+    translateFreeGlossarySlots,
+} from './freeWebCommon';
 
-export type OfficialFreeWebProvider = 'alibabaFree' | 'modernMtFree' | 'laraFree' | 'lingvanexFree';
+export type OfficialFreeWebProvider = 'alibabaFree' | 'laraFree';
 const ALIBABA_BASE = 'https://translate.alibaba.com/api/translate';
-const MODERNMT_URL = 'https://webapi.modernmt.com/translate';
 const LARA_URL = 'https://webapi.laratranslate.com/translate/segmented';
-const LINGVANEX_HOME = 'https://lingvanex.com/en/translate/';
-const LINGVANEX_URL = 'https://api-b2b.backenster.com/b1/api/v3/translate';
 const MAX_CHUNK_CODEPOINTS = 1000;
+const ALIBABA_CSRF_TTL_MS = 5 * 60_000;
 interface WebResponse {
     token?: unknown;
     headerName?: unknown;
     success?: unknown;
     httpStatusCode?: unknown;
+    code?: unknown;
+    message?: unknown;
     status?: unknown;
-    data?: {translateText?: unknown; translation?: unknown};
+    data?: {translateText?: unknown};
     content?: {translations?: unknown};
-    err?: {code?: unknown};
-    result?: unknown;
 }
-const LINGVANEX_LANGUAGES: Record<string, string> = {
-    en: 'en_GB', zh: 'zh-Hans_CN', 'zh-cn': 'zh-Hans_CN', 'zh-tw': 'zh-Hant_TW',
-    ja: 'ja_JP', ko: 'ko_KR', de: 'de_DE', fr: 'fr_FR', es: 'es_ES', ru: 'ru_RU',
-    pt: 'pt_PT', it: 'it_IT', ar: 'ar_SA', hi: 'hi_IN', tr: 'tr_TR', uk: 'uk_UA', vi: 'vi_VN', nl: 'nl_NL',
-};
+interface AlibabaCsrfEntry {
+    readonly token: string;
+    readonly headerName: string;
+    readonly expiresAt: number;
+}
+let cachedAlibabaCsrf: AlibabaCsrfEntry | null = null;
 
-function checkAbort(signal?: AbortSignal): void {
-    if (signal?.aborted) throw abortErrorFromSignal(signal);
+/** 供测试清理进程内短期 CSRF 缓存，不对外暴露令牌内容。 */
+export function resetAlibabaCsrfCache(): void {
+    cachedAlibabaCsrf = null;
 }
 
 function failure(statusCode = 502): Error {
-    const freeFailure = statusCode === 429 ? 'rate-limit'
-        : statusCode === 402 || statusCode === 456 ? 'quota'
-            : statusCode === 401 || statusCode === 403 ? 'blocked'
-                : statusCode >= 400 && statusCode < 500 ? 'request' : 'unavailable';
-    return Object.assign(new Error(`官方网页翻译请求失败: ${statusCode}`), {statusCode, freeFailure});
+    return Object.assign(new Error(`官方网页翻译请求失败: ${statusCode}`), {
+        statusCode,
+        freeFailure: classifyFreeHttpFailure(statusCode),
+    });
 }
 
 function language(value: string, target: boolean): string {
@@ -56,12 +59,6 @@ function language(value: string, target: boolean): string {
 }
 
 function providerLanguage(provider: OfficialFreeWebProvider, code: string): string {
-    if (provider === 'lingvanexFree') {
-        if (code === 'auto') return '';
-        const mapped = LINGVANEX_LANGUAGES[code] ?? LINGVANEX_LANGUAGES[code.split('-')[0]!];
-        if (!mapped) throw failure(400);
-        return mapped;
-    }
     if (provider === 'alibabaFree') return code === 'zh-cn' ? 'zh' : code;
     if (code === 'auto') return '';
     if (code === 'zh' || code === 'zh-cn') return 'zh-CN';
@@ -69,98 +66,122 @@ function providerLanguage(provider: OfficialFreeWebProvider, code: string): stri
     return code;
 }
 
-async function json(url: string, init: RequestInit, signal?: AbortSignal): Promise<WebResponse | null> {
-    checkAbort(signal);
-    const response = await runtimeFetch(url, {...init, credentials: 'omit', signal});
-    checkAbort(signal);
-    if (!response.ok) throw createHttpStatusError(response, '官方网页翻译请求失败');
-    const result = await readJsonResponse<WebResponse | null>(response, '官方网页翻译返回的不是有效 JSON');
-    checkAbort(signal);
-    return result;
+function json(url: string, init: RequestInit, signal?: AbortSignal): Promise<WebResponse | null> {
+    return fetchFreeJson<WebResponse | null>(url, init, signal, '官方网页翻译请求失败', '官方网页翻译返回的不是有效 JSON');
+}
+
+async function fetchAlibabaCsrf(signal?: AbortSignal): Promise<AlibabaCsrfEntry> {
+    const csrf = await json(`${ALIBABA_BASE}/csrftoken`, {method: 'GET'}, signal);
+    if (typeof csrf?.token !== 'string' || !/^[a-zA-Z0-9-]{1,128}$/u.test(csrf.token)
+        || csrf.headerName !== 'X-XSRF-TOKEN_PROPERTY_ITEM') throw failure();
+    const entry: AlibabaCsrfEntry = {
+        token: csrf.token,
+        headerName: csrf.headerName,
+        expiresAt: Date.now() + ALIBABA_CSRF_TTL_MS,
+    };
+    cachedAlibabaCsrf = entry;
+    return entry;
+}
+
+function isCsrfRejection(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const candidate = error as {statusCode?: unknown; csrfInvalid?: unknown};
+    return candidate.statusCode === 401 || candidate.statusCode === 403 || candidate.csrfInvalid === true;
+}
+
+async function postAlibabaChunk(
+    text: string, source: string, target: string, csrf: AlibabaCsrfEntry, signal?: AbortSignal,
+): Promise<string> {
+    const body = new FormData();
+    for (const [key, value] of Object.entries({query: text, srcLang: source, tgtLang: target, domain: 'general', _csrf: csrf.token})) body.append(key, value);
+    const result = await json(`${ALIBABA_BASE}/text`, {method: 'POST', headers: {[csrf.headerName]: csrf.token}, body}, signal);
+    if (result?.success !== true) {
+        const error = failure(businessStatus(result?.httpStatusCode));
+        const hint = `${typeof result?.code === 'string' ? result.code : ''} ${typeof result?.message === 'string' ? result.message : ''}`;
+        if (/[cx]srf/iu.test(hint)) Object.assign(error, {csrfInvalid: true});
+        throw error;
+    }
+    const translated = result.data?.translateText;
+    if (typeof translated !== 'string' || !translated.trim()) throw failure();
+    return translated.trim();
+}
+
+async function translateAlibabaChunk(text: string, source: string, target: string, signal?: AbortSignal): Promise<string> {
+    const cached = cachedAlibabaCsrf && Date.now() < cachedAlibabaCsrf.expiresAt ? cachedAlibabaCsrf : null;
+    const csrf = cached ?? await fetchAlibabaCsrf(signal);
+    try {
+        return await postAlibabaChunk(text, source, target, csrf, signal);
+    } catch (error) {
+        if (!signal?.aborted && isCsrfRejection(error)) {
+            if (cachedAlibabaCsrf === csrf) cachedAlibabaCsrf = null;
+            if (cached) {
+                const refreshed = await fetchAlibabaCsrf(signal);
+                try {
+                    return await postAlibabaChunk(text, source, target, refreshed, signal);
+                } catch (retryError) {
+                    if (isCsrfRejection(retryError) && cachedAlibabaCsrf === refreshed) cachedAlibabaCsrf = null;
+                    throw retryError;
+                }
+            }
+        }
+        throw error;
+    }
 }
 
 async function translateChunk(provider: OfficialFreeWebProvider, text: string, source: string, target: string, signal?: AbortSignal): Promise<string> {
-    let result: WebResponse | null;
-    let translated: unknown;
-    if (provider === 'alibabaFree') {
-        const csrf = await json(`${ALIBABA_BASE}/csrftoken`, {method: 'GET'}, signal);
-        if (typeof csrf?.token !== 'string' || !/^[a-zA-Z0-9-]{1,128}$/u.test(csrf.token)
-            || csrf.headerName !== 'X-XSRF-TOKEN_PROPERTY_ITEM') throw failure();
-        const body = new FormData();
-        for (const [key, value] of Object.entries({query: text, srcLang: source, tgtLang: target, domain: 'general', _csrf: csrf.token})) body.append(key, value);
-        result = await json(`${ALIBABA_BASE}/text`, {method: 'POST', headers: {[csrf.headerName]: csrf.token}, body}, signal);
-        if (result?.success !== true) throw failure(businessStatus(result?.httpStatusCode));
-        translated = result.data?.translateText;
-    } else if (provider === 'modernMtFree') {
-        const ts = Date.now();
-        // 官网页面公开的请求校验前缀，不是用户的 API Key。
-        const verify = MD5(`webkey_E3sTuMjpP8Jez49GcYpDVH7r#${ts}#${text}`).toString();
-        result = await json(MODERNMT_URL, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-HTTP-Method-Override': 'GET'},
-            body: JSON.stringify({q: text, source, target, ts, verify, hints: '', multiline: 'true'})}, signal);
-        if (result?.status !== 200) throw failure(businessStatus(result?.status));
-        translated = result.data?.translation;
-    } else if (provider === 'laraFree') {
-        result = await json(LARA_URL, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Lara-Client': 'Webapp'},
-            body: JSON.stringify({q: text, source, target, source_hint: '', style: 'faithful', content_type: 'text/plain', adapt_to: [], glossaries: [], instructions: []})}, signal);
-        if (result?.status !== 200) throw failure(businessStatus(result?.status));
-        const translations = result.content?.translations;
-        if (!Array.isArray(translations) || !translations.length || translations.some(item => typeof item?.translation !== 'string' || !item.translation.trim())) throw failure();
-        translated = translations.map(item => item.translation).join('');
-    } else {
-        checkAbort(signal);
-        const response = await runtimeFetch(LINGVANEX_HOME, {method: 'GET', credentials: 'omit', signal});
-        checkAbort(signal);
-        if (!response.ok) throw createHttpStatusError(response, 'Lingvanex 官网请求失败');
-        const html = await response.text();
-        checkAbort(signal);
-        const auth = html.match(/const\s+API_BEARER_TOKEN\s*=\s*"(Bearer [a-zA-Z0-9_-]{1,256})"/u)?.[1];
-        if (!auth) throw failure();
-        result = await json(LINGVANEX_URL, {method: 'POST', headers: {'Content-Type': 'application/json', Authorization: auth},
-            body: JSON.stringify({...(source ? {from: source} : {}), to: target, text, platform: 'dp'})}, signal);
-        if (result?.err) throw failure(businessStatus(result.err?.code));
-        translated = result?.result;
-    }
-    if (typeof translated !== 'string' || !translated.trim()) throw failure();
-    return translated.trim();
+    if (provider === 'alibabaFree') return translateAlibabaChunk(text, source, target, signal);
+    const result = await json(LARA_URL, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Lara-Client': 'Webapp'},
+        body: JSON.stringify({q: text, source, target, source_hint: '', style: 'faithful', content_type: 'text/plain', adapt_to: [], glossaries: [], instructions: []})}, signal);
+    if (result?.status !== 200) throw failure(businessStatus(result?.status));
+    const translations = result.content?.translations;
+    if (!Array.isArray(translations) || !translations.length || translations.some(item => typeof item?.translation !== 'string' || !item.translation.trim())) throw failure();
+    return translations.map(item => item.translation).join('').trim();
 }
 
 function businessStatus(value: unknown): number {
     return typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599 ? value : 502;
 }
 
-async function translatePlain(provider: OfficialFreeWebProvider, text: string, source: string, target: string, signal?: AbortSignal): Promise<string> {
-    let output = '';
-    for (const line of text.split(/(\r\n|\r|\n)/u)) {
-        const points = Array.from(line);
-        for (let start = 0; start < points.length; start += MAX_CHUNK_CODEPOINTS) {
-            checkAbort(signal);
-            const chunk = points.slice(start, start + MAX_CHUNK_CODEPOINTS).join('');
-            const content = chunk.trim();
-            if (!content) { output += chunk; continue; }
-            const prefix = chunk.slice(0, chunk.indexOf(content));
-            const suffix = chunk.slice(prefix.length + content.length);
-            output += prefix + await translateChunk(provider, content, source, target, signal) + suffix;
-        }
-    }
-    return output;
+async function translatePlain(
+    provider: OfficialFreeWebProvider,
+    text: string,
+    source: string,
+    target: string,
+    signal?: AbortSignal,
+    options?: {splitLines?: boolean},
+): Promise<string> {
+    const chunkOptions = options?.splitLines === false ? {splitLines: false} : undefined;
+    return translateFreeTextChunks(text, MAX_CHUNK_CODEPOINTS, chunk => translateChunk(provider, chunk, source, target, signal), signal, true, chunkOptions);
 }
 
-export async function translateOfficialFreeWebText(provider: OfficialFreeWebProvider, text: string, source: string, target: string, signal?: AbortSignal): Promise<string> {
+export async function translateOfficialFreeWebText(
+    provider: OfficialFreeWebProvider,
+    text: string,
+    source: string,
+    target: string,
+    signal?: AbortSignal,
+    options?: {splitLines?: boolean},
+): Promise<string> {
     checkAbort(signal);
     if (typeof text !== 'string') throw failure(400);
     if (!text.trim()) return text;
     const from = providerLanguage(provider, language(source, false));
     const to = providerLanguage(provider, language(target, true));
     if (from && from === to) return text;
-    const slots = getTranslationGlossarySourceText(text);
-    if (!Array.isArray(slots)) return translatePlain(provider, slots, from, to, signal);
-    const translated: string[] = [];
-    for (const slot of slots) translated.push(await translatePlain(provider, slot, from, to, signal));
-    const nonce = text.match(/^___FLUENTREAD_([a-z0-9_-]+)_0_BEGIN___/iu)![1]!;
-    return serializeTranslationSlots(translated, nonce).payload;
+    const slots = getTranslationGlossarySourceSlots(text);
+    return translateFreeGlossarySlots(
+        text,
+        slots,
+        plain => translatePlain(provider, plain, from, to, signal, options),
+        () => failure(),
+    );
 }
 
 /** 沿用免费池已冻结的语言和取消上下文，不读取独立服务配置。 */
-export function translateOfficialFreeWebProvider(provider: OfficialFreeWebProvider, request: TranslationProviderRequest<string>): Promise<string> {
-    return translateOfficialFreeWebText(provider, request.origin, request.sourceLanguage!, request.targetLanguage!, request.abortSignal);
+export function translateOfficialFreeWebProvider(
+    provider: OfficialFreeWebProvider,
+    request: TranslationProviderRequest<string>,
+    options?: {splitLines?: boolean},
+): Promise<string> {
+    return translateOfficialFreeWebText(provider, request.origin, request.sourceLanguage!, request.targetLanguage!, request.abortSignal, options);
 }

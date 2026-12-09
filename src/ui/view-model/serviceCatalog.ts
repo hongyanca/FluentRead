@@ -1,18 +1,20 @@
 /**
  * @file src/ui/view-model/serviceCatalog.ts
+ * 启用边界：只把 machine/cloud/ai 标记视为目录标题；关闭的真实服务保留在原分组，供目录重新启用。
  * 文件职责：为服务与模型选择界面提供无框架的视图模型转换，把扁平配置选项整理成可搜索、可分层和可稳定展示的数据。
- * 主要内容：定义服务目录分组与官方网站入口，提供云服务厂商的免费额度与开通指引，安全派生自定义服务站点，按服务与模型关键词搜索。
+ * 主要内容：定义服务目录分组与官方网站入口，提供云服务厂商的免费额度与开通指引，安全派生自定义服务站点，按服务与模型关键词搜索，并把选择面板的服务拆成按使用意图排序的常用区与更多区。
  * 模块边界：这些函数不读取 Vue 状态、不修改 Config，也不判断平台能力或发起连接测试；原始目录由 core/config 提供，Popup/Options 等调用方负责交互与渲染。
  */
 import { resolveConfiguredModel, services } from '@/src/core/config/catalog'
 import { isCustomOpenAIProviderId } from '@/src/core/config/customOpenAI'
+import { isCompositeTranslationProviderId } from '@/src/core/config/compositeTranslation'
 
 export interface ServiceWebsite {
   url: string
   kind: 'website' | 'documentation'
 }
 
-const serviceGuide = 'https://fluent.thinkstu.com/config/translation-engines'
+const serviceGuide = 'https://read.thinkstu.com/config/translation-engines'
 
 // 这里只保存供人操作的官网/控制台，不使用翻译 API endpoint 或推广链接。
 const serviceWebsites = {
@@ -34,6 +36,7 @@ const serviceWebsites = {
   chromeTranslator: 'https://developer.chrome.com/docs/ai/translator-api',
   localTranslation: serviceGuide,
   openai: 'https://platform.openai.com/',
+  chatgptPlan: 'https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt',
   azureOpenai: 'https://ai.azure.com/',
   gemini: 'https://aistudio.google.com/',
   yiyan: 'https://console.bce.baidu.com/qianfan/',
@@ -50,7 +53,7 @@ const serviceWebsites = {
   mimo: 'https://platform.xiaomimimo.com/',
   jieyue: 'https://platform.stepfun.com/',
   groq: 'https://console.groq.com/',
-  huanYuan: 'https://console.cloud.tencent.com/hunyuan',
+  huanYuan: 'https://console.cloud.tencent.com/tokenhub/',
   huanYuanTranslation: 'https://console.cloud.tencent.com/hunyuan',
   doubao: 'https://console.volcengine.com/ark/',
   siliconCloud: 'https://cloud.siliconflow.cn/',
@@ -65,7 +68,10 @@ const serviceWebsites = {
   cerebras: 'https://cloud.cerebras.ai/',
   deepinfra: 'https://deepinfra.com/dash',
   perplexity: 'https://www.perplexity.ai/account/api',
-  localLlama: 'https://platform.openai.com/docs/api-reference/chat',
+  runcrate: 'https://www.runcrate.ai/dashboard/api-keys',
+  cloudgpu: 'https://cloudgpu.app/api/console',
+  cheaperinference: 'https://cheaperinference.com',
+  cheapaimodel: 'https://console.cheapaimodel.ai/keys',
 } satisfies Record<keyof typeof services, string>
 
 /**
@@ -163,6 +169,37 @@ const serviceCredentialGuides: Record<string, ServiceCredentialGuide> = {
   },
 }
 
+const DOCUMENTATION_SERVICES: ReadonlySet<string> = new Set([
+  services.freeTranslation,
+  services.bilibili,
+  services.myMemory,
+  services.localTranslation,
+])
+
+const NON_ASCII_PATTERN = /[^\x00-\x7f]/
+const SEARCH_COMPACT_PATTERN = /[\s._/()-]+/gu
+const MAX_SEARCH_NORMALIZE_CACHE = 2048
+
+interface NormalizedSearchEntry {
+  readonly lower: string
+  readonly compact: string
+}
+
+const searchNormalizeCache = new Map<string, NormalizedSearchEntry>()
+
+function normalizeSearchEntry(value: string): NormalizedSearchEntry {
+  const cached = searchNormalizeCache.get(value)
+  if (cached) return cached
+  const lower = NON_ASCII_PATTERN.test(value)
+    ? value.normalize('NFKC').toLocaleLowerCase()
+    : value.toLowerCase()
+  const compact = lower.replace(SEARCH_COMPACT_PATTERN, '')
+  const entry: NormalizedSearchEntry = {lower, compact}
+  if (searchNormalizeCache.size >= MAX_SEARCH_NORMALIZE_CACHE) searchNormalizeCache.clear()
+  searchNormalizeCache.set(value, entry)
+  return entry
+}
+
 /** 只有云服务厂商需要这段开通指引；其余服务返回 undefined，由调用方隐藏整块区域。 */
 export function getServiceCredentialGuide(service: string): ServiceCredentialGuide | undefined {
   return Object.hasOwn(serviceCredentialGuides, service) ? serviceCredentialGuides[service] : undefined
@@ -171,8 +208,15 @@ export function getServiceCredentialGuide(service: string): ServiceCredentialGui
 /** 自建服务只打开 HTTP(S) origin，避免把 API 路径、账号、密钥或查询参数带入跳转。 */
 export function getServiceWebsite(
   service: string,
-  context: { endpoint?: string; minimaxRegion?: string } = {},
+  context: { endpoint?: string; minimaxRegion?: string; browser?: string } = {},
 ): ServiceWebsite | undefined {
+  if (isCompositeTranslationProviderId(service)) return {url: serviceGuide, kind: 'documentation'}
+  if (service === services.chromeTranslator) {
+    const url = context.browser === 'edge' ? 'https://learn.microsoft.com/microsoft-edge/web-platform/translator-api'
+      : context.browser === 'firefox' ? 'https://support.mozilla.org/kb/website-translation'
+        : serviceWebsites.chromeTranslator
+    return {url, kind: 'documentation'}
+  }
   if (isCustomOpenAIProviderId(service) || service === services.custom || service === services.newapi) {
     try {
       const endpoint = new URL(context.endpoint || '')
@@ -193,7 +237,7 @@ export function getServiceWebsite(
     url: service === services.minimax && context.minimaxRegion === 'global'
       ? 'https://platform.minimax.io/login'
       : serviceWebsites[service as keyof typeof serviceWebsites],
-    kind: [services.freeTranslation, services.bilibili, services.chromeTranslator, services.myMemory, services.localTranslation].includes(service)
+    kind: DOCUMENTATION_SERVICES.has(service)
       ? 'documentation'
       : 'website',
   }
@@ -206,6 +250,11 @@ export interface ServiceOption {
   searchTerms?: string[]
   disabled?: boolean
   catalogKind?: string
+}
+
+/** 目录和恢复列表共用服务关键词，无需解析模型选项。 */
+export function serviceDirectorySearchText(item: ServiceOption): string {
+  return [item.label, item.value, item.description, ...(item.searchTerms || [])].join(' ').normalize('NFKC').toLocaleLowerCase()
 }
 
 export interface ServiceGroup {
@@ -238,7 +287,7 @@ export function buildServiceGroups(options: ServiceOption[]): ServiceGroup[] {
   let current: ServiceGroup = { id: 'other', label: '其他服务', items: [] }
 
   for (const option of options) {
-    if (option.disabled) {
+    if (option.disabled && (option.value === 'machine' || option.value === 'cloud' || option.value === 'ai')) {
       if (current.items.length) groups.push(current)
       current = {
         id: option.value,
@@ -285,11 +334,11 @@ export function buildServiceSections(options: ServiceOption[]): ServiceSection[]
   })
 }
 
-function searchTextMatches(value: string, rawKeyword: string, compactKeyword: string) {
-  const normalizedValue = value.normalize('NFKC').toLocaleLowerCase()
-  if (normalizedValue.includes(rawKeyword)) return true
+function searchTextMatches(value: string, rawKeyword: string, compactKeyword: string): boolean {
+  const {lower, compact} = normalizeSearchEntry(value)
+  if (lower.includes(rawKeyword)) return true
   if (!compactKeyword) return false
-  return normalizedValue.replace(/[\s._/()-]+/gu, '').includes(compactKeyword)
+  return compact.includes(compactKeyword)
 }
 
 export function searchServiceOptions(
@@ -299,27 +348,82 @@ export function searchServiceOptions(
   selectedModels: Record<string, string> = {},
   activeCustomModels: Record<string, string> = {},
 ): ServiceSearchOption[] {
-  const rawKeyword = query.trim().normalize('NFKC').toLocaleLowerCase()
-  if (!rawKeyword) return serviceOptions.map((item) => ({ ...item, matchingModels: [] }))
+  const trimmed = query.trim()
+  if (!trimmed) return serviceOptions.map((item) => ({ ...item, matchingModels: [] }))
 
-  const compactKeyword = rawKeyword.replace(/[\s._/()-]+/gu, '')
-  return serviceOptions.flatMap((item) => {
+  const {lower: rawKeyword, compact: compactKeyword} = normalizeSearchEntry(trimmed)
+  const results: ServiceSearchOption[] = []
+  for (let i = 0; i < serviceOptions.length; i += 1) {
+    const item = serviceOptions[i]!
+    const baseModels = modelOptions.get(item.value)
     const selectedModel = selectedModels[item.value]
     const configuredModel = resolveConfiguredModel(selectedModel, activeCustomModels[item.value])
-    const searchableModels = Array.from(new Set([
-      ...(modelOptions.get(item.value) || []),
-      selectedModel,
-      configuredModel,
-    ].filter((model): model is string => Boolean(model))))
-    const matchingModels = searchableModels.filter((model) => searchTextMatches(model, rawKeyword, compactKeyword))
-    const serviceMatches = searchTextMatches(
+    const matchingModels: string[] = []
+    const checkModel = (model: string | undefined) => {
+      if (model && !matchingModels.includes(model) && searchTextMatches(model, rawKeyword, compactKeyword)) {
+        matchingModels.push(model)
+      }
+    }
+    if (baseModels) {
+      for (let m = 0; m < baseModels.length; m += 1) checkModel(baseModels[m])
+    }
+    checkModel(selectedModel)
+    checkModel(configuredModel)
+
+    if (matchingModels.length > 0 || searchTextMatches(
       `${item.label} ${item.value} ${item.description || ''} ${item.searchTerms?.join(' ') || ''}`,
       rawKeyword,
       compactKeyword,
-    )
+    )) {
+      results.push({ ...item, matchingModels })
+    }
+  }
+  return results
+}
 
-    return serviceMatches || matchingModels.length > 0
-      ? [{ ...item, matchingModels }]
-      : []
-  })
+/** 常用区的默认容量；用户已配置的服务不受此限制，只限制用来补位的热门服务。 */
+const COMMON_SERVICE_LIMIT = 8
+
+// 免费翻译开箱即用，始终排第一；微软、谷歌同样无需密钥，排在用户已配置的服务之后。
+const keylessCommonServices: readonly string[] = [services.microsoft, services.google]
+const popularFallbackServices: readonly string[] = [
+  services.bilibili,
+  services.deepL,
+  services.deepseek,
+  services.tongyi,
+  services.openai,
+  services.gemini,
+]
+
+/**
+ * 把选择面板的服务拆成常用区与更多区。常用区顺序固定为：免费翻译、用户已配置或正在使用的服务、
+ * 微软与谷歌、当前选中的服务，最后用热门服务补满；其余服务保持目录顺序进入更多区。
+ * 尚缺凭据的服务（needsSetup）一律留在更多区，常用区只放可以直接使用的服务；
+ * 唯一例外是当前选中项，它始终留在常用区，面板打开时不必展开更多区或滚动才能看到它。
+ */
+export function splitServiceChoices<T extends ServiceOption>(
+  options: readonly T[],
+  context: { configured: ReadonlySet<string>; needsSetup?: ReadonlySet<string>; selected?: string; limit?: number },
+): { common: T[]; more: T[] } {
+  const limit = context.limit ?? COMMON_SERVICE_LIMIT
+  const byValue = new Map(options.map((option) => [option.value, option]))
+  const common = new Map<string, T>()
+  const add = (value: string | undefined) => {
+    const option = value ? byValue.get(value) : undefined
+    if (option && (value === context.selected || !context.needsSetup?.has(option.value))) common.set(option.value, option)
+  }
+
+  add(services.freeTranslation)
+  for (const option of options) if (context.configured.has(option.value)) add(option.value)
+  keylessCommonServices.forEach(add)
+  add(context.selected)
+  for (const value of popularFallbackServices) {
+    if (common.size >= limit) break
+    add(value)
+  }
+
+  return {
+    common: [...common.values()],
+    more: options.filter((option) => !common.has(option.value)),
+  }
 }

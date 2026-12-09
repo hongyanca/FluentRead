@@ -1,8 +1,8 @@
 <!--
 @file src/features/settings/ui/TranslationStyleSettings.vue
-文件职责：作为“界面风格”页的第一个分组，集中设置网页双语译文的样式预设、文字与独立背景色、精确字号等外观微调，并提供与网页一致的实时预览。
-主要内容：左侧实时预览、右侧选择样式，窄屏下按相同顺序纵向排列；以紧凑可视卡片比较内置样式和已保存样式的独立外观快照，减少嵌套边框并突出当前选择；当前预览实时反映颜色、字体与安全的自定义 CSS 声明，并能保存、更新或删除多套样式。
-模块边界：本组件只编辑父级传入的 Config 草稿（style、translationAppearance、translationStyleProfiles 等），不持久化配置、
+文件职责：作为“界面风格”页的第一个分组，集中设置网页双语译文的样式预设、原文字体风格对齐、文字与独立背景色、精确字号等外观微调，并提供与网页一致的实时预览。
+主要内容：左侧实时预览（含浅深网页与无衬线/衬线/等宽原文模拟切换）、右侧选择样式，窄屏下按相同顺序纵向排列，分类标签空间不足时整项换行以保留完整词语；提供译文字体对齐原文的一键开关与覆盖优先级提示；颜色卡片展示预设本色，选择时仅清理冲突配色；以紧凑可视卡片比较内置样式和已保存样式的独立外观快照，保留用户命名的卡片文字、可访问名称及预览说明，不交给旧文案扫描；当前预览实时反映颜色、字体与安全的自定义 CSS 声明，并能保存、更新或删除多套样式。
+模块边界：本组件只编辑父级传入的 Config 草稿（style、matchSourceFont、browserDefaultTranslationFont、translationAppearance、translationStyleProfiles 等），不持久化配置、
 不向网页注入样式；预设元数据和外观声明来自 core/config/translationAppearance，网页应用由 content 层负责。
 -->
 <template>
@@ -20,6 +20,7 @@
       <div class="translation-style-workbench">
         <div class="translation-style-stage">
           <TranslationStylePreview
+            data-i18n-ignore
             :style-class="selectedPreset.className"
             :appearance-style="appearanceStyle"
             :highlight-enabled="config.bilingualSentenceHighlightEnabled"
@@ -27,10 +28,15 @@
             :highlight-appearance="config.bilingualSentenceHighlightAppearance"
             :translation-before-original="config.translationBeforeOriginal"
             :page-theme="pageTheme"
+            :page-font="pageFont"
+            :match-source-font="config.matchSourceFont"
+            :preset-uses-font="selectedPreset.usesFont === true"
+            :browser-default-font="config.browserDefaultTranslationFont"
             :caption="t('settings.translationStyle.currentPreset', { name: activeProfile?.name ?? translateLegacy(selectedPreset.label) })"
             :customized="customized"
-            :hint="selectedPreset.className === 'fluent-display-blur-reveal' ? t('settings.translationStyle.blurRevealHint') : ''"
+            :hint="selectedPreset.revealOnHover ? t('settings.translationStyle.blurRevealHint') : ''"
             @update:page-theme="pageTheme = $event"
+            @update:page-font="pageFont = $event"
           />
         </div>
 
@@ -43,6 +49,7 @@
                 :key="profile.id"
                 type="button"
                 class="translation-style-saved-card"
+                data-i18n-ignore
                 :class="{ selected: config.activeTranslationStyleProfileId === profile.id }"
                 role="radio"
                 :aria-checked="config.activeTranslationStyleProfileId === profile.id"
@@ -85,13 +92,49 @@
               @click="selectPreset(preset.value)"
             >
               <span class="translation-style-card-sample" :data-page-theme="pageTheme" aria-hidden="true" data-i18n-ignore>
-                <span class="fluent-read-bilingual-content" :class="preset.className" :style="presetAppearanceStyle" lang="zh-CN"><span class="fluent-read-translation-text">阅读轻松自然</span></span>
+                <span class="fluent-read-bilingual-content" :class="preset.className" :style="getPresetPreviewStyle(preset)" lang="zh-CN"><span class="fluent-read-translation-text">阅读轻松自然</span></span>
               </span>
               <span class="translation-style-card-name">{{ translateLegacy(preset.label) }}</span>
               <span class="translation-style-card-check" aria-hidden="true"><i /></span>
             </button>
           </div>
-          <p class="translation-style-apply-hint">{{ t('settings.translationStyle.applyHint') }}</p>
+          <div class="translation-style-order" data-testid="translation-bilingual-order">
+            <span>{{ t('settings.paragraph.order') }}</span>
+            <SegmentedControl
+              :model-value="config.translationBeforeOriginal ? 'translation-first' : 'original-first'"
+              :options="bilingualOrderOptions"
+              :label="t('settings.paragraph.order')"
+              :disabled="config.display !== 1"
+              compact
+              data-page-translation-order
+              @update:model-value="config.translationBeforeOriginal = $event === 'translation-first'"
+            />
+          </div>
+          <div class="translation-style-font-align" data-testid="translation-font-alignment">
+            <div class="translation-style-font-align-row">
+              <div class="translation-style-font-align-copy">
+                <span class="translation-style-font-align-title">
+                  <span>{{ t('settings.translationStyle.matchSourceFontLabel') }}</span>
+                  <TranslationFontAlignmentDemo />
+                </span>
+                <small>{{ t('settings.translationStyle.matchSourceFontDescription') }}</small>
+              </div>
+              <SegmentedControl
+                :model-value="config.matchSourceFont ? 'match' : 'inherit'"
+                :options="matchSourceFontOptions"
+                :label="t('settings.translationStyle.matchSourceFontLabel')"
+                compact
+                data-page-translation-font-align
+                @update:model-value="selectMatchSourceFont"
+              />
+            </div>
+            <div v-if="fontAlignmentNote" class="translation-style-font-note" role="status" data-testid="translation-font-alignment-note">
+              <span>{{ fontAlignmentNote.text }}</span>
+              <button v-if="fontAlignmentNote.restoreHost" type="button" @click="config.browserDefaultTranslationFont = false">
+                {{ t('settings.translationStyle.matchSourceFontRestoreHost') }}
+              </button>
+            </div>
+          </div>
         </section>
       </div>
 
@@ -267,18 +310,21 @@ import {
   TRANSLATION_TEXT_COLOR_SWATCHES,
   MAX_TRANSLATION_STYLE_PROFILES,
   getTranslationAppearanceStyle,
+  getTranslationPresetAppearance,
   getTranslationStylePreset,
   isDefaultTranslationAppearance,
   normalizeTranslationAppearance,
   parseTranslationCustomCss,
   type TranslationStyleCategory,
+  type TranslationStylePreset,
   type TranslationStyleProfile,
 } from '@/src/core/config/translationAppearance'
 import {useUiI18n} from '@/src/ui/i18n'
 import SettingsGroup from './components/SettingsGroup.vue'
 import SegmentedControl from './components/SegmentedControl.vue'
 import TranslationColorField from './components/TranslationColorField.vue'
-import TranslationStylePreview from './components/TranslationStylePreview.vue'
+import TranslationFontAlignmentDemo from './components/TranslationFontAlignmentDemo.vue'
+import TranslationStylePreview, {type PreviewPageFont} from './components/TranslationStylePreview.vue'
 
 const props = defineProps<{
   config: Config
@@ -303,6 +349,7 @@ const profileDirty = computed(() => activeProfile.value && (
     .some((key) => appearance.value[key] !== activeProfile.value?.appearance[key])
 ))
 const pageTheme = ref<'light' | 'dark'>('light')
+const pageFont = ref<PreviewPageFont>('sans')
 const activeCategory = ref<TranslationStyleCategory>(selectedPreset.value.category)
 watch(() => selectedPreset.value.category, category => { activeCategory.value = category })
 const visiblePresets = computed(() => TRANSLATION_STYLE_PRESETS.filter(preset => preset.category === activeCategory.value))
@@ -313,13 +360,45 @@ watch(() => [config.value.activeTranslationStyleProfileId, activeProfile.value?.
   profileNameDraft.value = activeProfile.value?.name ?? ''
 }, {immediate: true})
 const categoryOptions = computed(() => TRANSLATION_STYLE_CATEGORIES.map((category) => ({value: category.value, label: t(category.labelKey)})))
+const bilingualOrderOptions = computed(() => [
+  {value: 'original-first', label: t('settings.paragraph.originalFirst')},
+  {value: 'translation-first', label: t('settings.paragraph.translationFirstOption')},
+])
+const matchSourceFontOptions = computed(() => [
+  {value: 'match', label: t('settings.translationStyle.matchSourceFontEnabled')},
+  {value: 'inherit', label: t('settings.translationStyle.matchSourceFontDisabled')},
+])
+const fontAlignmentNote = computed<{text: string; restoreHost?: boolean} | null>(() => {
+  if (!config.value.matchSourceFont) return null
+  if (config.value.browserDefaultTranslationFont) {
+    return {text: t('settings.translationStyle.matchSourceFontBrowserDefaultNote'), restoreHost: true}
+  }
+  if (appearance.value.fontFamily !== 'default' || cssValidation.value.declarations.some(({property}) => property === 'font-family')) {
+    return {text: t('settings.translationStyle.matchSourceFontCustomFontNote')}
+  }
+  if (selectedPreset.value.usesFont) {
+    return {text: t('settings.translationStyle.matchSourceFontPresetFontNote')}
+  }
+  return null
+})
+function selectMatchSourceFont(value: string | number): void {
+  config.value.matchSourceFont = value === 'match'
+  if (pageFont.value === 'sans') pageFont.value = 'serif'
+}
 const fontWeightOptions = computed(() => TRANSLATION_FONT_WEIGHT_OPTIONS.map((option) => ({value: option.value, label: t(option.labelKey)})))
 const fontFamilyOptions = computed(() => TRANSLATION_FONT_FAMILY_OPTIONS.map((option) => ({value: option.value, label: t(option.labelKey)})))
 
+function getPresetPreviewStyle(preset: TranslationStylePreset): Record<string, string> {
+  if (preset.category !== 'color' || config.value.activeTranslationStyleProfileId) return presetAppearanceStyle.value
+  return getTranslationAppearanceStyle(getTranslationPresetAppearance(preset.value, appearance.value))
+}
+
 function selectPreset(style: number): void {
-  // 离开已保存的快照时恢复内置样式原貌；内置样式间切换仍沿用当前的全局外观微调。
+  // 离开已保存的快照时恢复内置样式原貌；颜色预设清除冲突配色，其余内置样式继续沿用全局微调。
   if (config.value.activeTranslationStyleProfileId) {
     config.value.translationAppearance = {...DEFAULT_TRANSLATION_APPEARANCE}
+  } else if (getTranslationStylePreset(style)?.category === 'color') {
+    config.value.translationAppearance = getTranslationPresetAppearance(style, appearance.value)
   }
   config.value.activeTranslationStyleProfileId = ''
   config.value.style = style
@@ -479,7 +558,7 @@ function resetAppearance(): void {
   width: auto;
   min-width: min(100%, 260px);
   flex: 1 1 260px;
-  max-width: 340px;
+  max-width: 400px;
 }
 
 .translation-style-categories :deep(button) {
@@ -587,11 +666,89 @@ function resetAppearance(): void {
 .translation-style-card.selected .translation-style-card-check > i,
 .translation-style-saved-card.selected .translation-style-card-check > i { opacity: 1; }
 
-.translation-style-apply-hint {
-  margin: 0;
+.translation-style-order {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.translation-style-order > span {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+.translation-style-order :deep(.segmented-control),
+.translation-style-font-align :deep(.segmented-control) {
+  width: auto;
+  min-width: 196px;
+}
+
+.translation-style-font-align {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.translation-style-font-align-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.translation-style-font-align-copy {
+  display: grid;
+  flex: 1 1 200px;
+  min-width: 0;
+  gap: 2px;
+}
+
+.translation-style-font-align-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.translation-style-font-align-copy > small {
   color: var(--muted);
   font-size: 10.5px;
-  line-height: 1.55;
+  line-height: 1.45;
+}
+
+.translation-style-font-note {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--brand) 22%, var(--line));
+  border-radius: 9px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--brand) 5%, var(--surface));
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.translation-style-font-note button {
+  flex: none;
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--brand-strong);
+  background: var(--brand-soft);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 700;
 }
 
 .translation-appearance-panel {
@@ -784,6 +941,19 @@ function resetAppearance(): void {
 .translation-style-card-name { padding-left: 0; font-size: 11px; font-weight: 500; color: var(--muted); }
 .translation-style-card.selected .translation-style-card-name { color: var(--brand-strong); font-weight: 650; }
 .translation-style-card-check { right: 9px; bottom: 9px; }
-.translation-style-categories.segmented-control { min-width: 220px; max-width: 290px; }
-@container (max-width: 480px) { .translation-style-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.translation-style-categories.segmented-control { display: flex; flex-wrap: wrap; min-width: min(100%, 220px); max-width: 400px; }
+.translation-style-categories :deep(button) { flex: 1 0 auto; white-space: nowrap; }
+.translation-style-order {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 6px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink);
+}
+@container (max-width: 480px) { .translation-style-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .translation-style-order { flex-wrap: wrap; } }
 </style>

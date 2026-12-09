@@ -1,6 +1,7 @@
 import {afterAll, describe, expect, it} from 'vitest';
 import {execFile, spawn, type ChildProcess} from 'node:child_process';
 import {createServer} from 'node:net';
+import {createRequire} from 'node:module';
 import {existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {delimiter, join, resolve} from 'node:path';
@@ -338,36 +339,70 @@ describe('audit49 J public browser tooling ownership', () => {
     });
 });
 
+interface PlanProbeReport {
+    status: string;
+    paths: {json: string; summary: string; repairPlan: string};
+    steps: {id: string; status: string; exitCode: number | null; signal: string | null; error: string | null;
+        startedAt: string; finishedAt: string; durationMs: number; logPath: string}[];
+}
+
 async function planChild(command: string, args: string[]) {
+    // Process/report contracts own a temporary cwd; snapshot Git status is unrelated and can scan large copied trees.
     const entry = join(fixtureRoot, `plan-${++serial}.mjs`);
+    const artifactsDir = join(fixtureRoot, `plan-artifacts-${serial}`);
     writeFileSync(entry, `import {executePlan} from ${JSON.stringify(pathToFileURL(join(sourceRoot, 'scripts/testing/run-full-regression.mjs')).href)};
 console.log('ORIGINAL_PUBLIC_RUNNER_LOADED');
-try {await executePlan({dryRun:false, steps:[{command:${JSON.stringify(command)},args:${JSON.stringify(args)},label:'controlled step'}]}); console.log('PLAN_FINISHED');}
+try {
+ const report=await executePlan({version:3,mode:'contract-fixture',dryRun:false,artifactsDir:${JSON.stringify(artifactsDir)},
+  failFast:false,continueOnError:true,policies:{browser:'disabled',network:'disabled',headed:'disabled'},
+  steps:[{id:'controlled-step',phase:'local',command:${JSON.stringify(command)},args:${JSON.stringify(args)},label:'controlled step',gates:[],dependsOn:[]}]}, {cwd:${JSON.stringify(fixtureRoot)}});
+ console.log('PLAN_RESULT '+JSON.stringify(report));console.log('PLAN_FINISHED');process.exitCode=report.status==='passed'?0:1;
+}
 catch (error) {console.error('PLAN_REJECTED', error.message); process.exitCode=17;}`);
-    return child([entry], {});
+    const result = await child([entry], {});
+    const returned = JSON.parse(/^PLAN_RESULT (.+)$/m.exec(result.stdout)![1]) as PlanProbeReport;
+    const persisted = JSON.parse(readFileSync(join(artifactsDir, 'report.json'), 'utf8')) as PlanProbeReport;
+    expect(persisted).toEqual(returned);
+    expect(existsSync(join(artifactsDir, '.regression.lock'))).toBe(false);
+    expect(existsSync(persisted.paths.summary)).toBe(true);
+    expect(existsSync(persisted.paths.repairPlan)).toBe(true);
+    expect(persisted.steps).toHaveLength(1);
+    expect(persisted.steps[0].startedAt).toEqual(expect.any(String));
+    expect(persisted.steps[0].finishedAt).toEqual(expect.any(String));
+    expect(persisted.steps[0].durationMs).toBeGreaterThanOrEqual(0);
+    expect(result.stdout).toContain('PLAN_FINISHED');
+    expect(result.stderr).not.toContain('PLAN_REJECTED');
+    return {...result, report: persisted, log: readFileSync(persisted.steps[0].logPath, 'utf8')};
 }
 
 describe('audit49 J public bounded regression orchestration', () => {
-    it('rejects a child spawn error through executePlan instead of emitting an unhandled error', async () => {
+    it('returns and persists a failed report for a child spawn error without an unhandled error', async () => {
         const result = await planChild(join(fixtureRoot, 'nonexistent-command'), []);
         expect(result.timedOut).toBe(false);
         expect(result.stdout).toContain('ORIGINAL_PUBLIC_RUNNER_LOADED');
-        expect(result.code).toBe(17);
-        expect(result.stderr).toContain('PLAN_REJECTED');
-        expect(result.stderr).toContain('ENOENT');
+        expect(result.code).toBe(1);
+        expect(result.report.status).toBe('failed');
+        expect(result.report.steps[0]).toMatchObject({id: 'controlled-step', status: 'failed', signal: null, error: expect.stringContaining('ENOENT')});
+        expect(result.log).toContain('ENOENT');
+        expect(result.stdout).toContain('[regression] controlled step ->');
         expect(result.stderr).not.toContain("Unhandled 'error' event");
     });
     it('preserves a real child nonzero exit as step failure', async () => {
-        const result = await planChild(process.execPath, ['-e', 'process.exitCode = 23;']);
+        const result = await planChild(process.execPath, ['-e', 'console.error("CONTROLLED_CHILD_EXECUTED");process.exitCode = 23;']);
         expect(result.timedOut).toBe(false);
-        expect(result.code).toBe(17);
-        expect(result.stderr).toContain('退出码 23');
-        expect(result.stdout).not.toContain('PLAN_FINISHED');
+        expect(result.code).toBe(1);
+        expect(result.report.status).toBe('failed');
+        expect(result.report.steps[0]).toMatchObject({id: 'controlled-step', status: 'failed', exitCode: 23, signal: null, error: null});
+        expect(result.stderr).toContain('CONTROLLED_CHILD_EXECUTED');
+        expect(result.log).toContain('CONTROLLED_CHILD_EXECUTED');
     });
     it('waits for a successful real child before completing the plan', async () => {
         const result = await planChild(process.execPath, ['-e', 'setTimeout(() => console.log("CONTROLLED_CHILD_FINISHED"), 30);']);
         expect(result.timedOut).toBe(false);
         expect(result.code).toBe(0);
+        expect(result.report.status).toBe('passed');
+        expect(result.report.steps[0]).toMatchObject({status: 'passed', exitCode: 0, signal: null, error: null});
+        expect(result.log).toContain('CONTROLLED_CHILD_FINISHED');
         expect(result.stdout.indexOf('CONTROLLED_CHILD_FINISHED')).toBeGreaterThan(-1);
         expect(result.stdout.indexOf('PLAN_FINISHED')).toBeGreaterThan(result.stdout.indexOf('CONTROLLED_CHILD_FINISHED'));
     });
@@ -472,8 +507,8 @@ const state = {config:{service:'deeplx'}, service:'', source:'', status:'', sort
 async function setupIDB() {
  const {IDBFactory,IDBDatabase} = require(process.env.AUDIT_WORKSPACE+'/node_modules/fake-indexeddb');
  global.indexedDB = new IDBFactory();
- db = await new Promise((resolve,reject)=>{const req=indexedDB.open('FluentReadTranslationStats',1);req.onupgradeneeded=()=>{for(const name of ['requests','rollups','routes'])req.result.createObjectStore(name,{keyPath:'id',autoIncrement:true});};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});
- await new Promise((resolve,reject)=>{const tx=db.transaction(['requests','rollups'],'readwrite');for(let i=0;i<10;i++)tx.objectStore('requests').put({id:'record-'+i,serviceId:i<7?'deeplx':'custom:stats-fixture',model:i<7?'':'stats-model',source:'network',startedAt:Date.now()-i*1000,durationMs:1300-i*100});tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});db.close();
+ db = await new Promise((resolve,reject)=>{const req=indexedDB.open('FluentReadTranslationStats',1);req.onupgradeneeded=()=>{req.result.createObjectStore('requests',{keyPath:'id',autoIncrement:true});for(const name of ['hourly','daily','routeHourly','routeDaily'])req.result.createObjectStore(name,{autoIncrement:true});};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});
+ await new Promise((resolve,reject)=>{const tx=db.transaction(['requests'],'readwrite');for(let i=0;i<10;i++)tx.objectStore('requests').put({id:'record-'+i,s:i<7?'deeplx':'custom:stats-fixture',m:i<7?'':'stats-model',src:0,t:Date.now()-i*1000,d:1300-i*100});tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});db.close();
  const transact=IDBDatabase.prototype.transaction, closeDb=IDBDatabase.prototype.close;
  IDBDatabase.prototype.close=function(...args){if(abortEnabled)console.log('IDB_CLOSE');return closeDb.apply(this,args);};
  IDBDatabase.prototype.transaction=function(stores,kind,...args){
@@ -502,30 +537,30 @@ global.chrome={runtime:{sendMessage:async message=>{
  throw new Error('unsupported controlled runtime message');
 }}};
 function logRecords(){
- if(state.status==='失败')return [{text:'频率或额度受限 · HTTP 429',source:'network',duration:'300 毫秒'}];
- if(state.source==='部分缓存')return [{text:'Stats fixture 2 段',source:'is-partial',duration:'300 毫秒'}];
+ if(state.status==='失败')return [{text:'频率或额度受限 · HTTP 429',source:'网络请求',duration:'300 毫秒'}];
+ if(state.source==='部分缓存')return [{text:'Stats fixture 2 段',source:'部分缓存',duration:'300 毫秒'}];
  const count=state.service==='Stats fixture'?3:state.service==='DeepLX'?7:10;
- return Array.from({length:count},(_,i)=>({text:'DeepLX controlled metadata',source:i===1?'is-cache':i===2?'is-partial':i===3?'is-shared':'network',duration:(1300-i*100)+' 毫秒'}));
+ return Array.from({length:count},(_,i)=>({text:'DeepLX controlled metadata',source:i===1?'缓存命中':i===2?'部分缓存':i===3?'复用请求':'网络请求',duration:(1300-i*100)+' 毫秒'}));
 }
 function locator(selector,index=0){return {
  first(){return locator(selector,0);},last(){return locator(selector,99);},nth(n){return locator(selector,n);},locator(child){return locator(selector+' '+child,index);},filter(value){return locator(selector+' FILTER '+value.hasText,index);},
  getByRole(role,options){return locator(selector+' OPTION '+options.name,index);},
- async waitFor(){},async scrollIntoViewIfNeeded(){},async click(){
+ async waitFor(){},async scrollIntoViewIfNeeded(){},async focus(){},async press(){},async click(){
   const option=/OPTION (.+)$/.exec(selector);if(option){if(['失败','全部状态'].includes(option[1]))state.status=option[1];else state.source=option[1];}
   const service=/FILTER (.+)$/.exec(selector);if(service)state.service=state.service===service[1]?'':service[1];
-  if(selector.includes('.stats-log .stats-toggle')&&index===1)state.sorted=true;
-  if(selector.includes('.stats-service-table thead .stats-sort'))state.order++;
+  if(selector.includes('#stats-log-panel .fr-stats-toggle')&&index===1)state.sorted=true;
+  if(selector.includes('.fr-stats-table--clickable thead .fr-stats-sort'))state.order++;
  },
- async count(){if(selector.includes('.stats-service-table tbody'))return 2;if(selector.includes('.stats-routes'))return state.service==='免费翻译'?1:0;if(selector.includes('.stats-route-table'))return 3;if(selector.includes('.stats-trend-bar'))return 24;throw new Error('unexpected fixture count '+selector);},
- async allTextContents(){return ['成功率 90%','300 毫秒','最长 1.3 秒','25%'];},
- async textContent(){if(selector.includes('[data-section='))return '翻译统计';if(selector.includes('.stats-failures'))return '频率或额度受限 1';if(selector.includes('.stats-summary .stats-card-value'))return '300 毫秒';if(selector.includes('.stats-route-table'))return index===2?'DeepLX':'微软翻译 83.3%';if(selector.includes('.stats-service-table'))return state.order?'Stats fixture stats-model':'DeepLX';throw new Error('unexpected fixture text '+selector);},
- async getAttribute(){return selector.includes('aria-pressed')?'true':selector.includes('.stats-trend .stats-toggle')?'true':'ascending';},
- async evaluateAll(){return logRecords();},async evaluate(){if(selector.includes('.stats-routes'))return true;throw new Error('unexpected fixture evaluate '+selector);}
+ async count(){if(selector.includes('.stats-failures-card'))return 0;if(selector.includes('.fr-stats-table--clickable tbody'))return 2;if(selector.includes('stats-routes-title')&&selector.includes('tbody'))return 3;if(selector.includes('stats-routes-title'))return state.service==='免费翻译'?1:0;if(selector.includes('.fr-stats-chart-bar'))return 24;throw new Error('unexpected fixture count '+selector);},
+ async allTextContents(){return ['成功率 90%','300 毫秒','最长耗时 1.3 秒','25%'];},
+ async textContent(){if(selector.includes('[data-section='))return '翻译统计';if(selector.includes('.fr-stats-tooltip-popper'))return '频率或额度受限 1';if(selector.includes('.fr-stats-kpi-value'))return '300 毫秒';if(selector.includes('stats-routes-title'))return index===2?'DeepLX':'微软翻译 83.3%';if(selector.includes('.fr-stats-table--clickable'))return state.order?'Stats fixture stats-model':'DeepLX';throw new Error('unexpected fixture text '+selector);},
+ async getAttribute(name){return name==='aria-pressed'||name==='aria-expanded'?'true':'ascending';},
+ async evaluateAll(){return logRecords();},async evaluate(){if(selector.includes('stats-routes-title'))return true;throw new Error('unexpected fixture evaluate '+selector);}
 };}
 const page={on(){},async goto(){},async setViewportSize(){},async screenshot(){},locator,
  async waitForFunction(){},
  async evaluate(fn,arg){
-  if(arg&&Array.isArray(arg.routes)&&Array.isArray(arg.freeRequests)){abortEnabled=true;console.log('PUBLIC_IDB_SEED_CALLBACK');}
+  if(arg&&arg.routes&&Array.isArray(arg.routes.hourly)&&Array.isArray(arg.routes.daily)&&Array.isArray(arg.freeRequests)){abortEnabled=true;console.log('PUBLIC_IDB_SEED_CALLBACK');}
   // The actual callback provided by the unchanged public CLI runs against the
   // controlled browser-global ports and real IndexedDB implementation.
   return await Reflect.apply(fn,undefined,[arg]);
@@ -558,6 +593,27 @@ exports.launchFocusSafePersistentContext = async options => {
 };
 exports.newPageWithoutForeground = async () => {console.log('PUBLIC_AFTER_WORKER');if(videoCLI && mode.startsWith('scan-'))return videoPage;if(mode.startsWith('idb'))return page;if(mode==='worker-initial')return {setViewportSize:async()=>{},goto:async url=>{console.log('SELECTED_WORKER_URL',url);throw new Error('controlled readiness failure');}};throw new Error('controlled readiness failure');};
 exports.activateExtensionTabWithoutForeground=async()=>{};
+// Keep the production monitor's ready parser, permanent error and stop owner;
+// only its external compiler/process ports are controlled, never native focus.
+exports.startFocusEventMonitor = options => {
+ const {createFocusEventMonitor}=require(process.env.AUDIT_WORKSPACE+'/scripts/testing/mac-focus-event-monitor.cjs');
+ const directory=path.join(process.env.TMPDIR,'controlled-focus-observer');
+ let spawned=false,closed=false;
+ const observer=Object.assign(new EventEmitter(),{pid:process.pid,stdout:new EventEmitter(),stderr:new EventEmitter()});
+ observer.stdin=Object.assign(new EventEmitter(),{end:value=>{
+  if(value!=='stop\n')throw Error('controlled focus observer stop protocol mismatch');
+  console.log('FOCUS_OBSERVER_STOP_REQUESTED');queueMicrotask(()=>{closed=true;console.log('FOCUS_OBSERVER_CLOSED');observer.emit('close',0,null);});
+ }});
+ observer.kill=()=>{throw Error('unexpected controlled focus observer escalation');};
+ const monitor=createFocusEventMonitor(options,{
+  compile:async()=>{console.log('FOCUS_OBSERVER_COMPILE_PORT');fs.mkdirSync(directory);if(mode==='scan-focus-ready-failure')throw Error('controlled focus compile failure');return path.join(directory,'observer');},
+  spawn:()=>{spawned=true;console.log('FOCUS_OBSERVER_ACQUIRED');queueMicrotask(()=>observer.stdout.emit('data',Buffer.from(JSON.stringify({kind:'ready',pid:observer.pid,time:1000,monotonicMs:10})+'\n')));return observer;},
+  cleanup:async()=>{if(spawned&&!closed)throw Error('controlled focus observer cleanup before close');fs.rmSync(directory,{recursive:true,force:true});console.log('FOCUS_OBSERVER_CLEANUP');},
+ });
+ void monitor.ready.then(()=>console.log('FOCUS_OBSERVER_READY'),()=>{});
+ return monitor;
+};
+exports.queryMacFrontmostApplication=async()=>({pid:process.pid,name:'controlled external foreground port'});
 `);
     for (const directory of [join(packages, 'playwright'), join(packages, 'node_modules/playwright')]) {
         mkdirSync(directory, {recursive: true}); writeFileSync(join(directory, 'index.js'), `module.exports=require(${JSON.stringify(ports)});`);
@@ -565,7 +621,41 @@ exports.activateExtensionTabWithoutForeground=async()=>{};
     const preload = join(root, 'preload.cjs');
     writeFileSync(preload, String.raw`
 const Module = require('node:module'); const original = Module._extensions['.js'];
-Module._extensions['.js']=(mod,file)=>{if(file===process.argv[1])console.log('ORIGINAL_CLI_LOADED',file);return original(mod,file);};
+Module._extensions['.js']=(mod,file)=>{
+ if(file===process.argv[1]){
+  console.log('ORIGINAL_CLI_LOADED',file);
+  // The site CLI reads process.platform directly. Give only that consumer a
+  // controlled OS value while preserving native platform/ownership in every
+  // dependency and in the parent-owned process. Its source and callbacks run
+  // unchanged; only the lexical external process port is substituted.
+  if(file.endsWith('/run-site-translation-test.cjs')&&process.env.AUDIT_PORT_MODE.startsWith('scan-')){
+   const actualCompile=mod._compile, consumerPlatform=process.env.AUDIT_PORT_MODE==='scan-site-platform-block'?'unsupported-fixture-platform':'darwin';
+   console.log('CONTROLLED_SITE_PLATFORM_PORT',JSON.stringify({hostPlatform:process.platform,consumerPlatform}));
+   mod._compile=function(source,filename){
+    const newline=source.indexOf('\n');if(!source.startsWith('#!')||newline<0)throw Error('controlled site CLI entry format changed');
+    const binding='const process = new Proxy(globalThis.process, {get(target, key) {return key === "platform" ? '+JSON.stringify(consumerPlatform)+' : Reflect.get(target, key, target);}});\n';
+    return actualCompile.call(this,source.slice(0,newline+1)+binding+source.slice(newline+1),filename);
+   };
+  }
+ }
+ return original(mod,file);
+};
+// Only the selected CLI's OS capability is a controlled external port. Its
+// production macOS gate still runs; dependencies retain the host OS module and
+// real process.platform, including Linux /proc start identity and native ps.
+const nativeLoad=Module._load;
+Module._load=function(request,parent,...args){
+ const loaded=nativeLoad.call(this,request,parent,...args);
+ const entry=parent?.filename===process.argv[1];
+ const mode=process.env.AUDIT_PORT_MODE;
+ const macConsumer=process.argv[1].endsWith('/run-ai-context-ui-test.cjs')||process.argv[1].endsWith('/run-translation-stats-ui-test.cjs');
+ if(request==='node:os'&&entry&&macConsumer&&(mode.startsWith('scan-')||mode.startsWith('idb')||mode==='platform-block')){
+  const consumerPlatform=mode==='platform-block'?'unsupported-fixture-platform':'darwin';
+  console.log('CONTROLLED_MACOS_PLATFORM_PORT',JSON.stringify({hostPlatform:process.platform,consumerPlatform}));
+  return {...loaded,platform:()=>consumerPlatform};
+ }
+ return loaded;
+};
 if(process.env.AUDIT_PORT_MODE.startsWith('scan-')) {
  const fs=require('node:fs'),path=require('node:path');
  const root=path.dirname(__filename),ports=path.join(root,'ports.cjs');
@@ -631,6 +721,11 @@ if(mode.startsWith('native')) {
         const mediaDir = join(root, 'media'); mkdirSync(mediaDir);
         writeFileSync(join(mediaDir, 'video-direct.mp4'), 'controlled media fixture, never decoded');
         if (script.endsWith('run-x-native-subtitle-test.cjs') || script.endsWith('run-reported-fixes-test.cjs')) flags.push('--media-dir', mediaDir, '--extension-install', 'command-line');
+        if (script.endsWith('run-site-translation-test.cjs') || script.endsWith('run-youtube-subtitle-sync-test.cjs')) {
+            const diagnosticHelper = join(root, 'runtime-diagnostics.cjs');
+            writeFileSync(diagnosticHelper, `module.exports={redact:String,createRuntimeDiagnostics:()=>({start:async()=>{},attachPage:async()=>{},setExtensionId(){},setPhase(){},flush:async()=>{console.log('DIAGNOSTICS_FLUSH');},snapshot:()=>({passed:false,completeCoverage:false}),assertClean(){},stop:async()=>{console.log('DIAGNOSTICS_STOP');}})};`);
+            flags.push('--runtime-diagnostics-helper', diagnosticHelper);
+        }
         if (script.endsWith('run-site-translation-test.cjs')) flags.push('--case', 'example-com', '--mode', 'hover', '--allow-network');
         if (script.endsWith('run-translation-viewport-test.cjs')) flags.push('--allow-network');
     }
@@ -755,13 +850,14 @@ describe('audit49 J continuation2 public consumer lifecycle', () => {
 async function rdpCLI(mode: 'wrong-id' | 'wrong-actor' | 'report') {
     const root = mkdtempSync(join(fixtureRoot, 'rdp-'));
     const artifacts = join(root, 'artifacts');mkdirSync(artifacts);
-    const remote = join(workspaceRoot, 'node_modules/.pnpm/web-ext-run@0.2.4/node_modules/web-ext-run/lib/firefox/remote.js');
+    const webExtEntry = pathToFileURL(createRequire(import.meta.url).resolve('web-ext-run'));
+    const remote = new URL('./lib/firefox/remote.js', webExtEntry).href;
     const loader = join(root, 'loader.mjs');
     writeFileSync(loader, `import {pathToFileURL} from 'node:url';
-export async function resolve(specifier,context,next){if(specifier.endsWith('/web-ext-run/lib/firefox/remote.js'))return next(${JSON.stringify(pathToFileURL(remote).href)},context);return next(specifier,context);}
+export async function resolve(specifier,context,next){if(specifier.endsWith('/web-ext-run/lib/firefox/remote.js'))return next(${JSON.stringify(remote)},context);return next(specifier,context);}
 export async function load(url,context,next){if(url===${JSON.stringify(pathToFileURL(join(sourceRoot, 'scripts/run-firefox-config-persistence.mjs')).href)})console.log('ORIGINAL_CLI_LOADED');return next(url,context);}`);
     const preload = join(root, 'preload.mjs');
-    writeFileSync(preload, `import fs from 'node:fs';import path from 'node:path';import {RemoteFirefox} from ${JSON.stringify(pathToFileURL(remote).href)};
+    writeFileSync(preload, `import fs from 'node:fs';import path from 'node:path';import {RemoteFirefox} from ${JSON.stringify(remote)};
 const original=RemoteFirefox.prototype.disconnect;RemoteFirefox.prototype.disconnect=function(...args){console.log('RDP_DISCONNECT_REQUESTED');return original.apply(this,args);};
 const write=fs.writeFileSync;fs.writeFileSync=function(file,...args){if(${JSON.stringify(mode)}==='report'&&path.basename(file)==='firefox-config-persistence.json')throw new Error('controlled report write failure');return write.call(this,file,...args);};`);
     const packets: unknown[] = [];const sockets = new Set<import('node:net').Socket>();
@@ -823,9 +919,28 @@ describe('audit49 J continuation2 actual RDP client and public CLI', () => {
 
 
 describe('audit49 J continuation2 public stats callback and native error paths', () => {
+    it.each([
+        ['scripts/testing/run-translation-stats-ui-test.cjs', '本专项仅使用 macOS'],
+        ['scripts/run-ai-context-ui-test.cjs', 'This suite requires the macOS'],
+    ])('%s rejects an unsupported OS before acquiring browser/server/profile resources', async (script, reason) => {
+        const observation = await portCLI(script, 'platform-block');
+        try {
+            const {result, profiles, ownerStates} = observation;
+            expect(result.stdout).toContain(`CONTROLLED_MACOS_PLATFORM_PORT ${JSON.stringify({hostPlatform: process.platform, consumerPlatform: 'unsupported-fixture-platform'})}`);
+            expect(result.stderr).toContain(reason);
+            expect(result.stdout).not.toContain('PUBLIC_LAUNCH_REACHED');
+            expect(result.stdout).not.toContain('PUBLIC_IDB_SEED_CALLBACK');
+            expect(result.stdout).not.toContain('OWNED_HTTP_SERVER_CLOSED');
+            expect(result.code).toBe(1);
+            expect(result.timedOut).toBe(false);
+            expect(profiles).toEqual([]);
+            expect(ownerStates).toEqual([]);
+        } finally {await observation.cleanup();}
+    }, 20000);
     for (const mode of ['idb-seed', 'idb-paging']) it(`${mode}: abort after successful puts rejects and releases the public consumer`, async () => {
         const {result, profiles} = await portCLI('scripts/testing/run-translation-stats-ui-test.cjs', mode);
         expect(result.stdout).toContain('ORIGINAL_CLI_LOADED');
+        expect(result.stdout).toContain(`CONTROLLED_MACOS_PLATFORM_PORT ${JSON.stringify({hostPlatform: process.platform, consumerPlatform: 'darwin'})}`);
         expect(result.stdout).toContain('PUBLIC_IDB_SEED_CALLBACK');
         expect(result.stdout).toContain('IDB_ABORT_ONLY');
         expect(result.stdout).not.toContain('IDB_TX_ERROR');
@@ -833,7 +948,7 @@ describe('audit49 J continuation2 public stats callback and native error paths',
         const abort = JSON.parse(/IDB_ABORT_ONLY (.+)/.exec(result.stdout)![1]);
         expect(abort.completed).toBe(abort.issued);
         expect(abort.requestErrors).toBe(0);
-        expect(abort.issued).toBe(mode === 'idb-seed' ? 10 : 53);
+        expect(abort.issued).toBe(mode === 'idb-seed' ? 13 : 53);
         expect(result.stdout).toContain('IDB_CLOSE');
         expect(result.stdout).toContain('SESSION_CLOSE');
         expect(result.stdout).toContain('OWNED_HTTP_SERVER_CLOSED');
@@ -985,9 +1100,21 @@ describe('audit49 J continuation3 complete manual cleanup consumers', () => {
           for (const observation of observations) {
             const {mode, result, profiles, retainedMarkers} = observation;
             expect(result.stdout, `${script} ${mode} original load`).toContain('ORIGINAL_CLI_LOADED');
+            if (script === 'scripts/run-ai-context-ui-test.cjs') {
+                expect(result.stdout).toContain(`CONTROLLED_MACOS_PLATFORM_PORT ${JSON.stringify({hostPlatform: process.platform, consumerPlatform: 'darwin'})}`);
+            }
+            if (script === 'scripts/run-site-translation-test.cjs') {
+                expect(result.stdout).toContain(`CONTROLLED_SITE_PLATFORM_PORT ${JSON.stringify({hostPlatform: process.platform, consumerPlatform: 'darwin'})}`);
+            }
             expect(result.stdout, `${script} ${mode} acquired external port`).toContain('PUBLIC_LAUNCH_REACHED');
             expect(result.timedOut, `${script} ${mode} finite consumer`).toBe(false);
-            if (mode !== 'scan-partial') expect(result.stdout, `${script} ${mode} closes acquired browser`).toContain('SESSION_CLOSE');
+            if (mode !== 'scan-partial') expect(result.stdout, `${script} ${mode} closes acquired browser\n${result.stderr}`).toContain('SESSION_CLOSE');
+            if (script === 'scripts/run-youtube-subtitle-sync-test.cjs') {
+                // 诊断是显式外部端口；清理夹具不依赖 CI runner 安装本机 Codex 技能。
+                expect(result.stdout.split('DIAGNOSTICS_FLUSH')).toHaveLength(2);
+                expect(result.stdout.split('DIAGNOSTICS_STOP')).toHaveLength(2);
+                if (mode !== 'scan-partial') expect(result.stdout.indexOf('DIAGNOSTICS_STOP')).toBeLessThan(result.stdout.indexOf('SESSION_CLOSE'));
+            }
             if (continuation3ServerScripts.has(script)) expect(result.stdout, `${script} ${mode} releases independent HTTP fixture`).toContain('OWNED_HTTP_SERVER_CLOSED');
             if (mode === 'scan-report') expect(profiles, `${script} confirmed closed profile`).toEqual([]);
             else if (mode === 'scan-partial') expect(retainedMarkers, `${script} unknown active profile retained`).toContain('controlled active profile');
@@ -996,11 +1123,63 @@ describe('audit49 J continuation3 complete manual cleanup consumers', () => {
             if (mode === 'scan-report') expect(observation.ownerStates[0]).toMatchObject({gone: true, timerCleared: true, fdClosed: true});
             else if (mode === 'scan-report-close') expect(observation.ownerStates[0]).toMatchObject({gone: true, profileExists: true, timerCleared: true, fdClosed: true});
             else expect(observation.ownerStates[0]).toMatchObject({gone: false, profileExists: true});
+            if (script === 'scripts/testing/run-changing-source-test.cjs' || script === 'scripts/run-site-translation-test.cjs') {
+              for (const marker of ['FOCUS_OBSERVER_COMPILE_PORT', 'FOCUS_OBSERVER_ACQUIRED', 'FOCUS_OBSERVER_READY', 'FOCUS_OBSERVER_STOP_REQUESTED', 'FOCUS_OBSERVER_CLOSED', 'FOCUS_OBSERVER_CLEANUP']) {
+                expect(result.stdout.split(marker), `${script} ${mode} ${marker} once`).toHaveLength(2);
+              }
+              expect(result.stdout + result.stderr).not.toContain('controlled focus observer cleanup before close');
+            }
           }
         } finally {
             for (const observation of observations) await observation.cleanup();
         }
     }, 60000);
+    it('site translation refuses an unsupported platform before acquiring an observer or browser', async () => {
+        const observation = await portCLI('scripts/run-site-translation-test.cjs', 'scan-site-platform-block');
+        try {
+            const {result} = observation;
+            expect(result.stdout).toContain(`CONTROLLED_SITE_PLATFORM_PORT ${JSON.stringify({hostPlatform: process.platform, consumerPlatform: 'unsupported-fixture-platform'})}`);
+            expect(result.stdout).not.toContain('FOCUS_OBSERVER_COMPILE_PORT');
+            expect(result.stdout).not.toContain('PUBLIC_LAUNCH_REACHED');
+            expect(result.stderr).toContain('后台焦点事件监控目前只支持 macOS');
+            expect(result.timedOut).toBe(false);
+            expect(result.code).toBe(86);
+            expect(observation.ownerStates).toEqual([]);
+            expect(observation.profiles).toEqual([]);
+        } finally {await observation.cleanup();}
+    }, 20000);
+    it('site translation stops before browser launch when its focus observer cannot start', async () => {
+        const observation = await portCLI('scripts/run-site-translation-test.cjs', 'scan-focus-ready-failure');
+        try {
+            const {result} = observation;
+            expect(result.stdout).toContain('FOCUS_OBSERVER_COMPILE_PORT');
+            expect(result.stdout).toContain('FOCUS_OBSERVER_CLEANUP');
+            expect(result.stdout).not.toContain('PUBLIC_LAUNCH_REACHED');
+            expect(result.stderr).toContain('controlled focus compile failure');
+            expect(result.timedOut).toBe(false);
+            expect(result.code).toBe(86);
+            expect(observation.ownerStates).toEqual([]);
+            expect(observation.profiles).toEqual([]);
+        } finally {await observation.cleanup();}
+    }, 20000);
+    it('changing-source focus readiness failure releases both fixtures without launching a browser actor', async () => {
+        const observation = await portCLI('scripts/testing/run-changing-source-test.cjs', 'scan-focus-ready-failure');
+        try {
+            const {result} = observation;
+            expect(result.stdout).toContain('ORIGINAL_CLI_LOADED');
+            expect(result.stdout + result.stderr).toContain('controlled focus compile failure');
+            expect(result.stdout).not.toContain('PUBLIC_LAUNCH_REACHED');
+            expect(result.stdout.split('FOCUS_OBSERVER_COMPILE_PORT')).toHaveLength(2);
+            expect(result.stdout.split('FOCUS_OBSERVER_CLEANUP')).toHaveLength(2);
+            for (const marker of ['FOCUS_OBSERVER_ACQUIRED', 'FOCUS_OBSERVER_READY', 'FOCUS_OBSERVER_STOP_REQUESTED', 'FOCUS_OBSERVER_CLOSED']) expect(result.stdout).not.toContain(marker);
+            expect(result.stdout.split('OWNED_HTTP_SERVER_CLOSED')).toHaveLength(3);
+            expect(result.stdout + result.stderr).not.toMatch(/TypeError|not a function|controlled focus observer cleanup before close/);
+            expect(result.timedOut).toBe(false);
+            expect(result.code).toBe(1);
+            expect(observation.profiles).toEqual([]);
+            expect(observation.ownerStates).toEqual([]);
+        } finally {await observation.cleanup();}
+    }, 20000);
 });
 
 

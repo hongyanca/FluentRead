@@ -1,31 +1,37 @@
 <!--
  * @file src/features/settings/ui/SectionTranslationSettings.vue
- * 文件职责：在翻译交互设置中介绍局部翻译（点选网页中的一块区域、只翻译这部分）的用法，并提供进入选择模式的快捷键开关、预设组合、自定义录制和独立快捷方案。
- * 主要内容：展示功能说明与操作方式，绑定 sectionTranslationHotkeyEnabled、sectionTranslationHotkey 与 customSectionTranslationHotkey，对悬浮、全文、划词、圈选、段落复制、输入框翻译和快捷翻译方案的占用给出冲突提示，录制期间保留原有组合，隐藏或配置变更时关闭所属草稿。
+ * 文件职责：在翻译交互设置中介绍局部翻译（点选网页中的一块区域、只翻译这部分）的用法，并提供进入选择模式的快捷键开关、预设组合、自定义录制、独立快捷方案和已记住区域的规则管理。
+ * 主要内容：展示功能说明与操作方式，绑定 sectionTranslationHotkeyEnabled、sectionTranslationHotkey 与 customSectionTranslationHotkey，对悬浮、全文、划词、两点选取、圈选、段落复制、输入框翻译和快捷翻译方案的占用给出冲突提示，录制期间保留原有组合，隐藏或配置变更时关闭所属草稿。
  * 模块边界：本组件只修改传入的 config 对象并提示冲突，不持久化配置、不监听网页按键，也不执行翻译；快捷键归一化归 core/config/sectionTranslation，选择模式与区域翻译归 features/section-translation 与全文翻译 feature。
  -->
 <template>
   <SettingsGroup :title="t('sectionTranslation.settings.title')" :description="t('sectionTranslation.settings.description')">
-    <SettingsItem :label="t('sectionTranslation.settings.hotkeyEnabled')" :description="t('sectionTranslation.settings.hotkeyEnabledDescription', {shortcut: hotkeyDisplayName})" :help="t('sectionTranslation.settings.usage')">
-      <el-switch v-model="props.config.sectionTranslationHotkeyEnabled" class="settings-toggle" :aria-label="t('sectionTranslation.settings.hotkeyEnabled')" @change="handleEnabledChange" />
-    </SettingsItem>
-    <SettingsItem :label="t('sectionTranslation.settings.hotkey')" :description="t('sectionTranslation.settings.hotkeyDescription')" :disabled="!props.config.sectionTranslationHotkeyEnabled">
-      <div class="hotkey-config">
-        <el-select :model-value="props.config.sectionTranslationHotkey" data-testid="section-translation-hotkey" :aria-label="t('sectionTranslation.settings.hotkey')" :disabled="!props.config.sectionTranslationHotkeyEnabled" @change="handleHotkeyChange">
-          <el-option v-for="item in SECTION_TRANSLATION_HOTKEY_OPTIONS" :key="item.value" :value="item.value" :label="item.label" data-i18n-ignore />
-          <el-option value="custom" :label="t('sectionTranslation.settings.hotkeyCustom')" />
-        </el-select>
-        <div v-if="props.config.sectionTranslationHotkey === 'custom'" class="section-translation-hotkey-custom">
-          <span v-if="props.config.customSectionTranslationHotkey" class="section-translation-hotkey-text" data-i18n-ignore>{{ hotkeyDisplayName }}</span>
-          <span v-else class="section-translation-hotkey-text section-translation-hotkey-placeholder">{{ t('sectionTranslation.settings.hotkeyCustomEmpty') }}</span>
-          <el-button size="small" type="text" :aria-label="t('sectionTranslation.settings.hotkeyEdit')" :title="t('sectionTranslation.settings.hotkeyEdit')" @click="openCustomHotkeyDialog">
-            <el-icon><Edit /></el-icon>
-          </el-button>
-        </div>
+    <template #heading-extra>
+      <div class="section-translation-heading-actions">
+        <FieldHelp :content="t('sectionTranslation.settings.usage')" :label="t('sectionTranslation.settings.title')" />
+        <el-switch v-model="props.config.sectionTranslationHotkeyEnabled" class="settings-toggle" :aria-label="t('sectionTranslation.settings.hotkeyEnabled')" @change="handleEnabledChange" />
       </div>
-    </SettingsItem>
-    <QuickTranslationProfiles :active="props.active" :config="props.config" action="section" :profiles="props.config.quickTranslationProfiles"
-      @update:profiles="props.config.quickTranslationProfiles = $event" />
+    </template>
+    <template v-if="props.config.sectionTranslationHotkeyEnabled">
+      <SettingsItem :label="t('sectionTranslation.settings.hotkey')" :description="t('sectionTranslation.settings.hotkeyDescription')">
+        <div class="hotkey-config">
+          <el-select :model-value="props.config.sectionTranslationHotkey" data-testid="section-translation-hotkey" :aria-label="t('sectionTranslation.settings.hotkey')" @change="handleHotkeyChange">
+            <el-option v-for="item in SECTION_TRANSLATION_HOTKEY_OPTIONS" :key="item.value" :value="item.value" :label="item.label" data-i18n-ignore />
+            <el-option value="custom" :label="t('sectionTranslation.settings.hotkeyCustom')" />
+          </el-select>
+          <div v-if="props.config.sectionTranslationHotkey === 'custom'" class="section-translation-hotkey-custom">
+            <span v-if="props.config.customSectionTranslationHotkey" class="section-translation-hotkey-text" data-i18n-ignore>{{ hotkeyDisplayName }}</span>
+            <span v-else class="section-translation-hotkey-text section-translation-hotkey-placeholder">{{ t('sectionTranslation.settings.hotkeyCustomEmpty') }}</span>
+            <el-button size="small" text :aria-label="t('sectionTranslation.settings.hotkeyEdit')" :title="t('sectionTranslation.settings.hotkeyEdit')" @click="openCustomHotkeyDialog">
+              <el-icon><Edit /></el-icon>
+            </el-button>
+          </div>
+        </div>
+      </SettingsItem>
+      <SectionTranslationRules :config="props.config" :active="props.active" />
+      <QuickTranslationProfiles :active="props.active" :config="props.config" action="section" :profiles="props.config.quickTranslationProfiles"
+        @update:profiles="props.config.quickTranslationProfiles = $event" />
+    </template>
   </SettingsGroup>
   <CustomHotkeyInput
     v-model="showCustomHotkeyDialog"
@@ -48,7 +54,11 @@ import {
     sectionTranslationHotkeyDisplayName,
 } from '@/src/core/config/sectionTranslation';
 import {resolveAreaTranslationHotkey} from '@/src/core/config/areaTranslation';
+import {resolveCommandPaletteHotkey} from '@/src/core/config/commandPalette';
+import {resolveReservedClickSelectionHotkey} from '@/src/core/config/clickSelection';
 import {resolveParagraphCopyHotkey} from '@/src/core/config/paragraphCopy';
+import {resolveReservedVideoSubtitleModeHotkey} from '@/src/core/config/videoSubtitleShortcut';
+import {resolveWritingHotkey} from '@/src/core/config/writing';
 import {canonicalizeHotkey, resolveConfiguredHotkey} from '@/src/core/hotkey';
 import {
     findEnabledQuickTranslationHotkeyConflict,
@@ -59,7 +69,9 @@ import {useUiI18n} from '@/src/ui/i18n';
 import {useHotkeyDraft} from './useHotkeyDraft';
 import SettingsGroup from './components/SettingsGroup.vue';
 import SettingsItem from './components/SettingsItem.vue';
+import FieldHelp from './components/FieldHelp.vue';
 
+const SectionTranslationRules = defineAsyncComponent(() => import('./SectionTranslationRules.vue'));
 const QuickTranslationProfiles = defineAsyncComponent(() => import('./QuickTranslationProfiles.vue'));
 const CustomHotkeyInput = defineAsyncComponent(() => import('@/src/ui/components/CustomHotkeyInput.vue'));
 
@@ -76,6 +88,7 @@ const hotkeyDisplayName = computed(() => sectionTranslationHotkeyDisplayName(
 /** 列出已被其他功能占用的快捷键，避免一次按键同时进入选择模式又触发翻译或复制。 */
 function reservedHotkeyOwners(): {hotkey: string; feature: string}[] {
     return [
+        {hotkey: resolveReservedClickSelectionHotkey(props.config), feature: translateLegacy('两点选取')},
         {hotkey: resolveConfiguredHotkey(props.config.hotkey, props.config.customHotkey), feature: t('popup.hoverTranslation')},
         {hotkey: resolveConfiguredHotkey(props.config.floatingBallHotkey, props.config.customFloatingBallHotkey), feature: t('quickTranslation.commonFullPageShortcut')},
         {
@@ -97,7 +110,18 @@ function reservedHotkeyOwners(): {hotkey: string; feature: string}[] {
                 : '',
             feature: t('paragraphCopy.settings.title'),
         },
-        {hotkey: inputBoxTranslationTriggerHotkey(props.config.inputBoxTranslationTrigger), feature: translateLegacy('输入框翻译')},
+        {
+            hotkey: resolveReservedVideoSubtitleModeHotkey(props.config),
+            feature: t('video.modeShortcut.title'),
+        },
+        {
+            hotkey: props.config.commandPaletteEnabled
+                ? resolveCommandPaletteHotkey(props.config.commandPaletteHotkey, props.config.customCommandPaletteHotkey)
+                : '',
+            feature: translateLegacy('全局命令面板'),
+        },
+        {hotkey: inputBoxTranslationTriggerHotkey(props.config.inputBoxTranslationTrigger, props.config.customInputBoxTranslationHotkey), feature: translateLegacy('输入框翻译')},
+        {hotkey: resolveWritingHotkey(props.config.writing), feature: translateLegacy('写作助手')},
     ];
 }
 
@@ -150,6 +174,7 @@ function handleCustomHotkeyCancel(): void {
 </script>
 
 <style scoped>
+.section-translation-heading-actions { display: inline-flex; align-items: center; gap: 8px; flex: none; margin-left: auto; }
 .hotkey-config { display: flex; flex-direction: column; gap: 8px; width: 100%; }
 .section-translation-hotkey-custom { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; border: 1px dashed var(--line, #e7e9f0); border-radius: 8px; }
 .section-translation-hotkey-text { font-size: 12px; color: var(--ink, #172033); }

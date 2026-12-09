@@ -2,6 +2,18 @@ import {describe, expect, it, vi} from 'vitest';
 import {parseHTML} from 'linkedom';
 import {readingAnswerBlocks, readingAnswerSpans} from '@/src/features/reading-assistant/answerFormat';
 import {captureReadingSelection, sentenceAroundSelection} from '@/src/features/reading-assistant/selectionContext';
+import {buildReadingEvidence, parseReadingEvidence} from '@/src/core/harness/evidence';
+import {truncateUtf16} from '@/src/shared/function/truncateUtf16';
+
+it('UTF-16 截断只回退被截开的代理对，并遵守零预算和原有短文本', () => {
+    expect(truncateUtf16('A😀B', 2)).toBe('A');
+    expect(truncateUtf16('A😀B', 3)).toBe('A😀');
+    expect(truncateUtf16('A😀B', 4)).toBe('A😀B');
+    expect(truncateUtf16('ABC', 0)).toBe('');
+    expect(truncateUtf16('ABCD', 2)).toBe('AB');
+    expect(truncateUtf16('A\ud83dX', 2)).toBe('A\ud83d');
+    expect(truncateUtf16('A\udc00B', 2)).toBe('A\udc00');
+});
 
 function fixture(html: string, selector = '#selected', offset = 0) {
     const {document, window} = parseHTML(`<html><body>${html}</body></html>`);
@@ -11,6 +23,13 @@ function fixture(html: string, selector = '#selected', offset = 0) {
 }
 
 describe('reading context respects the selected prose boundary', () => {
+    it('选文达到长度预算时不把边界上的辅助平面字符拆成半个代理项', () => {
+        const value = `${'a'.repeat(4095)}😀tail`;
+        const {range} = fixture(`<p id="selected">${value}</p>`);
+        const result = captureReadingSelection(range, value, 0);
+        expect(result.text).toBe('a'.repeat(4095));
+        expect(result.sentence).toBe(result.text);
+    });
     it('keeps surrounding words, removes controls, and never captures an adjacent paragraph', () => {
         const {range} = fixture('<p>Before <span id="selected">practice</span> makes progress.<button>BUTTON SECRET</button><input value="INPUT SECRET"><span hidden>HIDDEN SECRET</span><span class="fluent-read-bilingual-content">TRANSLATION SECRET</span></p><p>OTHER PARAGRAPH SECRET</p>');
         expect(captureReadingSelection(range, 'practice', 1500)).toEqual({
@@ -32,7 +51,8 @@ describe('reading context respects the selected prose boundary', () => {
         expect(captureReadingSelection(fixture('<p id="selected">Changed</p>').range, 'Hello', 1500)).toEqual({text: 'Hello', context: '', sentence: 'Hello'});
     });
     it('uses computed visibility and ignores comments without including their text', () => {
-        const {range, window} = fixture('<p><!-- SECRET -->The <span class="hidden">CSS SECRET</span><span id="selected">word</span> matters.</p>');
+        const {range, window, document} = fixture('<p><!-- SECRET -->The <span class="hidden">CSS SECRET</span><span id="selected">word</span> matters.</p>');
+        document.querySelector('p')!.appendChild(document.createTextNode(''));
         Object.defineProperty(window, 'getComputedStyle', {configurable: true, value: vi.fn(element => ({display: element.classList.contains('hidden') ? 'none' : 'block', visibility: 'visible'}))});
         expect(captureReadingSelection(range, 'word', 1500).context).toBe('The word matters.');
         delete (window as unknown as {getComputedStyle?: unknown}).getComputedStyle;
@@ -58,6 +78,62 @@ describe('reading context respects the selected prose boundary', () => {
         const {document, node, range} = fixture('<p id="selected">word</p>');
         expect(captureReadingSelection({...range, startContainer: node.parentElement!} as Range, 'word', 1500).context).toBe('');
         expect(captureReadingSelection({...range, startContainer: document, endContainer: document} as unknown as Range, 'word', 1500).context).toBe('');
+    });
+    it.each([0, 40_000, 80_000])('declines oversized raw text before normalization, including a selected occurrence at %i', offset => {
+        const source = 'x'.repeat(offset) + 'practice' + 'x'.repeat(80_000 - offset);
+        const {range} = fixture(`<p id="selected">${source}</p>`, '#selected', offset);
+        const replace = String.prototype.replace;
+        let largestInput = 0;
+        const spy = vi.spyOn(String.prototype, 'replace').mockImplementation(function (this: string, pattern: any, replacement: any) {
+            largestInput = Math.max(largestInput, this.length);
+            return replace.call(this, pattern, replacement);
+        });
+        let result;
+        try { result = captureReadingSelection(range, 'practice', 500); }
+        finally { spy.mockRestore(); }
+        expect(result).toEqual({text: 'practice', context: '', sentence: 'practice'});
+        expect(largestInput).toBeLessThanOrEqual(64_000);
+    });
+    it('bounds cumulative raw text across small nodes and preserves the later occurrence at the exact character limit', () => {
+        const crowded = fixture(`<p><span id="selected">practice</span><span>${'x'.repeat(500)}</span></p>`);
+        const paragraph = crowded.node.parentElement!.parentElement!;
+        for (let i = 0; i < 130; i++) paragraph.appendChild(crowded.document.createTextNode('x'.repeat(500)));
+        expect(captureReadingSelection(crowded.range, 'practice', 500)).toEqual({text: 'practice', context: '', sentence: 'practice'});
+        const prefix = `Practice helps. ${'Earlier material. '.repeat(3000)}`;
+        const sentence = 'The practice here means rehearsal.';
+        const suffix = ` ${'Later material. '.repeat(1000)}`.slice(0, 64_000 - prefix.length - sentence.length);
+        const exact = fixture(`<p>${prefix}The <span id="selected">practice</span> here means rehearsal.${suffix}</p>`);
+        expect(exact.node.parentElement!.parentElement!.textContent).toHaveLength(64_000);
+        const result = captureReadingSelection(exact.range, 'practice', 500);
+        expect(result.sentence).toBe(sentence);
+        expect(result.context).toContain(sentence);
+        expect(result.context).not.toContain('Practice helps.');
+        expect(result.context.length).toBeLessThanOrEqual(500);
+    });
+    it.each([2500, 20_000])('declines a wide subtree before enumerating its %i direct siblings', siblings => {
+        const {node, range} = fixture(`<p><span id="selected">word</span>${'<i>x</i>'.repeat(siblings)}</p>`);
+        const paragraph = node.parentElement!.parentElement!;
+        const children = paragraph.childNodes;
+        let yielded = 0;
+        Object.defineProperty(paragraph, 'childNodes', {configurable: true, get: () => ({length: children.length,
+            *[Symbol.iterator]() { for (const child of children) { yielded++; yield child; } },
+        })});
+        expect(captureReadingSelection(range, 'word', 500)).toEqual({text: 'word', context: '', sentence: 'word'});
+        expect(yielded).toBe(0);
+    });
+    it('bounds total queued traversal across nested fanout and skips oversized excluded text', () => {
+        const {document, range} = fixture(`<p><span id="selected">word</span>${`<span class="branch">${'<i>x</i>'.repeat(400)}</span>`.repeat(4)}</p>`);
+        let yielded = 0;
+        for (const branch of document.querySelectorAll('p,span,i')) {
+            const children = branch.childNodes;
+            Object.defineProperty(branch, 'childNodes', {configurable: true, get: () => ({length: children.length,
+                *[Symbol.iterator]() { for (const child of children) { yielded++; yield child; } },
+            })});
+        }
+        expect(captureReadingSelection(range, 'word', 500).context).toBe('');
+        expect(yielded).toBeLessThanOrEqual(2000);
+        const safe = fixture(`<p>Before <span hidden>${'x'.repeat(100_000)}</span><span id="selected">word</span> after.</p>`);
+        expect(captureReadingSelection(safe.range, 'word', 500).context).toBe('Before word after.');
     });
 });
 
@@ -102,6 +178,21 @@ describe('reading answer presentation', () => {
         expect(readingAnswerBlocks('Term | Meaning\n--- | ---')).toEqual([{kind: 'table', headers: ['Term', 'Meaning'], rows: []}]);
         expect(readingAnswerBlocks('A | B\nnot | a divider\nFinal | text')).toEqual([{kind: 'paragraph', text: 'A | B\nnot | a divider\nFinal | text'}]);
         expect(readingAnswerBlocks('a | b\n---')).toEqual([{kind: 'paragraph', text: 'a | b'}]);
+    });
+    it('keeps exact evidence markers in a table cell when the original quote contains pipes or backslashes', () => {
+        const sources = buildReadingEvidence('Use a|b and regex \\| when parsing.', '');
+        const citation = `[[cite:${sources[0].id}|${sources[0].text}]]`;
+        const blocks = readingAnswerBlocks(`Claim | Evidence | Notes\n--- | --- | ---\nUse the expression. | ${citation} | plain\\|pipe and \\path`);
+        expect(blocks).toEqual([{kind: 'table', headers: ['Claim', 'Evidence', 'Notes'], rows: [['Use the expression.', citation, 'plain|pipe and \\path']]}]);
+        expect(parseReadingEvidence((blocks[0] as Extract<typeof blocks[number], {kind: 'table'}>).rows[0][1], sources)).toEqual([
+            expect.objectContaining({kind: 'citation', id: sources[0].id, quote: sources[0].text}),
+        ]);
+        const incomplete = `[[cite:${sources[0].id}|Use a|b`;
+        expect(readingAnswerBlocks(`Claim | Evidence\n--- | ---\nPartial | ${incomplete}`)).toEqual([
+            {kind: 'table', headers: ['Claim', 'Evidence'], rows: [['Partial', incomplete]]},
+        ]);
+        expect(parseReadingEvidence(incomplete, sources)[0].kind).toBe('unavailable');
+        expect(readingAnswerBlocks('A | B\n|')).toEqual([{kind: 'paragraph', text: 'A | B\n|'}]);
     });
     it('keeps raw tags and resource syntax inert and formats only complete inline delimiters', () => {
         expect(readingAnswerSpans('**bold** __also__ *em* _italics_ `**code**`')).toEqual([
@@ -165,7 +256,8 @@ describe('grounded part-of-speech annotations', () => {
 });
 
 
-import {sentenceAnalysis, sentenceSource} from '@/src/core/config/selectionPreview';
+const sentenceSource = 'Every language offers a new way to see the world.';
+const sentenceAnalysis = '| Text | POS | Role | Meaning |\n| --- | --- | --- | --- |\n| Every language | noun phrase | 主语 | 每一种语言 |\n| offers | verb | 谓语 | 带来 |\n| a new way | noun phrase | 宾语 | 一种新方式 |\n| to see the world | infinitive phrase | 后置定语 | 看世界的 |';
 it('renders the offline settings example with the same grounded grammar parser', () => {
     const block = readingAnswerBlocks(sentenceAnalysis)[0];
     expect(anchorSentenceAnalysis(block, sentenceSource)?.map(item => item.part.id))

@@ -30,6 +30,67 @@ describe('PDF source entry URL boundary', () => {
 });
 
 describe('Online PDF streamed import ownership and memory', () => {
+    it('releases a rejected HTTP response immediately and consumes a late cancellation failure', async () => {
+        let rejectCancel!: (error: Error) => void;
+        const cancellation = new Promise<void>((_resolve, reject) => {rejectCancel = reject;});
+        const cancel = vi.fn(() => cancellation);
+        const response = new Response(new ReadableStream({cancel}), {status: 503});
+        await expect(fetchOnlinePdf('https://example.com/a.pdf', {fetch: download(response)})).rejects.toThrow('HTTP 503');
+        expect(cancel).toHaveBeenCalledOnce();
+        expect(response.body!.locked).toBe(false);
+        rejectCancel(new Error('Late HTTP cancellation failure'));
+        await Promise.resolve();
+    });
+    it('declared oversize rejection does not wait for stalled body cancellation or leak its late failure', async () => {
+        let rejectCancel!: (error: Error) => void;
+        const cancellation = new Promise<void>((_resolve, reject) => {rejectCancel = reject;});
+        const response = new Response(new ReadableStream({cancel: () => cancellation}), {headers: {'content-length': String(PDF_MAX_BYTES + 1)}});
+        let failure: unknown;
+        const work = fetchOnlinePdf('https://example.com/a.pdf', {fetch: download(response)}).catch(error => {failure = error;});
+        await vi.waitFor(() => expect(failure).toBeInstanceOf(Error));
+        expect((failure as Error).message).toContain('MB');
+        rejectCancel(new Error('Late cancellation failure'));
+        await work; await Promise.resolve();
+    });
+    it('releases the reader before stalled cancellation completes when import progress fails', async () => {
+        let rejectCancel!: (error: Error) => void;
+        const cancellation = new Promise<void>((_resolve, reject) => {rejectCancel = reject;});
+        const response = new Response(new ReadableStream<Uint8Array>({start(controller) {controller.enqueue(pdfBytes);}, cancel: () => cancellation}));
+        const expected = new Error('Import replaced'); let failure: unknown;
+        const work = fetchOnlinePdf('https://example.com/a.pdf', {fetch: download(response), onProgress: () => {throw expected;}}).catch(error => {failure = error;});
+        await vi.waitFor(() => expect(failure).toBe(expected));
+        expect(response.body!.locked).toBe(false);
+        rejectCancel(new Error('Late cancellation failure'));
+        await work; await Promise.resolve();
+    });
+    it.each(['read', 'arrayBuffer'] as const)('abort rejects a stalled %s without awaiting its late failure', async phase => {
+        let rejectRead!: (error: Error) => void, rejectCancel!: (error: Error) => void;
+        const pending = new Promise<never>((_resolve, reject) => {rejectRead = reject;});
+        const cancellation = new Promise<void>((_resolve, reject) => {rejectCancel = reject;});
+        const reader = {read: vi.fn(() => pending), cancel: vi.fn(() => cancellation), releaseLock: vi.fn()};
+        const arrayBuffer = vi.fn(() => pending);
+        const response = {ok: true, headers: new Headers(), body: phase === 'read' ? {getReader: () => reader} : null, arrayBuffer} as unknown as Response;
+        const controller = new AbortController(), expected = new Error('Stopped pending read'); let failure: unknown;
+        const work = fetchOnlinePdf('https://example.com/a.pdf', {fetch: download(response), signal: controller.signal}).catch(error => {failure = error;});
+        await vi.waitFor(() => expect(phase === 'read' ? reader.read : arrayBuffer).toHaveBeenCalledOnce());
+        controller.abort(expected);
+        await vi.waitFor(() => expect(failure).toBe(expected));
+        if (phase === 'read') expect(reader.releaseLock).toHaveBeenCalledOnce();
+        rejectRead(new Error('Late read failure')); rejectCancel(new Error('Late cancellation failure'));
+        // The fallback has no reader and therefore owns no cancellation promise.
+        if (phase === 'arrayBuffer') void cancellation.catch(() => undefined);
+        await work; await Promise.resolve();
+    });
+    it('keeps synchronous adapter cancellation authoritative when its late read succeeds and cancel throws', async () => {
+        const controller = new AbortController(), expected = new Error('Stopped while starting read');
+        const reader = {read: vi.fn(() => {controller.abort(expected); return Promise.resolve({done: false, value: pdfBytes});}),
+            cancel: vi.fn(() => {throw new Error('Adapter cancellation failed');}), releaseLock: vi.fn()};
+        const response = {ok: true, headers: new Headers(), body: {getReader: () => reader}} as unknown as Response;
+        const progress = vi.fn();
+        await expect(fetchOnlinePdf('https://example.com/a.pdf', {fetch: download(response), signal: controller.signal, onProgress: progress})).rejects.toBe(expected);
+        expect(reader.read).toHaveBeenCalledOnce();expect(reader.releaseLock).toHaveBeenCalledOnce();
+        expect(progress).not.toHaveBeenCalled();
+    });
     it('reads a streamed PDF including a split signature and reports actual received bytes', async () => {
         const progress = vi.fn();
         const request = download(new Response(stream([pdfBytes.slice(0, 2), pdfBytes.slice(2, 4), pdfBytes.slice(4)]), {headers: {'content-length': String(pdfBytes.length)}}));
@@ -38,6 +99,13 @@ describe('Online PDF streamed import ownership and memory', () => {
         expect(new Uint8Array(await file.arrayBuffer())).toEqual(pdfBytes);
         expect(progress).toHaveBeenLastCalledWith({received: pdfBytes.length, total: pdfBytes.length});
         expect(request).toHaveBeenCalledWith('https://arxiv.org/pdf/1706.03762', {signal: undefined, credentials: 'omit', referrerPolicy: 'no-referrer'});
+    });
+    it('stops probing the PDF header after the first 1024 bytes across multi-chunk streams', async () => {
+        const firstChunk = new Uint8Array(1024);
+        firstChunk.set(pdfBytes);
+        const secondChunk = new Uint8Array([0x25, 0x25, 0x45, 0x4f, 0x46]);
+        const file = await fetchOnlinePdf('https://example.com/long.pdf', {fetch: download(new Response(stream([firstChunk, secondChunk])))});
+        expect(file.size).toBe(1029);
     });
     it.each(['https://example.com/Paper.PDF', 'https://example.com/download/%3Cpaper%3E', 'https://example.com/', 'https://example.com/%E0%A4'])('provides a safe local filename for %s', async url => {
         const file = await fetchOnlinePdf(url, {fetch: download(new Response(pdfBytes))});
@@ -94,13 +162,15 @@ describe('Online PDF streamed import ownership and memory', () => {
     });
     it('stops an unknown-length stream immediately when its real bytes exceed the limit', async () => {
         const cancel = vi.fn();
-        const response = new Response(new ReadableStream({start(c) {c.enqueue(new Uint8Array(PDF_MAX_BYTES + 1));}, cancel}));
-        await expect(fetchOnlinePdf('https://example.com/a.pdf', {fetch: download(response)})).rejects.toThrow('MB');
+        const limit = 1024 * 1024;
+        const response = new Response(new ReadableStream({start(c) {c.enqueue(new Uint8Array(limit + 1));}, cancel}));
+        await expect(fetchOnlinePdf('https://example.com/a.pdf', {fetch: download(response), maxBytes: limit})).rejects.toThrow('1 MB');
         expect(cancel).toHaveBeenCalledOnce();
     });
     it('checks fallback arrayBuffer size before creating the imported File', async () => {
-        const response = {ok: true, url: '', headers: new Headers(), body: null, arrayBuffer: async () => new ArrayBuffer(PDF_MAX_BYTES + 1)} as Response;
-        await expect(fetchOnlinePdf('https://example.com/a.pdf', {fetch: download(response)})).rejects.toThrow('MB');
+        const limit = 1024 * 1024;
+        const response = {ok: true, url: '', headers: new Headers(), body: null, arrayBuffer: async () => new ArrayBuffer(limit + 1)} as Response;
+        await expect(fetchOnlinePdf('https://example.com/a.pdf', {fetch: download(response), maxBytes: limit})).rejects.toThrow('1 MB');
     });
     it('cancels a stalled stream on abort, releases its lock, and never returns a partial PDF', async () => {
         const cancel = vi.fn(); const controller = new AbortController();

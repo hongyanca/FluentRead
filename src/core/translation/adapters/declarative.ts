@@ -53,52 +53,94 @@ function selectors(value: SelectorList): readonly string[] {
     return typeof value === 'string' ? [value] : value;
 }
 
+interface CompiledSelector {
+    readonly key: SelectorList;
+    readonly items: readonly string[];
+    readonly cacheKey: string;
+    readonly byDocument: WeakMap<Document, string | null>;
+}
+
 const combinedSelectorsByDocument = new WeakMap<Document, Map<string, string | null>>();
 
-function combinedSelector(element: Element, value: SelectorList): string | null {
+function compileSelector(value: SelectorList): CompiledSelector | null {
+    const items = [...new Set(selectors(value))];
+    if (items.length === 0) return null;
+    return {
+        key: value,
+        items,
+        cacheKey: items.join('\u0000'),
+        byDocument: new WeakMap(),
+    };
+}
+
+function combinedSelector(element: Element, compiled: CompiledSelector): string | null {
     const document = element.ownerDocument;
     if (!document) return null;
-    const items = selectors(value);
-    const cacheKey = items.join('\u0000');
+    if (compiled.byDocument.has(document)) return compiled.byDocument.get(document)!;
     let documentCache = combinedSelectorsByDocument.get(document);
     if (!documentCache) {
         documentCache = new Map();
         combinedSelectorsByDocument.set(document, documentCache);
     }
-    if (documentCache.has(cacheKey)) return documentCache.get(cacheKey) ?? null;
-
-    const probe = document.createElement('div');
-    const valid = items.filter((item) => {
-        try {
-            probe.matches(item);
-            return true;
-        } catch {
-            return false;
-        }
-    });
-    const combined = valid.length > 0 ? valid.join(',') : null;
-    documentCache.set(cacheKey, combined);
+    let combined: string | null;
+    if (documentCache.has(compiled.cacheKey)) {
+        combined = documentCache.get(compiled.cacheKey)!;
+    } else {
+        const probe = document.createElement('div');
+        const valid = compiled.items.filter((item) => {
+            try {
+                probe.matches(item);
+                return true;
+            } catch {
+                return false;
+            }
+        });
+        combined = valid.length > 0 ? valid.join(',') : null;
+        documentCache.set(compiled.cacheKey, combined);
+    }
+    compiled.byDocument.set(document, combined);
     return combined;
 }
 
-function matchesSelector(element: Element, selector: SelectorList): boolean {
+function matchesSelector(element: Element, selector: CompiledSelector): boolean {
     const combined = combinedSelector(element, selector);
     return combined ? safeMatches(element, combined) : false;
 }
 
 function closestSelector(
-    element: Element, selector: SelectorList, context: AdapterContext,
+    element: Element, selector: CompiledSelector, context: AdapterContext,
 ): Element | null {
     const misses = context.closestSelectorMisses;
-    if (misses?.get(element)?.has(selector)) return null;
+    if (misses?.get(element)?.has(selector.key)) return null;
     const combined = combinedSelector(element, selector);
     if (!combined) return null;
-    let closest: Element | null;
+    let closest: Element | null = null;
+    let cachedAncestor = false;
+    const unchecked: Element[] = [];
+    if (misses) {
+        let current: Element | null = element;
+        for (let depth = 0; current && depth < maxComposedAncestorDepth; depth += 1) {
+            if (misses.get(current)?.has(selector.key)) {
+                cachedAncestor = true;
+                break;
+            }
+            unchecked.push(current);
+            current = current.parentElement;
+        }
+    }
     try {
-        // 父级的成功 miss 已排除所有祖先；仍检查当前节点，不能漏掉新命中。
-        closest = element.parentElement && misses?.get(element.parentElement)?.has(selector)
-            ? element.matches(combined) ? element : null
-            : element.closest(combined);
+        if (cachedAncestor) {
+            // 已证实的祖先 miss 已排除其上全部 light-DOM 祖先；仅逐层检查未缓存节点，
+            // 避免重复对顶层大型容器执行 closest() 与 :has() 选择器匹配。
+            for (const node of unchecked) {
+                if (node.matches(combined)) {
+                    closest = node;
+                    break;
+                }
+            }
+        } else {
+            closest = element.closest(combined);
+        }
     } catch {
         // 失败不是已证实的 miss；不能据此跳过祖先上的查询。
         return null;
@@ -106,16 +148,13 @@ function closestSelector(
     if (closest || !misses || combined.includes('\\') || combined.includes('&') || /:scope\b/iu.test(combined)) return closest;
     // 对固定 scope 的成功 miss 已覆盖整条 light-DOM 祖先链。只复用 miss，
     // 保留命中 target 的身份与优先级；:scope/转义语法不作这种推断。
-    let current: Element | null = element;
-    for (let depth = 0; current && depth < maxComposedAncestorDepth; depth += 1) {
+    for (const current of unchecked) {
         let selectors = misses.get(current);
-        if (selectors?.has(selector)) break;
         if (!selectors) {
             selectors = new Set();
             misses.set(current, selectors);
         }
-        selectors.add(selector);
-        current = current.parentElement;
+        selectors.add(selector.key);
     }
     return null;
 }
@@ -124,11 +163,21 @@ function normalizeHostname(hostname: string): string {
     return hostname.toLowerCase().replace(/\.$/u, '');
 }
 
-function matchesHost(url: URL, rule: string | DeclarativeHostRule): boolean {
-    const hostname = normalizeHostname(url.hostname);
-    const expected = normalizeHostname(typeof rule === 'string' ? rule : rule.hostname);
-    if (!expected || hostname === expected) return hostname === expected;
-    return typeof rule !== 'string' && rule.includeSubdomains === true && hostname.endsWith(`.${expected}`);
+interface CompiledHostRule {
+    hostname: string;
+    includeSubdomains: boolean;
+    suffix: string;
+}
+
+function compileHostRule(rule: string | DeclarativeHostRule): CompiledHostRule {
+    const hostname = normalizeHostname(typeof rule === 'string' ? rule : rule.hostname);
+    const includeSubdomains = typeof rule !== 'string' && rule.includeSubdomains === true;
+    return {hostname, includeSubdomains, suffix: `.${hostname}`};
+}
+
+function matchesCompiledHost(hostname: string, rule: CompiledHostRule): boolean {
+    if (!rule.hostname || hostname === rule.hostname) return hostname === rule.hostname;
+    return rule.includeSubdomains && hostname.endsWith(rule.suffix);
 }
 
 function matchesPathname(pathname: string, patterns: readonly RegExp[] | undefined): boolean {
@@ -143,6 +192,18 @@ function matchesPathname(pathname: string, patterns: readonly RegExp[] | undefin
     });
 }
 
+function compileRules<T extends DeclarativeSelectorRule>(
+    rules: readonly T[] | undefined,
+): Array<Omit<T, 'selector'> & {readonly selector: CompiledSelector}> {
+    if (!rules?.length) return [];
+    const compiled: Array<Omit<T, 'selector'> & {readonly selector: CompiledSelector}> = [];
+    for (const rule of rules) {
+        const selector = compileSelector(rule.selector);
+        if (selector) compiled.push({...rule, selector});
+    }
+    return compiled;
+}
+
 /**
  * 由无副作用的选择器数据构建站点适配器。所有选择器操作均按失败即拒绝处理，
  * 过期或不受支持的站点选择器不能中断候选发现。
@@ -150,18 +211,20 @@ function matchesPathname(pathname: string, patterns: readonly RegExp[] | undefin
 export function createDeclarativeAdapter(
     definition: DeclarativeSiteAdapterDefinition,
 ): TranslationSiteAdapter {
-    const pruneRules = definition.prune ?? [];
-    const targetRules = definition.targets ?? [];
-    const originalRules = definition.keepOriginal ?? [];
-    const omitRules = definition.omitFromTranslation ?? [];
-    const mutationRules = definition.mutationExclude ?? [];
+    const compiledHosts = definition.hosts.map(compileHostRule);
+    const pruneRules = compileRules(definition.prune);
+    const targetRules = compileRules(definition.targets);
+    const originalRules = compileRules(definition.keepOriginal);
+    const omitRules = compileRules(definition.omitFromTranslation);
+    const mutationRules = compileRules(definition.mutationExclude);
 
     return {
         id: definition.id,
         priority: definition.priority,
         genericCandidatePolicy: definition.genericCandidatePolicy,
         matches(url: URL): boolean {
-            return definition.hosts.some((host) => matchesHost(url, host)) &&
+            const hostname = normalizeHostname(url.hostname);
+            return compiledHosts.some((host) => matchesCompiledHost(hostname, host)) &&
                 matchesPathname(url.pathname, definition.pathnames);
         },
         decide(element: Element, _context: AdapterContext): AdapterDecision {

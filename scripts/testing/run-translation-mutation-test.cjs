@@ -10,6 +10,7 @@
 const {guardBrowserClose} = require('./owned-browser-close.cjs');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const {controlledProviderRuntime} = require('../site-translation/controlled-provider.cjs');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -91,7 +92,9 @@ async function installTracker(page) {
           buttonForms: formSnapshot(buttonFormsSelector), untouchedForms: formSnapshot(untouchedFormsSelector),
           hostFocusDecorations: window.hostFocusDecorations || 0,
           owned: [...document.querySelectorAll(ownedSelector)].map(node => ({identity: id(node), tag: node.className,
-            parentId: node.parentElement?.id, text: node.textContent, translate: node.getAttribute('translate'),
+            parentId: node.parentElement?.id,
+            ownerId: node.closest('#single-prose, #prose, #commit-title')?.id || (node.closest('h1') ? 'h1' : ''),
+            text: node.textContent, translate: node.getAttribute('translate'),
             translationLabel: node.getAttribute('aria-label'),
             sourceTextIdentity: node.firstChild ? id(node.firstChild) : null})),
           nested: document.querySelectorAll('.fluent-read-bilingual-content .fluent-read-bilingual-content').length,
@@ -118,7 +121,7 @@ async function main() {
   let session, context, worker, popup, primaryError, sequence = 0;
   const installedWorkers = new WeakMap();
   const installWorker = current => {
-    if (!installedWorkers.has(current)) installedWorkers.set(current, current.evaluate(() => {
+    if (!installedWorkers.has(current)) installedWorkers.set(current, current.evaluate(controlledProviderRuntime, true).then(() => current.evaluate(() => {
       globalThis.translationMutationRequests = [];
       globalThis.fetch = async (input, init) => {
         const url = new URL(typeof input === 'string' || input instanceof URL ? String(input) : input.url);
@@ -129,10 +132,10 @@ async function main() {
         globalThis.translationMutationRequests.push({at: Date.now(), texts});
         const labels = {'Merge pull request': '合并拉取请求', 'Save changes': '保存更改', 'Open settings': '打开设置',
           'Review': '审查', 'changes': '更改'};
-        return new Response(JSON.stringify(texts.map(text => ({translations: [{text: labels[text] || `测试译文：${text}`}]}))),
+        return new Response(JSON.stringify(texts.map(text => ({translations: [{text: labels[text] || globalThis.__frCompatibilityTransport.encode(text, 'microsoft-escaped-text')}]}))),
           {status: 200, headers: {'content-type': 'application/json'}});
       };
-    }));
+    })));
     return installedWorkers.get(current);
   };
   const patchConfig = async updates => {
@@ -268,7 +271,17 @@ async function main() {
         }
         if (item.id === 'single-slots') {
           assert.ok(result.stable.owned.length > 0);
-          assert.ok(result.stable.owned.every(node => node.tag.includes('fluent-read-single-slot') && node.translate === 'no' && /[\u3400-\u9fff]/u.test(node.translationLabel || '')));
+          assert.ok(result.stable.owned.every(node => node.tag.includes('fluent-read-single-slot') && node.translate === 'no'));
+          // PR #1521: 仅译文模式对含 <strong> 等纯行内强调的多槽段落按整块翻译并落到首个中性锚槽，
+          // 其余槽位保留原 light DOM Text 节点且 aria-label 为空，避免整段误继承加粗或碎片化翻译。
+          const singleProseSlots = result.stable.owned.filter(node => node.ownerId === 'single-prose');
+          assert.equal(singleProseSlots.length, 3, 'single-prose 应保留 3 个原始文本槽位');
+          assert.ok(/[\u3400-\u9fff]/u.test(singleProseSlots[0].translationLabel || ''), 'single-prose 中性锚槽须承载完整中文译文');
+          assert.equal(singleProseSlots[1].translationLabel, '');
+          assert.equal(singleProseSlots[2].translationLabel, '');
+          const otherSlots = result.stable.owned.filter(node => node.ownerId !== 'single-prose');
+          assert.ok(otherSlots.length > 0);
+          assert.ok(otherSlots.every(node => /[\u3400-\u9fff]/u.test(node.translationLabel || '')));
         }
         if (item.id === 'button-controls') {
           for (const control of result.stable.controls) {

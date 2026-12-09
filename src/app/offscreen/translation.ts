@@ -1,16 +1,20 @@
 /**
  * @file src/app/offscreen/translation.ts
- * 文件职责：封装 Chrome 内置 Translation API 在 Offscreen 环境中的能力检查、模型准备、语言检测、规范化、翻译执行和错误解释，并兼容新旧实验接口形态。
- * 主要内容：定义最小环境与请求契约，验证 from/to 语言码并映射 Chrome 151 中文别名，优先使用不含结构哨兵的检测样本和现代 API；处理 availability、下载进度、低置信度、取消、资源清理及友好错误，仅在脚本明确时执行保守兜底。
+ * 文件职责：在离屏文档中调用 Chrome 和 Edge 的浏览器内置翻译，处理模型状态、语言检测、规范化与错误。
+ * 主要内容：定义最小环境与请求契约，验证语言码并映射中文别名；现代 API 按环境复用一个检测器和最多两个语言对，以独立取消、串行租约、空闲 TTL 与 LRU 控制常驻，并在无状态回调时按环境对不超过 2000 字符的可靠检测样本做 256 条 LRU 记忆化（随容器卸载或 environment.LanguageDetector 引用变更清空），旧 API 保持独占清理；4000 字符及以内正文优先直调 translate 减少流式分配，长文本或仅提供流式接口时使用 translateStreaming；保留 availability、下载进度、低置信度和保守脚本兜底。
  * 模块边界：这里不读取扩展配置、不选择第三方 provider，也不监听 runtime 消息；调用协议由 offscreen/messageRouter 管理，宿主能力是否开放由 browser capability 层决定。
  */
 import {normalizeChineseLanguageCode} from '@/src/core/language/chinese';
 import {detectChineseScript, MIN_CHROME_LANGUAGE_CONFIDENCE} from '@/src/core/language/detect';
+import {hasBrowserTranslationApi} from '@/src/platform/browser/capabilities';
+import {createAbortError as createNamedAbortError, isAbortError} from '@/src/shared/function/abort';
+import {isRecord} from '@/src/shared/function/guards';
+import {localModelIdleMs} from '@/src/shared/onnx/modelResidency';
 
 // 保留既有导出，同时让设置页与 offscreen 共用单一阈值。
 export {MIN_CHROME_LANGUAGE_CONFIDENCE} from '@/src/core/language/detect';
 
-/** Chrome Translation API 在 Offscreen Document 中暴露的最小能力。 */
+/** 浏览器内置翻译在离屏文档中暴露的最小能力。 */
 export interface ChromeTranslationEnvironment {
     readonly translation?: {
         createDetector?: () => Promise<ChromeLanguageDetector>;
@@ -85,9 +89,6 @@ const CHROME_MODEL_AVAILABILITIES = new Set<ChromeModelAvailability>([
     'downloading',
     'available',
 ]);
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
 
 /**
  * 解析跨进程翻译请求。协议错误在进入浏览器实验 API 前即失败，避免把
@@ -124,11 +125,6 @@ export function parseLanguageCode(value: unknown, field: string, allowAuto: bool
 export function mapChromeLanguageCode(language: string): string {
     const normalized = normalizeChineseLanguageCode(language);
     return normalized === 'zh-Hans' ? 'zh' : normalized;
-}
-
-export function isChromeTranslationSupported(environment: ChromeTranslationEnvironment): boolean {
-    return typeof environment.translation?.createTranslator === 'function'
-        || typeof environment.Translator?.create === 'function';
 }
 
 /** 无检测器或检测器不确定时只接受高置信专属脚本；共享脚本、Latin 与纯 Han 保持未知。 */
@@ -172,13 +168,12 @@ export interface ChromePreparationRequiredError extends Error {
 export function createChromePreparationRequiredError(
     sourceLanguage: string,
     targetLanguage: string,
-    cause?: unknown,
 ): ChromePreparationRequiredError {
-    const detail = cause instanceof Error && cause.message ? `: ${cause.message}` : '';
     const error = createNamedError(
         'ChromePreparationRequiredError',
-        `Chrome 本地翻译模型需要用户激活，已记录 ${sourceLanguage} → ${targetLanguage} 待准备请求。`
-            + `请在设置中点击“准备 Chrome 本地翻译”${detail}`,
+        sourceLanguage === 'auto'
+            ? '自动识别源语言需要先准备语言检测模型。请在「浏览器内置翻译」中点击「准备语言包」后重试。'
+            : `浏览器内置翻译的 ${sourceLanguage} → ${targetLanguage} 语言包尚未准备。请在「浏览器内置翻译」中点击「准备语言包」后重试。`,
     ) as ChromePreparationRequiredError;
     Object.assign(error, {code: 'preparation-required', sourceLanguage, targetLanguage});
     return error;
@@ -236,7 +231,7 @@ async function checkModelAvailability(
     if (availability === 'unavailable') {
         throw createNamedError(
             'ChromeModelUnavailableError',
-            model === 'language-detector' ? 'Chrome 语言检测模型不可用' : 'Chrome 翻译语言包不可用',
+            model === 'language-detector' ? '浏览器语言检测模型不可用' : '浏览器翻译语言包不可用',
         );
     }
     reportModelStatus(reporter, {
@@ -256,7 +251,7 @@ function createModelOptions(
     signal?: AbortSignal,
 ): ChromeModelCreateOptions {
     return {
-        ...(signal ? {signal} : {}),
+        signal,
         monitor(monitor) {
             monitor.addEventListener('downloadprogress', (event) => {
                 const loaded = event.loaded;
@@ -282,15 +277,235 @@ function safelyDestroy(resource: {destroy?: () => void}): void {
     }
 }
 
-function createAbortError(): Error {
-    const error = new Error('Chrome 翻译请求已取消');
-    error.name = 'AbortError';
-    return error;
+type ChromeResource = ChromeLanguageDetector | ChromeTranslator;
+interface ChromeResourceSubscriber {
+    readonly reporter?: ChromeModelStatusReporter;
+    readonly signal?: AbortSignal;
+}
+interface ChromeCachedResource {
+    readonly key: string;
+    readonly kind: ChromeModelKind;
+    readonly controller: AbortController;
+    readonly subscribers: Set<ChromeResourceSubscriber>;
+    promise: Promise<ChromeResource>;
+    resource?: ChromeResource;
+    status?: ChromeModelStatus;
+    queue: Promise<void>;
+    timer?: ReturnType<typeof setTimeout>;
+    lastUsed: number;
+    retired: boolean;
+    removed: boolean;
+    drainTimedOut: boolean;
+}
+interface ChromeResourceCache {
+    readonly entries: Map<string, ChromeCachedResource>;
+    readonly waiters: Set<() => void>;
+    readonly detectedLanguages: Map<string, string>;
+    detectorRef?: ChromeTranslationEnvironment['LanguageDetector'];
+    disposed: boolean;
+}
+const chromeResourceCaches = new WeakMap<ChromeTranslationEnvironment, ChromeResourceCache>();
+const CHROME_CANCEL_DRAIN_TIMEOUT_MS = 1_500;
+const CHROME_LANGUAGE_DETECTION_CACHE_LIMIT = 256;
+const CHROME_LANGUAGE_DETECTION_CACHE_MAX_LENGTH = 2_000;
+const CHROME_TRANSLATE_STREAMING_THRESHOLD = 4_000;
+
+function wakeChromeResourceWaiters(cache: ChromeResourceCache): void {
+    for (const wake of cache.waiters) wake();
+    cache.waiters.clear();
 }
 
-function isAbortError(error: unknown): error is Error {
-    return error instanceof Error && error.name === 'AbortError';
+function removeChromeResource(cache: ChromeResourceCache, entry: ChromeCachedResource): void {
+    if (entry.removed) return;
+    entry.removed = true;
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    cache.entries.delete(entry.key);
+    // create.signal 是整个实例的生命周期，不能绑定某一个翻译请求。
+    entry.controller.abort();
+    if (entry.resource) safelyDestroy(entry.resource);
+    wakeChromeResourceWaiters(cache);
 }
+
+/** 卸载 Offscreen 容器时同时取消创建、排队与推理，迟到资源仍由创建路径释放。 */
+export function disposeChromeTranslationModels(environment: ChromeTranslationEnvironment): void {
+    let cache = chromeResourceCaches.get(environment);
+    if (!cache) {
+        cache = {entries: new Map(), waiters: new Set(), detectedLanguages: new Map(), disposed: true};
+        chromeResourceCaches.set(environment, cache);
+        return;
+    }
+    cache.disposed = true;
+    cache.detectedLanguages.clear();
+    for (const entry of cache.entries.values()) removeChromeResource(cache, entry);
+    wakeChromeResourceWaiters(cache);
+}
+
+function throwIfChromeEnvironmentDisposed(environment: ChromeTranslationEnvironment): void {
+    if (chromeResourceCaches.get(environment)?.disposed) throw createAbortError();
+}
+
+function releaseChromeResource(
+    cache: ChromeResourceCache,
+    entry: ChromeCachedResource,
+    subscriber: ChromeResourceSubscriber,
+): void {
+    entry.subscribers.delete(subscriber);
+    if (entry.removed || entry.subscribers.size > 0) return;
+    entry.lastUsed = Date.now();
+    if (!entry.resource || entry.retired) {
+        removeChromeResource(cache, entry);
+        return;
+    }
+    entry.timer = setTimeout(() => removeChromeResource(cache, entry), localModelIdleMs());
+    wakeChromeResourceWaiters(cache);
+}
+
+async function waitForChromeResourceCapacity(cache: ChromeResourceCache, signal?: AbortSignal): Promise<void> {
+    let wake!: () => void;
+    const available = new Promise<void>(resolve => { wake = resolve; });
+    cache.waiters.add(wake);
+    try {
+        await awaitWithAbort(available, signal);
+    } finally {
+        cache.waiters.delete(wake);
+    }
+}
+
+function getOrCreateChromeResourceCache(environment: ChromeTranslationEnvironment): ChromeResourceCache {
+    let cache = chromeResourceCaches.get(environment);
+    if (!cache) {
+        cache = {entries: new Map(), waiters: new Set(), detectedLanguages: new Map(), disposed: false};
+        chromeResourceCaches.set(environment, cache);
+    }
+    return cache;
+}
+
+/**
+ * 同语言对首次并发共享创建；同实例任务串行，但取消只结束当前请求。
+ * 容量满时只淘汰无租约的最旧实例，所有实例忙碌时等待，避免额外第三个语言对。
+ */
+async function runCachedChromeOperation<T extends ChromeResource, R>(
+    environment: ChromeTranslationEnvironment,
+    key: string,
+    kind: ChromeModelKind,
+    create: (signal: AbortSignal, reporter: ChromeModelStatusReporter) => Promise<T>,
+    operation: (resource: T, lifecycleSignal: AbortSignal) => Promise<R>,
+    signal?: AbortSignal,
+    reporter?: ChromeModelStatusReporter,
+): Promise<R> {
+    throwIfAborted(signal);
+    const cache = getOrCreateChromeResourceCache(environment);
+    let entry: ChromeCachedResource;
+    while (true) {
+        throwIfAborted(signal);
+        if (cache.disposed) throw createAbortError();
+        const existing = cache.entries.get(key);
+        if (existing && !existing.retired) {
+            entry = existing;
+            break;
+        }
+        const peers = [...cache.entries.values()].filter(item => item.kind === kind);
+        const capacity = kind === 'translator' ? 2 : 1;
+        if (existing) {
+            // retired 实例仍有租约；最后一个租约释放时会移除并唤醒等待者。
+            await waitForChromeResourceCapacity(cache, signal);
+            continue;
+        } else if (peers.length >= capacity) {
+            const idle = peers.filter(item => item.subscribers.size === 0)
+                .sort((a, b) => a.lastUsed - b.lastUsed)[0];
+            if (idle) removeChromeResource(cache, idle);
+            else {
+                await waitForChromeResourceCapacity(cache, signal);
+                continue;
+            }
+        }
+        entry = {
+            key, kind, controller: new AbortController(), subscribers: new Set(),
+            promise: Promise.resolve({} as T), queue: Promise.resolve(), lastUsed: Date.now(),
+            retired: false, removed: false, drainTimedOut: false,
+        };
+        cache.entries.set(key, entry);
+        const creatingEntry = entry;
+        const creatingCache = cache;
+        entry.promise = Promise.resolve().then(async () => {
+            const resource = await create(creatingEntry.controller.signal, status => {
+                creatingEntry.status = status;
+                for (const subscriber of creatingEntry.subscribers) {
+                    reportModelStatus(subscriber.reporter, status, subscriber.signal);
+                }
+            });
+            if (creatingEntry.removed) {
+                safelyDestroy(resource);
+                throw createAbortError();
+            }
+            creatingEntry.resource = resource;
+            return resource;
+        }).catch(error => {
+            removeChromeResource(creatingCache, creatingEntry);
+            throw error;
+        });
+        break;
+    }
+    if (entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+    }
+    const leasedEntry = entry;
+    const leasedCache = cache;
+    const subscriber = {reporter, signal};
+    const cancelUnconsumedCreation = () => {
+        // 状态 reporter 可在同一调用栈取消请求；不能等 job 的微任务清理再停止 create。
+        if (!leasedEntry.resource && [...leasedEntry.subscribers].every(item => item.signal?.aborted)) {
+            removeChromeResource(leasedCache, leasedEntry);
+        }
+    };
+    entry.subscribers.add(subscriber);
+    signal?.addEventListener('abort', cancelUnconsumedCreation, {once: true});
+    if (entry.status) reportModelStatus(reporter, entry.status, signal);
+    let unlock: (() => void) | undefined;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const handleActiveAbort = () => {
+        drainTimer = setTimeout(() => {
+            leasedEntry.drainTimedOut = true;
+            removeChromeResource(leasedCache, leasedEntry);
+        }, CHROME_CANCEL_DRAIN_TIMEOUT_MS);
+    };
+    const job = (async () => {
+        try {
+            const resource = await awaitWithAbort(leasedEntry.promise, signal) as T;
+            const previous = leasedEntry.queue;
+            const slot = new Promise<void>(resolve => { unlock = resolve; });
+            leasedEntry.queue = previous.then(() => slot);
+            await awaitWithAbort(awaitWithAbort(previous, leasedEntry.controller.signal), signal);
+            throwIfAborted(signal);
+            throwIfAborted(leasedEntry.controller.signal);
+            if (leasedEntry.retired) {
+                throw createNamedError('InvalidStateError', 'Chrome 本地模型实例已失效，请重新翻译');
+            }
+            // 原生取消通常立即确认；错误实现迟迟不收尾时销毁实例，避免永久占住队列。
+            signal?.addEventListener('abort', handleActiveAbort, {once: true});
+            return await awaitWithAbort(operation(resource, leasedEntry.controller.signal), leasedEntry.controller.signal);
+        } catch (error) {
+            // 单次取消或输入过长不销毁共享实例；底层失效待其余租约完成后重建。
+            if (!signal?.aborted && !leasedEntry.controller.signal.aborted
+                && !(error instanceof Error && error.name === 'QuotaExceededError')) leasedEntry.retired = true;
+            if (leasedEntry.drainTimedOut && !signal?.aborted) {
+                throw createNamedError('InvalidStateError', 'Chrome 本地模型未响应取消，已释放实例，请重新翻译');
+            }
+            throw error;
+        }
+    })().finally(() => {
+        signal?.removeEventListener('abort', cancelUnconsumedCreation);
+        signal?.removeEventListener('abort', handleActiveAbort);
+        if (drainTimer !== undefined) clearTimeout(drainTimer);
+        unlock?.();
+        releaseChromeResource(leasedCache, leasedEntry, subscriber);
+    });
+    // caller 立即取消，内部 job 仍持有正在执行的实例，直到原生推理确认收尾。
+    return awaitWithAbort(job, signal);
+}
+
+const createAbortError = (): Error => createNamedAbortError('Chrome 翻译请求已取消');
 
 const PRESERVED_CHROME_API_ERROR_NAMES = new Set([
     'ChromeModelUnavailableError',
@@ -338,7 +553,7 @@ async function acquireAbortableResource<T extends {destroy?: () => void}>(
     try {
         return await awaitWithAbort(promise, signal);
     } catch (error) {
-        // create() 本身不可取消；若资源迟到，必须在它可用的第一刻释放。
+        // 兼容实现可能忽略 create.signal；若资源迟到，必须在可用的第一刻释放。
         if (signal?.aborted) void promise.then(safelyDestroy, () => undefined);
         throw error;
     }
@@ -348,7 +563,7 @@ function closeStream(iterator: AsyncIterator<unknown>): void {
     try {
         if (typeof iterator.return === 'function') void Promise.resolve(iterator.return()).catch(() => undefined);
     } catch {
-        // stream.return() 属于尽力清理，translator.destroy() 仍会在 finally 执行。
+        // stream.return() 属于尽力清理；缓存会保留租约直到原生操作收尾。
     }
 }
 
@@ -369,38 +584,64 @@ export async function detectChromeLanguage(
     let detectionError: unknown;
     try {
         throwIfAborted(signal);
+        throwIfChromeEnvironmentDisposed(environment);
         const modernDetector = environment.LanguageDetector;
         if (typeof modernDetector?.create === 'function') {
-            const availability = await checkModelAvailability(
-                'language-detector',
-                typeof modernDetector.availability === 'function'
-                    ? () => modernDetector.availability!()
-                    : undefined,
-                reporter,
-                signal,
+            const cache = getOrCreateChromeResourceCache(environment);
+            if (cache.detectorRef !== modernDetector) {
+                cache.detectedLanguages.clear();
+                cache.detectorRef = modernDetector;
+                const staleDetector = cache.entries.get('language-detector');
+                if (staleDetector) removeChromeResource(cache, staleDetector);
+            }
+            const canUseCache = !reporter && text.length <= CHROME_LANGUAGE_DETECTION_CACHE_MAX_LENGTH;
+            if (canUseCache) {
+                const cached = cache.detectedLanguages.get(text);
+                if (cached !== undefined) {
+                    cache.detectedLanguages.delete(text);
+                    cache.detectedLanguages.set(text, cached);
+                    return cached;
+                }
+            }
+            const result = await runCachedChromeOperation(
+                environment, 'language-detector', 'language-detector',
+                async (creationSignal, sharedReporter) => {
+                    const availability = await checkModelAvailability(
+                        'language-detector',
+                        typeof modernDetector.availability === 'function'
+                            ? () => modernDetector.availability!()
+                            : undefined,
+                        sharedReporter,
+                        creationSignal,
+                    );
+                    throwIfAborted(creationSignal);
+                    const resource = await acquireAbortableResource(
+                        modernDetector.create(createModelOptions(
+                            'language-detector', availability, sharedReporter, creationSignal,
+                        )), creationSignal,
+                    );
+                    reportModelStatus(sharedReporter, {
+                        model: 'language-detector', phase: 'ready',
+                        ...(availability ? {availability} : {}), loaded: 1,
+                    }, creationSignal);
+                    return resource;
+                },
+                resource => resource.detect(text, signal ? {signal} : undefined),
+                signal, reporter,
             );
-            throwIfAborted(signal);
-            detector = await acquireAbortableResource(
-                modernDetector.create(createModelOptions(
-                    'language-detector',
-                    availability,
-                    reporter,
-                    signal,
-                )),
-                signal,
-            );
-            reportModelStatus(reporter, {
-                model: 'language-detector',
-                phase: 'ready',
-                ...(availability ? {availability} : {}),
-                loaded: 1,
-            }, signal);
-            throwIfAborted(signal);
-            const detected = detectedLanguageFrom(await awaitWithAbort(
-                detector.detect(text, signal ? {signal} : undefined),
-                signal,
-            ));
-            if (detected) return refineDetectedChineseLanguage(detected, text);
+            const detected = detectedLanguageFrom(result);
+            if (detected) {
+                const refined = refineDetectedChineseLanguage(detected, text);
+                if (canUseCache) {
+                    throwIfChromeEnvironmentDisposed(environment);
+                    cache.detectedLanguages.delete(text);
+                    cache.detectedLanguages.set(text, refined);
+                    if (cache.detectedLanguages.size > CHROME_LANGUAGE_DETECTION_CACHE_LIMIT) {
+                        cache.detectedLanguages.delete(cache.detectedLanguages.keys().next().value as string);
+                    }
+                }
+                return refined;
+            }
         } else if (typeof environment.translation?.createDetector === 'function') {
             detector = await acquireAbortableResource(environment.translation.createDetector(), signal);
             throwIfAborted(signal);
@@ -472,6 +713,62 @@ async function acquireChromeTranslator(
     throw new Error('没有可用的翻译 API');
 }
 
+async function translateWithChromeTranslator(
+    text: string,
+    translator: ChromeTranslator,
+    modern: boolean,
+    signal?: AbortSignal,
+    lifecycleSignal?: AbortSignal,
+): Promise<string> {
+    throwIfAborted(signal);
+    if (typeof translator.translate === 'function'
+        && (text.length <= CHROME_TRANSLATE_STREAMING_THRESHOLD
+            || typeof translator.translateStreaming !== 'function')) {
+        const result = modern && signal ? translator.translate(text, {signal}) : translator.translate(text);
+        const translated = modern ? await result : await awaitWithAbort(result, signal);
+        throwIfAborted(signal);
+        if (typeof translated !== 'string') throw new Error('翻译器返回了无效结果');
+        return translated;
+    }
+    if (typeof translator.translateStreaming === 'function') {
+        let translated = '';
+        const stream = modern && signal
+            ? translator.translateStreaming(text, {signal})
+            : translator.translateStreaming(text);
+        const iterator = stream[Symbol.asyncIterator]();
+        let completed = false;
+        let closed = false;
+        const close = () => {
+            if (closed || completed) return;
+            closed = true;
+            closeStream(iterator);
+        };
+        signal?.addEventListener('abort', close, {once: true});
+        lifecycleSignal?.addEventListener('abort', close, {once: true});
+        try {
+            while (!completed) {
+                // 现代 signal 会中止原生流；保留队列租约直到原生 next() 确认结束。
+                const next = modern ? await iterator.next()
+                    : await awaitWithAbort(Promise.resolve(iterator.next()), signal);
+                throwIfAborted(signal);
+                if (next.done) {
+                    completed = true;
+                } else {
+                    const chunk = next.value;
+                    if (typeof chunk !== 'string') throw new Error('翻译器返回了无效的流式结果');
+                    translated += chunk;
+                }
+            }
+        } finally {
+            signal?.removeEventListener('abort', close);
+            lifecycleSignal?.removeEventListener('abort', close);
+            if (!completed) close();
+        }
+        return translated;
+    }
+    throw new Error('翻译器不支持翻译方法');
+}
+
 export async function performChromeTranslation(
     text: string,
     sourceLanguage: string,
@@ -481,46 +778,22 @@ export async function performChromeTranslation(
     reporter?: ChromeModelStatusReporter,
 ): Promise<string> {
     throwIfAborted(signal);
-    const {translator, modern} = await acquireChromeTranslator(
-        environment,
-        {sourceLanguage, targetLanguage},
-        signal,
-        reporter,
-    );
+    throwIfChromeEnvironmentDisposed(environment);
+    const options = {sourceLanguage, targetLanguage};
+    if (typeof environment.Translator?.create === 'function') {
+        const key = JSON.stringify([sourceLanguage.toLowerCase(), targetLanguage.toLowerCase()]);
+        return runCachedChromeOperation(
+            environment, key, 'translator',
+            async (creationSignal, sharedReporter) => (await acquireChromeTranslator(
+                environment, options, creationSignal, sharedReporter,
+            )).translator,
+            (translator, lifecycleSignal) => translateWithChromeTranslator(text, translator, true, signal, lifecycleSignal),
+            signal, reporter,
+        );
+    }
+    const {translator, modern} = await acquireChromeTranslator(environment, options, signal, reporter);
     try {
-        throwIfAborted(signal);
-        if (typeof translator.translateStreaming === 'function') {
-            let translated = '';
-            const stream = modern && signal
-                ? translator.translateStreaming(text, {signal})
-                : translator.translateStreaming(text);
-            const iterator = stream[Symbol.asyncIterator]();
-            let completed = false;
-            try {
-                while (true) {
-                    const next = await awaitWithAbort(Promise.resolve(iterator.next()), signal);
-                    if (next.done) {
-                        completed = true;
-                        break;
-                    }
-                    const chunk = next.value;
-                    if (typeof chunk !== 'string') throw new Error('翻译器返回了无效的流式结果');
-                    translated += chunk;
-                }
-            } finally {
-                if (!completed) closeStream(iterator);
-            }
-            return translated;
-        }
-        if (typeof translator.translate === 'function') {
-            const translated = await awaitWithAbort(
-                modern && signal ? translator.translate(text, {signal}) : translator.translate(text),
-                signal,
-            );
-            if (typeof translated !== 'string') throw new Error('翻译器返回了无效结果');
-            return translated;
-        }
-        throw new Error('翻译器不支持翻译方法');
+        return await translateWithChromeTranslator(text, translator, modern, signal);
     } finally {
         safelyDestroy(translator);
     }
@@ -540,21 +813,10 @@ export function friendlyChromeTranslationError(
         return new Error(message);
     }
     if (errorName === 'NotAllowedError') {
-        if (sourceLanguage === 'auto') {
-            return new Error(
-                `Chrome 无法在自动识别源语言时激活本地模型（目标语言 ${targetLanguage}）。`
-                + '请在设置中选择网页实际源语言并点击“准备 Chrome 本地翻译”后重试。',
-            );
-        }
-        return createChromePreparationRequiredError(sourceLanguage, targetLanguage, error);
-    }
-    if (errorName === 'NotSupportedError') {
-        return Object.assign(new Error(
-            `Chrome 本地翻译当前不可用（${sourceLanguage} -> ${targetLanguage}）。这可能由设备、浏览器策略或模型下载环境导致，请检查 Chrome 更新、网络和管理策略。`,
-        ), {name: 'ChromeModelUnavailableError', code: 'model-unavailable'});
+        return createChromePreparationRequiredError(sourceLanguage, targetLanguage);
     }
     if (errorName === 'QuotaExceededError') {
-        return new Error('待翻译文本超过 Chrome Translation API 的单次长度限制，请缩短文本后重试。');
+        return new Error('待翻译文本超过浏览器内置翻译的单次长度限制，请缩短文本后重试。');
     }
     if (errorName === 'OperationError'
         || errorName === 'UnknownError'
@@ -562,18 +824,14 @@ export function friendlyChromeTranslationError(
         || errorName === 'InvalidStateError') {
         return new Error('翻译模型未就绪，请稍后重试或检查网络连接。');
     }
-    if (errorName === 'ChromeModelUnavailableError'
+    if (errorName === 'NotSupportedError'
+        || errorName === 'ChromeModelUnavailableError'
         || lowerMessage.includes('not available')
-        || lowerMessage.includes('not ready')) {
-        return Object.assign(new Error('Chrome Translation API 暂时不可用。可能是设备、浏览器策略或模型下载环境问题，请检查 Chrome 更新、网络和管理策略后重试。'), {
-            name: 'ChromeModelUnavailableError',
-            code: 'model-unavailable',
-        });
-    }
-    if (lowerMessage.includes('language') || lowerMessage.includes('not supported')) {
-        return Object.assign(new Error(
-            `Chrome 本地翻译当前不可用（${sourceLanguage} -> ${targetLanguage}）。这可能由设备、浏览器策略或模型下载环境导致，请检查 Chrome 更新、网络和管理策略。`,
-        ), {name: 'ChromeModelUnavailableError', code: 'model-unavailable'});
+        || lowerMessage.includes('not ready')
+        || lowerMessage.includes('language')
+        || lowerMessage.includes('not supported')) {
+        return createNamedError('ChromeModelUnavailableError',
+            `浏览器内置翻译当前不可用（${sourceLanguage} → ${targetLanguage}）。请在翻译服务设置中检查语言包或选择其他服务。`);
     }
     if (lowerMessage.includes('model')) {
         return new Error('翻译模型未就绪，请稍后重试或检查网络连接。');
@@ -588,10 +846,11 @@ export async function translateWithChromeApi(
     reporter?: ChromeModelStatusReporter,
 ): Promise<string> {
     throwIfAborted(signal);
+    throwIfChromeEnvironmentDisposed(environment);
     const request = parseChromeTranslationRequest(requestValue);
     if (!request.text.trim()) return '';
-    if (!isChromeTranslationSupported(environment)) {
-        throw new Error('当前浏览器不支持 Chrome Translation API，请确保使用 Google Chrome 浏览器 v138 stable 或更高版本。');
+    if (!hasBrowserTranslationApi(environment)) {
+        throw createNamedError('BrowserTranslationApiUnavailableError', '当前浏览器未开放内置翻译接口，请检查浏览器版本或选择其他翻译服务。');
     }
 
     let sourceLanguage = request.from;
@@ -608,6 +867,7 @@ export async function translateWithChromeApi(
             );
             detectedGenericChinese = sourceLanguage === 'zh';
         }
+        throwIfChromeEnvironmentDisposed(environment);
         sourceLanguage = mapChromeLanguageCode(sourceLanguage);
         targetLanguage = mapChromeLanguageCode(targetLanguage);
 

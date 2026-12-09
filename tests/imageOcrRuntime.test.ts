@@ -1,430 +1,496 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import type {NumericEvidenceOcrLine} from '@/src/features/image-translation/core';
+import {
+    assertLocalOcrLanguageSupported,
+    getImageOcrEngine,
+    getImageOcrModelLanguages,
+    getMangaOcrEngine,
+    getMangaTesseractPack,
+    getRequiredImageOcrLanguages,
+    getUnsupportedLocalOcrLanguageLabel,
+    normalizeImageOcrLanguageCodes,
+} from '@/src/features/image-translation/ocrLanguages';
 import {createSharedOcrTasks} from '@/src/features/image-translation/services/sharedOcrTasks';
 
-const {recognize, ensureLanguages, clearModels, removeFiles, createRuntime, tesseractCreateWorker, prefetchModels} = vi.hoisted(() => ({
-    clearModels: vi.fn(async (remove: () => Promise<void>) => remove()), removeFiles: vi.fn(async () => {}), recognize: vi.fn(), ensureLanguages: vi.fn(), createRuntime: vi.fn(), tesseractCreateWorker: vi.fn(),
-    prefetchModels: vi.fn(async () => {}),
+const mocks = vi.hoisted(() => ({
+    mangaRecognize: vi.fn(),
+    mangaDispose: vi.fn(),
+    loadMangaOcrAssets: vi.fn(),
+    removeOcrModelFiles: vi.fn(),
 }));
-vi.mock('@/src/features/image-translation/services/ocrModelDownload', () => ({prefetchOcrModelFiles: prefetchModels}));
-// Keep the production cancellable encoder; control only Canvas and FileReader.
-const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRZkAAAAASUVORK5CYII=';
-const ENCODED_PNG = `data:image/png;base64,${PNG_BASE64}`;
-vi.mock('@/src/features/image-translation/services/ocrWorkerRuntime', () => ({
-    createOcrWorkerRuntime: createRuntime,
+
+vi.mock('@/src/features/image-translation/services/mangaOcr', () => ({
+    mangaOcrRuntime: {
+        recognize: mocks.mangaRecognize,
+        dispose: mocks.mangaDispose,
+    },
 }));
-vi.mock('@/src/features/image-translation/services/ocrModelCache', () => ({removeOcrModelFiles: removeFiles}));
-vi.mock('tesseract.js', () => ({createWorker: tesseractCreateWorker, PSM: {SPARSE_TEXT: 11, SPARSE_TEXT_OSD: 12, SINGLE_BLOCK: 6}}));
 
-const blockResult = () => ({data: {blocks: [{paragraphs: [{lines: [{
-    text: 'hello', bbox: {x0: 10, y0: 10, x1: 50, y1: 30},
-}]}]}]}});
+vi.mock('@/src/features/image-translation/services/mangaOcrAssets', () => ({
+    loadMangaOcrAssets: mocks.loadMangaOcrAssets,
+    MANGA_OCR_MODEL_BYTES: 100_000,
+}));
 
-describe('图片 OCR 处理与结果缓存', () => {
-    let recognizeImage: typeof import('@/src/features/image-translation/services/ocrRuntime')['recognizeImage'];
-    let dimensions: {width: number; height: number};
-    let sources: Array<{src: string; onload: (() => void) | null; onerror: (() => void) | null}>;
-    let canvas: {width: number; height: number; getContext: ReturnType<typeof vi.fn>; toDataURL: ReturnType<typeof vi.fn>; toBlob: ReturnType<typeof vi.fn>};
-    let pngBlob: Blob;
-    let encodedSizes: Array<{width: number; height: number}>;
-    let readers: Array<{result: string | null; readyState: number; onload: (() => void) | null; onerror: (() => void) | null; readAsDataURL: ReturnType<typeof vi.fn>; abort: ReturnType<typeof vi.fn>}>;
-    let context: {drawImage: ReturnType<typeof vi.fn>; fillRect: ReturnType<typeof vi.fn>; fillStyle: string; imageSmoothingEnabled: boolean; imageSmoothingQuality: string};
-    let onImageCreated: (() => void) | undefined;
+vi.mock('@/src/features/image-translation/services/ocrModelCache', () => ({
+    removeOcrModelFiles: mocks.removeOcrModelFiles,
+}));
 
-    it('把任务进度回调传入 OCR Worker，缓存命中不重放旧识别进度', async () => {
-        const onProgress = vi.fn();
-        recognize.mockImplementationOnce(async (_image, _languages, _signal, _mode, progress) => {progress(42);return blockResult();});
-        await recognizeImage('progress', 'en', undefined, {onProgress});
-        expect(onProgress).toHaveBeenCalledOnce(); expect(onProgress).toHaveBeenCalledWith(42);
-        await recognizeImage('progress', 'en', undefined, {onProgress});
-        expect(onProgress).toHaveBeenCalledOnce();
-    });
-    it.each(['avif', 'webp', 'svg+xml', 'gif'])('浏览器已解码的 %s 以原尺寸 PNG 送入 OCR，不把不支持的编码交给内核', async format => {
-        const decoded = {naturalWidth: 900, naturalHeight: 2595, src: 'owned'} as HTMLImageElement;
-        const lines = await recognizeImage(`data:image/${format};base64,example`, 'ru', undefined, {decodedImage: decoded});
-        expect(context.drawImage).toHaveBeenCalledWith(decoded, 0, 0, 900, 2595);
-        expect(canvas.toBlob).toHaveBeenCalledWith(expect.any(Function), 'image/png');
-        expect(canvas.toDataURL).not.toHaveBeenCalled();
-        expect(encodedSizes).toEqual([{width: 900, height: 2595}]);
-        expect(readers).toHaveLength(1);
-        expect(readers[0].readAsDataURL).toHaveBeenCalledWith(pngBlob);
-        expect(pngBlob.type).toBe('image/png');
-        expect(new Uint8Array(await pngBlob.arrayBuffer())).toEqual(Uint8Array.from(atob(PNG_BASE64), byte => byte.charCodeAt(0)));
-        expect(readers[0]).toMatchObject({readyState: 2, onload: null, onerror: null});
-        expect(recognize).toHaveBeenCalledWith(ENCODED_PNG, 'rus+eng', expect.any(AbortSignal), undefined, expect.any(Function));
-        expect(lines).toEqual([{text: 'hello', bbox: {x0: 10, y0: 10, x1: 50, y1: 30}}]);
-        expect(decoded.src).toBe('owned');expect(sources).toHaveLength(0);
-        expect(canvas.width).toBe(0);expect(canvas.height).toBe(0);
-    });
-    it.each(['png', 'jpeg', 'jpg'])('原尺寸 %s 输入仍直接复用编码，不增加 Canvas', async format => {
-        const input = `data:image/${format};base64,example`;
-        await recognizeImage(input, 'ko');
-        expect(recognize).toHaveBeenCalledWith(input, 'kor+eng', expect.any(AbortSignal), undefined, expect.any(Function));
-        expect(canvas.toDataURL).not.toHaveBeenCalled();
-        expect(canvas.toBlob).not.toHaveBeenCalled(); expect(readers).toHaveLength(0);
-    });
-    it('清除语言包后丢弃 OCR 结果并重新识别', async () => {
-        await recognizeImage('same', 'en');
-        await recognizeImage('same', 'en');
-        expect(recognize).toHaveBeenCalledTimes(1);
-        const {removeImageOcrLanguages} = await import('@/src/features/image-translation/services/ocrRuntime');
-        await removeImageOcrLanguages(['eng']);
-        expect(removeFiles).toHaveBeenCalledWith(['eng']);
-        await recognizeImage('same', 'en');
-        expect(recognize).toHaveBeenCalledTimes(2);
-    });
-    beforeEach(async () => {
-        vi.resetModules();
-        recognize.mockReset().mockResolvedValue(blockResult());
-        ensureLanguages.mockReset().mockResolvedValue(undefined);
-        createRuntime.mockReset().mockReturnValue({recognize, ensureLanguages, clearModels});
-        tesseractCreateWorker.mockReset().mockResolvedValue({});
-        onImageCreated = undefined;
-        dimensions = {width: 100, height: 100};
-        sources = [];
-        context = {drawImage: vi.fn(), fillRect: vi.fn(), fillStyle: '', imageSmoothingEnabled: false, imageSmoothingQuality: 'low'};
-        pngBlob = new Blob([Uint8Array.from(atob(PNG_BASE64), byte => byte.charCodeAt(0))], {type: 'image/png'});
-        encodedSizes = []; readers = [];
-        canvas = {width: 0, height: 0, getContext: vi.fn(() => context), toDataURL: vi.fn(() => ENCODED_PNG),
-            toBlob: vi.fn((callback: BlobCallback) => {
-                encodedSizes.push({width: canvas.width, height: canvas.height});
-                queueMicrotask(() => callback(pngBlob));
-            })};
-        vi.stubGlobal('FileReader', class {
-            result: string | null = null;
-            readyState = 0;
-            onload: (() => void) | null = null;
-            onerror: (() => void) | null = null;
-            constructor() {readers.push(this);}
-            readAsDataURL = vi.fn((blob: Blob) => {
-                expect(blob).toBe(pngBlob);
-                this.readyState = 1;
-                queueMicrotask(() => {
-                    if (this.readyState !== 1) return;
-                    this.result = ENCODED_PNG; this.readyState = 2; this.onload?.();
-                });
-            });
-            abort = vi.fn(() => {this.readyState = 2;});
+import {
+    disposeImageOcrWorker,
+    downloadImageOcrLanguages,
+    recognizeImage,
+    removeImageOcrLanguages,
+} from '@/src/features/image-translation/services/ocrRuntime';
+
+interface ImageSpec {
+    width?: number;
+    height?: number;
+    naturalWidth?: number;
+    naturalHeight?: number;
+    mode?: 'load' | 'error' | 'pending';
+}
+
+const imageSpecs: ImageSpec[] = [];
+const createdImages: MockImage[] = [];
+
+class MockImage {
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    width: number;
+    height: number;
+    naturalWidth: number;
+    naturalHeight: number;
+    private value = '';
+    private readonly spec: ImageSpec;
+
+    constructor() {
+        this.spec = imageSpecs.shift() ?? {};
+        this.width = this.spec.width ?? 120;
+        this.height = this.spec.height ?? 60;
+        this.naturalWidth = this.spec.naturalWidth ?? this.width;
+        this.naturalHeight = this.spec.naturalHeight ?? this.height;
+        createdImages.push(this);
+    }
+
+    get src() {
+        return this.value;
+    }
+
+    set src(value: string) {
+        this.value = value;
+        if (!value || this.spec.mode === 'pending') return;
+        queueMicrotask(() => {
+            if (this.spec.mode === 'error') this.onerror?.();
+            else this.onload?.();
         });
-        vi.stubGlobal('document', {createElement: vi.fn(() => canvas)});
-        vi.stubGlobal('Image', class {
-            naturalWidth = dimensions.width;
-            naturalHeight = dimensions.height;
-            width = dimensions.width;
-            height = dimensions.height;
-            onload: (() => void) | null = null;
-            onerror: (() => void) | null = null;
-            currentSrc = '';
-            constructor() { sources.push(this); onImageCreated?.(); }
-            get src() { return this.currentSrc; }
-            set src(value: string) {
-                this.currentSrc = value;
-                if (value && value !== 'pending') {
-                    queueMicrotask(() => value === 'broken' ? this.onerror?.() : this.onload?.());
-                }
+    }
+}
+
+const sampleLine = (text = 'Hello', extra: Partial<NumericEvidenceOcrLine> = {}): NumericEvidenceOcrLine => ({
+    text,
+    bbox: {x0: 10, y0: 12, x1: 90, y1: 32},
+    ruby: [{text: 'r', bbox: {x0: 10, y0: 4, x1: 20, y1: 12}}],
+    ...extra,
+});
+
+beforeEach(() => {
+    vi.resetAllMocks();
+    imageSpecs.length = 0;
+    createdImages.length = 0;
+    mocks.mangaDispose.mockResolvedValue(undefined);
+    mocks.loadMangaOcrAssets.mockResolvedValue(undefined);
+    mocks.removeOcrModelFiles.mockResolvedValue(undefined);
+    mocks.mangaRecognize.mockResolvedValue([sampleLine()]);
+    vi.stubGlobal('Image', MockImage);
+    disposeImageOcrWorker();
+    mocks.mangaDispose.mockClear();
+});
+
+afterEach(() => {
+    disposeImageOcrWorker();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+});
+
+describe('ocrLanguages 统一 PaddleOCR 引擎路由', () => {
+    it('所有源语言统一路由到 PaddleOCR，不再返回 Tesseract 漫画包', () => {
+        for (const lang of ['auto', 'en', 'ja', 'ko', 'ru', 'ar', 'he', 'zh-Hans', 'zh-Hant']) {
+            expect(getMangaTesseractPack(lang)).toBeUndefined();
+            expect(getMangaOcrEngine(lang)).toBe('paddle');
+            expect(getImageOcrEngine(lang)).toBe('paddle');
+            expect(getImageOcrEngine(lang, 'tesseract')).toBe('paddle');
+            expect(getImageOcrEngine(lang, 'paddle')).toBe('paddle');
+        }
+        expect(getImageOcrModelLanguages(['jpn', 'eng', 'jpn'])).toEqual(['jpn', 'jpn_vert', 'eng']);
+        expect(getRequiredImageOcrLanguages('zh_CN')).toEqual(['chi_sim', 'eng']);
+        expect(getRequiredImageOcrLanguages('zh-TW')).toEqual(['chi_tra', 'eng']);
+        expect(getRequiredImageOcrLanguages('en-US')).toEqual(['eng']);
+        expect(getRequiredImageOcrLanguages('ja-JP')).toEqual(['jpn', 'eng']);
+        expect(getRequiredImageOcrLanguages('auto')).toEqual(['chi_sim', 'chi_tra', 'eng', 'jpn']);
+        expect(normalizeImageOcrLanguageCodes('not-array')).toEqual([]);
+        expect(normalizeImageOcrLanguageCodes(['eng', 'invalid', 123, 'jpn', 'eng'])).toEqual(['eng', 'jpn']);
+
+        // 显式指定内置 PaddleOCR 暂未覆盖的语系时给出中文引导提示；受支持语系全部放行。
+        for (const [lang, expectedLabel] of [
+            ['ko', '韩语'],
+            ['ko-KR', '韩语'],
+            ['ru', '俄语'],
+            ['ru_RU', '俄语'],
+            ['ar', '阿拉伯语'],
+            ['ar-SA', '阿拉伯语'],
+            ['he', '希伯来语'],
+            ['he-IL', '希伯来语'],
+            ['iw', '希伯来语'],
+        ] as const) {
+            expect(getUnsupportedLocalOcrLanguageLabel(lang)).toBe(expectedLabel);
+            expect(() => assertLocalOcrLanguageSupported(lang))
+                .toThrow(`当前本地 PaddleOCR 暂不支持${expectedLabel}文字识别，请切换为 AI 视觉识图翻译`);
+        }
+        for (const supported of ['auto', 'zh', 'zh-Hans', 'zh-Hant', 'en', 'en-US', 'ja', 'ja-JP', 'fr', 'de', 'es']) {
+            expect(getUnsupportedLocalOcrLanguageLabel(supported)).toBeUndefined();
+            expect(() => assertLocalOcrLanguageSupported(supported)).not.toThrow();
+        }
+    });
+});
+
+describe('基于共享 ONNX PaddleOCR 的统一 OCR 运行时', () => {
+    it('解码图片并委托 mangaOcrRuntime 识别，完成后释放自有 Image 并在缓存命中时深拷贝隔离', async () => {
+        const sourceBox = {x0: 10, y0: 12, x1: 50, y1: 32};
+        const progress = vi.fn();
+        mocks.mangaRecognize.mockImplementationOnce(async (_img, _lang, width, height, _signal, onProgress, source, profile) => {
+            expect([width, height, profile]).toEqual([120, 60, 'image']);
+            expect(source).toBe(createdImages[0]);
+            onProgress('preparing', undefined);
+            onProgress('recognizing', 42);
+            return [sampleLine('Hello', {sourceBoxes: [sourceBox]})];
+        });
+
+        const first = await recognizeImage('data:image/png;base64,img1', 'en', undefined, {onProgress: progress});
+        expect(first).toEqual([sampleLine('Hello', {sourceBoxes: [sourceBox]})]);
+        expect(progress).toHaveBeenCalledExactlyOnceWith(42);
+        expect(createdImages).toHaveLength(1);
+        expect(createdImages[0].src).toBe('');
+
+        // 修改首次返回值不能污染后续缓存命中
+        first[0].bbox.x0 = 999;
+        first[0].sourceBoxes![0].x1 = 888;
+        const cachedProgress = vi.fn();
+        const second = await recognizeImage('data:image/png;base64,img1', 'en', undefined, {onProgress: cachedProgress});
+        expect(mocks.mangaRecognize).toHaveBeenCalledOnce();
+        expect(second[0].bbox.x0).toBe(10);
+        expect(second[0].sourceBoxes![0].x1).toBe(50);
+        expect(cachedProgress).not.toHaveBeenCalled();
+    });
+
+    it('借用调用方已解码图片时不重复解码也不在结束后清空其 src，支持 naturalWidth 回退到 width', async () => {
+        const borrowed = new MockImage();
+        borrowed.naturalWidth = 0;
+        borrowed.naturalHeight = 0;
+        borrowed.width = 200;
+        borrowed.height = 100;
+        borrowed.src = 'data:image/png;base64,borrowed';
+        const beforeCount = createdImages.length;
+
+        await recognizeImage('data:image/png;base64,borrowed', 'ja', undefined, {decodedImage: borrowed as unknown as HTMLImageElement});
+        expect(createdImages).toHaveLength(beforeCount);
+        expect(mocks.mangaRecognize).toHaveBeenCalledWith(
+            'data:image/png;base64,borrowed',
+            'ja',
+            200,
+            100,
+            expect.any(AbortSignal),
+            expect.any(Function),
+            borrowed,
+            'image',
+        );
+        expect(borrowed.src).toBe('data:image/png;base64,borrowed');
+    });
+
+    it('区分 ordinary 与 manga 视图：默认过滤 guardOnly，includeMangaNumericConfidence 返回完整列表且共用缓存', async () => {
+        const guard: NumericEvidenceOcrLine = {text: '', bbox: {x0: 1, y0: 1, x1: 10, y1: 10}, guardOnly: true};
+        mocks.mangaRecognize.mockResolvedValueOnce([sampleLine('Label'), guard]);
+
+        const ordinary = await recognizeImage('guard-img', 'en');
+        expect(ordinary).toEqual([sampleLine('Label')]);
+
+        const mangaView = await recognizeImage('guard-img', 'en', undefined, {includeMangaNumericConfidence: true});
+        expect(mangaView).toEqual([sampleLine('Label'), guard]);
+        expect(mocks.mangaRecognize).toHaveBeenCalledOnce();
+
+        // 首次直接请求 manga 视图也能从在途返回完整列表
+        mocks.mangaRecognize.mockResolvedValueOnce([sampleLine('Fresh'), guard]);
+        const directManga = await recognizeImage('guard-img-2', 'en', undefined, {includeMangaNumericConfidence: true});
+        expect(directManga).toEqual([sampleLine('Fresh'), guard]);
+    });
+
+    it('按 profile（image/area/document）与 documentLayout（auto/sparse）隔离缓存，useCache=false 强制跳过缓存与在途合并', async () => {
+        mocks.mangaRecognize.mockResolvedValue([sampleLine('Text')]);
+
+        await recognizeImage('same-img', 'en', undefined, {profile: 'image'});
+        await recognizeImage('same-img', 'en', undefined, {profile: 'area'});
+        await recognizeImage('same-img', 'en', undefined, {profile: 'document'});
+        await recognizeImage('same-img', 'en', undefined, {profile: 'document', documentLayout: 'sparse'});
+        // 再次调用相同 document 默认 auto 命中缓存
+        await recognizeImage('same-img', 'en', undefined, {profile: 'document', documentLayout: 'auto'});
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(4);
+
+        // useCache=false 跳过完成缓存且不覆盖原缓存
+        mocks.mangaRecognize.mockResolvedValueOnce([sampleLine('FreshText')]);
+        const fresh = await recognizeImage('same-img', 'en', undefined, {profile: 'area', useCache: false});
+        expect(fresh[0].text).toBe('FreshText');
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(5);
+        const stillCached = await recognizeImage('same-img', 'en', undefined, {profile: 'area'});
+        expect(stillCached[0].text).toBe('Text');
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(5);
+    });
+
+    it('空结果或纯空白结果不写入负缓存，重试会重新识别', async () => {
+        mocks.mangaRecognize.mockResolvedValueOnce([]);
+        expect(await recognizeImage('empty-img', 'en')).toEqual([]);
+
+        mocks.mangaRecognize.mockResolvedValueOnce([sampleLine('   ')]);
+        expect(await recognizeImage('empty-img', 'en')).toEqual([sampleLine('   ')]);
+
+        mocks.mangaRecognize.mockResolvedValueOnce([sampleLine('Recovered')]);
+        expect(await recognizeImage('empty-img', 'en')).toEqual([sampleLine('Recovered')]);
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(3);
+    });
+
+    it('完成缓存遵守最大条目数（3）与字节上限（12 MiB），命中会刷新 LRU 顺序，超大单条不入缓存', async () => {
+        mocks.mangaRecognize.mockResolvedValue([sampleLine('A')]);
+        await recognizeImage('img-1', 'en');
+        await recognizeImage('img-2', 'en');
+        await recognizeImage('img-3', 'en');
+        // 刷新 img-1 的 LRU 位置，写入 img-4 应淘汰 img-2 而保留 img-1
+        await recognizeImage('img-1', 'en');
+        await recognizeImage('img-4', 'en');
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(4);
+
+        await recognizeImage('img-1', 'en');
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(4);
+        await recognizeImage('img-2', 'en');
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(5);
+
+        // 单条超过 12 MiB 不缓存
+        const hugeKey = 'h'.repeat(7 * 1024 * 1024);
+        await recognizeImage(hugeKey, 'en');
+        await recognizeImage(hugeKey, 'en');
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(7);
+
+        // 两条各约 7 MiB 累加超出 12 MiB 时淘汰较旧条目
+        disposeImageOcrWorker();
+        const mediumA = 'a'.repeat(3_600_000);
+        const mediumB = 'b'.repeat(3_600_000);
+        await recognizeImage(mediumA, 'en');
+        await recognizeImage(mediumB, 'en');
+        await recognizeImage(mediumA, 'en');
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(10);
+    });
+
+    it('处理预取消、解码错误、解码超时、解码中取消、非法尺寸及识别后取消', async () => {
+        // 1. 预取消直接拒绝，不创建 Image
+        const preAbort = new AbortController();
+        preAbort.abort();
+        await expect(recognizeImage('pre', 'en', preAbort.signal)).rejects.toMatchObject({name: 'AbortError'});
+        expect(createdImages).toHaveLength(0);
+
+        // 2. 解码错误
+        imageSpecs.push({mode: 'error'});
+        await expect(recognizeImage('broken', 'en')).rejects.toThrow('图片数据无法解码');
+        expect(createdImages.at(-1)!.src).toBe('');
+
+        // 3. 解码超时
+        vi.useFakeTimers();
+        imageSpecs.push({mode: 'pending'});
+        const timeoutTask = recognizeImage('slow', 'en');
+        const timeoutAssert = expect(timeoutTask).rejects.toThrow('图片解码超时');
+        await vi.advanceTimersByTimeAsync(15_000);
+        await timeoutAssert;
+        expect(createdImages.at(-1)!.src).toBe('');
+        vi.useRealTimers();
+
+        // 4. 解码中取消
+        imageSpecs.push({mode: 'pending'});
+        const midDecodeAbort = new AbortController();
+        const pendingDecode = recognizeImage('pending', 'en', midDecodeAbort.signal);
+        midDecodeAbort.abort();
+        await expect(pendingDecode).rejects.toMatchObject({name: 'AbortError'});
+        expect(createdImages.at(-1)!.src).toBe('');
+
+        // 5. 非法尺寸（含 0 与 NaN）
+        for (const [width, height] of [[0, 10], [10, 0], [NaN, 10], [10, NaN]]) {
+            imageSpecs.push({width, height, naturalWidth: width, naturalHeight: height});
+            await expect(recognizeImage(`bad-${width}-${height}`, 'en')).rejects.toThrow('图片尺寸无效');
+            expect(createdImages.at(-1)!.src).toBe('');
+        }
+
+        // 6. 解码完成瞬间任务已取消（借用已解码图片但模拟异步取消后检查）
+        const postDecodeAbort = new AbortController();
+        const fakeDecoded = new MockImage();
+        // 利用自定义 signal 在 loadOcrImage resolve 之后变为 aborted，覆盖解码后 taskSignal.aborted 分支
+        imageSpecs.push({mode: 'pending'});
+        const abortAfterLoad = new AbortController();
+        const afterLoadPromise = recognizeImage('after-load', 'en', abortAfterLoad.signal);
+        const img = createdImages.at(-1)!;
+        // 触发 onload 后紧接在下一个微任务前 abort
+        img.onload!();
+        abortAfterLoad.abort();
+        await expect(afterLoadPromise).rejects.toMatchObject({name: 'AbortError'});
+
+        // 7. 识别完成但期间取消不缓存且抛出 AbortError
+        const duringRecAbort = new AbortController();
+        mocks.mangaRecognize.mockImplementationOnce(async (_img, _lang, _w, _h, taskSignal) => {
+            duringRecAbort.abort();
+            expect(taskSignal.aborted).toBe(true);
+            return [sampleLine('Late')];
+        });
+        await expect(recognizeImage('late-abort', 'en', duringRecAbort.signal, {decodedImage: fakeDecoded as unknown as HTMLImageElement})).rejects.toMatchObject({name: 'AbortError'});
+        expect(postDecodeAbort.signal.aborted).toBe(false);
+    });
+
+    it('loadOcrImage 在 signal 已经 aborted 时立即失败且不触发识别', async () => {
+        // 通过两个订阅者共享同一个 operation，在解码开始前全部取消，覆盖 loadOcrImage 内 signal?.aborted 保护
+        const controller = new AbortController();
+        let startCount = 0;
+        const OrigImage = MockImage;
+        vi.stubGlobal('Image', class extends OrigImage {
+            constructor() {
+                super();
+                startCount += 1;
+                controller.abort();
             }
         });
-        ({recognizeImage} = await import('@/src/features/image-translation/services/ocrRuntime'));
+        await expect(recognizeImage('abort-in-ctor', 'en', controller.signal)).rejects.toMatchObject({name: 'AbortError'});
+        expect(startCount).toBe(1);
+        expect(mocks.mangaRecognize).not.toHaveBeenCalled();
     });
 
-    afterEach(() => {
-        vi.useRealTimers();
-        vi.unstubAllGlobals();
-    });
+    it('downloadImageOcrLanguages 预加载 PaddleOCR 资源并按字节映射进度，支持预取消', async () => {
+        const aborted = new AbortController();
+        aborted.abort();
+        await expect(downloadImageOcrLanguages(['eng'], aborted.signal)).rejects.toMatchObject({name: 'AbortError'});
+        expect(mocks.loadMangaOcrAssets).not.toHaveBeenCalled();
 
-    it('同图同语言复用完成的 OCR，并隔离调用方修改', async () => {
-        const first = await recognizeImage('same', 'en');
-        first[0].text = 'mutated';
-        first[0].bbox.x0 = 99;
-        const cached = await recognizeImage('same', 'en');
-        expect(cached).toEqual([{text: 'hello', bbox: {x0: 10, y0: 10, x1: 50, y1: 30}}]);
-        cached[0].text = 'changed again';
-        expect((await recognizeImage('same', 'en'))[0].text).toBe('hello');
-        expect(recognize).toHaveBeenCalledOnce();
-        expect(sources).toHaveLength(1);
-        expect(document.createElement).not.toHaveBeenCalled();
-        expect(sources[0]).toMatchObject({src: '', onload: null, onerror: null});
-    });
-
-    it('整图借用预检解码结果，不重复解码或释放调用方仍需绘制的图像', async () => {
-        const decodedImage = {naturalWidth: 100, naturalHeight: 100, src: 'original'} as HTMLImageElement;
-        await recognizeImage('original', 'en', undefined, {decodedImage});
-        expect(sources).toHaveLength(0);
-        expect(decodedImage.src).toBe('original');
-        await expect(recognizeImage('invalid-borrowed', 'en', undefined, {
-            decodedImage: {naturalWidth: 0, naturalHeight: 0} as HTMLImageElement,
-        })).rejects.toThrow('图片尺寸无效');
-    });
-
-    it('同图并发共享一次识别，一方取消不终止另一方，完成结果各自复制', async () => {
-        let complete!: (value: ReturnType<typeof blockResult>) => void;
-        let notify!: (percent: number) => void;
-        let sharedSignal!: AbortSignal;
-        recognize.mockImplementationOnce((_image, _languages, signal, _mode, progress) => {
-            sharedSignal = signal; notify = progress;
-            return new Promise(resolve => {complete = resolve;});
-        });
-        const controller = new AbortController(); const progress = vi.fn();
-        const first = recognizeImage('shared', 'en', controller.signal);
-        const rejected = expect(first).rejects.toMatchObject({name: 'AbortError'});
-        const second = recognizeImage('shared', 'en', undefined, {onProgress: progress});
-        await vi.waitFor(() => expect(recognize).toHaveBeenCalledOnce());
-        notify(42); controller.abort(); await rejected;
-        expect(sharedSignal.aborted).toBe(false);
-        complete(blockResult()); const lines = await second;
-        lines[0].text = 'changed';
-        expect((await recognizeImage('shared', 'en'))[0].text).toBe('hello');
-        expect(progress).toHaveBeenCalledWith(42);
-        expect(sources).toHaveLength(1);
-    });
-
-    it('扩展 Worker 使用本地资源目录并复用语言下载边界及取消信号', async () => {
-        vi.stubGlobal('chrome', {runtime: {getURL: (path: string) => `chrome-extension://test${path}`}});
         const onProgress = vi.fn();
-        await createRuntime.mock.calls[0][0].createWorker('jpn+eng', onProgress);
-        expect(tesseractCreateWorker).toHaveBeenCalledWith(['jpn', 'eng'], 1, {
-            workerPath: 'chrome-extension://test/fluent-read-ocr/worker/worker.min.js',
-            corePath: 'chrome-extension://test/fluent-read-ocr/core/tesseract-core-simd-lstm.wasm.js',
-            cachePath: 'fluent-read-image-ocr', workerBlobURL: false, errorHandler: expect.any(Function), logger: expect.any(Function),
-        }, {tessedit_load_sublangs: ''});
-        const logger = tesseractCreateWorker.mock.calls[0][2].logger;
-        logger({status:'loading language', progress:0.2, userJobId:'load'});
-        logger({status:'recognizing text', progress:0.4, userJobId:'recognize'});
-        expect(onProgress).toHaveBeenCalledOnce(); expect(onProgress).toHaveBeenCalledWith(0.4, 'recognize');
-        const {downloadImageOcrLanguages} = await import('@/src/features/image-translation/services/ocrRuntime');
-        const controller = new AbortController();
-        const onDownloadProgress = vi.fn();
-        await downloadImageOcrLanguages(['jpn', 'eng'], controller.signal, onDownloadProgress);
-        // 日文包附带竖排模型，一次下载写入同一缓存，避免首次识别竖排漫画时再联网。
-        expect(ensureLanguages).toHaveBeenCalledWith(['jpn', 'jpn_vert', 'eng'], controller.signal);
-        // 先带进度地预取同一组模型，再交给 Tesseract 加载；顺序不能反过来。
-        expect(prefetchModels).toHaveBeenCalledWith(['jpn', 'jpn_vert', 'eng'], {signal: controller.signal, onProgress: onDownloadProgress});
-        expect(prefetchModels.mock.invocationCallOrder[0]).toBeLessThan(ensureLanguages.mock.invocationCallOrder[0]);
-        ensureLanguages.mockRejectedValueOnce(new Error('download failed'));
-        await expect(downloadImageOcrLanguages(['eng'])).rejects.toThrow('download failed');
-    });
-
-    it('同图并发只识别一次，后续缓存不被重复计费误淘汰', async () => {
-        const shared = 'a'.repeat(3 * 1024 * 1024);
-        await Promise.all([recognizeImage(shared, 'en'), recognizeImage(shared, 'en')]);
-        await recognizeImage('b'.repeat(2 * 1024 * 1024), 'en');
-        await recognizeImage(shared, 'en');
-        expect(recognize).toHaveBeenCalledTimes(2);
-    });
-
-    it('不同 OCR 语言分别缓存，第四张图片淘汰最近最少使用的结果', async () => {
-        await recognizeImage('one', 'en');
-        await recognizeImage('one', 'ja');
-        await recognizeImage('two', 'en');
-        await recognizeImage('one', 'en');
-        await recognizeImage('three', 'en');
-        await recognizeImage('one', 'en');
-        expect(recognize).toHaveBeenCalledTimes(4);
-        await recognizeImage('one', 'ja');
-        expect(recognize).toHaveBeenCalledTimes(5);
-        expect(recognize).toHaveBeenLastCalledWith('one', 'jpn+jpn_vert+eng', expect.any(AbortSignal), 12, expect.any(Function));
-    });
-
-    it('日文与自动源语言加载竖排模型并启用方向检测，其他语言保持稀疏模式 (#654)', async () => {
-        await recognizeImage('manga', 'auto');
-        expect(recognize).toHaveBeenLastCalledWith('manga', 'chi_sim+chi_tra+eng+jpn+jpn_vert', expect.any(AbortSignal), 12, expect.any(Function));
-        await recognizeImage('manga', 'zh-CN');
-        expect(recognize).toHaveBeenLastCalledWith('manga', 'chi_sim+eng', expect.any(AbortSignal), undefined, expect.any(Function));
-        recognize.mockResolvedValueOnce({data: {blocks: []}});
-        await recognizeImage('bubble', 'ja', undefined, {profile: 'area'});
-        expect(recognize).toHaveBeenNthCalledWith(3, ENCODED_PNG, 'jpn+jpn_vert+eng', expect.any(AbortSignal), 12, expect.any(Function));
-        expect(recognize).toHaveBeenNthCalledWith(4, ENCODED_PNG, 'jpn+jpn_vert+eng', expect.any(AbortSignal), 6);
-        const {removeImageOcrLanguages} = await import('@/src/features/image-translation/services/ocrRuntime');
-        await removeImageOcrLanguages(['jpn']);
-        expect(removeFiles).toHaveBeenLastCalledWith(['jpn', 'jpn_vert']);
-    });
-
-    it('单图和总输入字节预算限制缓存，不长期保留巨型 data URL', async () => {
-        const huge = 'x'.repeat(6 * 1024 * 1024);
-        await recognizeImage(huge, 'en');
-        await recognizeImage(huge, 'en');
-        expect(recognize).toHaveBeenCalledTimes(2);
-        recognize.mockClear();
-        const first = 'a'.repeat(4 * 1024 * 1024);
-        const second = 'b'.repeat(4 * 1024 * 1024);
-        await recognizeImage(first, 'en');
-        await recognizeImage(second, 'en');
-        await recognizeImage(first, 'en');
-        expect(recognize).toHaveBeenCalledTimes(3);
-    });
-
-    it('大图只降采样识别并映回原始坐标，编码后释放临时画布', async () => {
-        dimensions = {width: 8000, height: 1000};
-        const lines = await recognizeImage('large', 'en');
-        expect(context.drawImage).toHaveBeenCalledWith(sources[0], 0, 0, 4096, 512);
-        expect(context.imageSmoothingEnabled).toBe(true);
-        expect(context.imageSmoothingQuality).toBe('high');
-        expect(recognize).toHaveBeenCalledWith(ENCODED_PNG, 'eng', expect.any(AbortSignal), undefined, expect.any(Function));
-        expect(lines).toEqual([{text: 'hello', bbox: {x0: 19, y0: 19, x1: 98, y1: 59}}]);
-        expect(canvas.width).toBe(0);
-        expect(canvas.height).toBe(0);
-        expect(sources[0].src).toBe('');
-        expect(context.fillRect).not.toHaveBeenCalled();
-    });
-
-    it.each([false, true])('圈选借用解码图=%s 在异步编码中保留画布、释放自有解码图，取消不启动 Worker', async borrowed => {
-        const controller = new AbortController();
-        const decoded = {naturalWidth: 100, naturalHeight: 100, src: 'borrowed-image'} as HTMLImageElement;
-        let complete!: BlobCallback;
-        canvas.toBlob.mockImplementationOnce((callback: BlobCallback) => {complete = callback;});
-        const operation = recognizeImage('encode-pending', 'en', controller.signal, {profile: 'area',
-            ...(borrowed ? {decodedImage: decoded} : {})});
-        const outcome = operation.then(result => ({result}), error => ({error}));
-        await vi.waitFor(() => expect(canvas.toBlob).toHaveBeenCalledOnce());
-        expect(canvas.toDataURL).not.toHaveBeenCalled();
-        expect(canvas).toMatchObject({width: 220, height: 220});
-        expect(recognize).not.toHaveBeenCalled();
-        if (borrowed) expect(decoded.src).toBe('borrowed-image'); else expect(sources[0].src).toBe('');
-        controller.abort(); complete(pngBlob);
-        expect(await outcome).toMatchObject({error: {name: 'AbortError'}});
-        await vi.waitFor(() => expect(canvas).toMatchObject({width: 0, height: 0}));
-        expect(recognize).not.toHaveBeenCalled();
-        expect(readers).toHaveLength(0);
-        expect(canvas).toMatchObject({width: 0, height: 0});
-        expect(decoded.src).toBe('borrowed-image');
-    });
-
-    it('圈选小图放大加边后映回坐标，与普通图片分开缓存且不重复识别', async () => {
-        await recognizeImage('same', 'en');
-        const lines = await recognizeImage('same', 'en', undefined, {profile: 'area'});
-        expect(context.drawImage).toHaveBeenCalledWith(sources[1], 10, 10, 200, 200);
-        expect(context.fillRect).toHaveBeenCalledWith(0, 0, 220, 220);
-        expect(context.fillStyle).toBe('#ffffff');
-        expect(lines).toEqual([{text: 'hello', bbox: {x0: 0, y0: 0, x1: 20, y1: 10}}]);
-        await expect(recognizeImage('same', 'en', undefined, {profile: 'area'})).resolves.toEqual(lines);
-        await expect(recognizeImage('same', 'en', undefined, {profile: 'image'})).resolves.toEqual([
-            {text: 'hello', bbox: {x0: 10, y0: 10, x1: 50, y1: 30}},
-        ]);
-        expect(recognize).toHaveBeenCalledTimes(2);
-        expect(canvas).toMatchObject({width: 0, height: 0});
-        expect(sources.every(source => source.src === '')).toBe(true);
-    });
-
-    it('圈选和小图片空结果重试一次且不缓存空结果，大图仍只识别一次', async () => {
-        recognize.mockResolvedValueOnce({data: {blocks: []}});
-        await expect(recognizeImage('area', 'en', undefined, {profile: 'area'})).resolves.toHaveLength(1);
-        expect(recognize).toHaveBeenNthCalledWith(1, ENCODED_PNG, 'eng', expect.any(AbortSignal), undefined, expect.any(Function));
-        expect(recognize).toHaveBeenNthCalledWith(2, ENCODED_PNG, 'eng', expect.any(AbortSignal), 6);
-        recognize.mockResolvedValue({data: {blocks: []}});
-        await expect(recognizeImage('blank', 'en', undefined, {profile: 'area'})).resolves.toEqual([]);
-        expect(recognize).toHaveBeenCalledTimes(4);
-        await recognizeImage('blank', 'en', undefined, {profile: 'area'});
-        expect(recognize).toHaveBeenCalledTimes(6);
-        await expect(recognizeImage('normal', 'en')).resolves.toEqual([]);
-        expect(recognize).toHaveBeenCalledTimes(8);
-        dimensions = {width: 1200, height: 800};
-        await expect(recognizeImage('large-empty', 'en')).resolves.toEqual([]);
-        expect(recognize).toHaveBeenCalledTimes(9);
-    });
-
-    it('圈选第二次识别取消或失败不写缓存，重试重新识别', async () => {
-        const controller = new AbortController();
-        recognize.mockResolvedValueOnce({data: {blocks: []}}).mockImplementationOnce(async () => {
-            controller.abort();
-            return blockResult();
+        mocks.loadMangaOcrAssets.mockImplementationOnce(async (_signal, report) => {
+            report(25);
+            report(100);
         });
-        await expect(recognizeImage('retry-area', 'en', controller.signal, {profile: 'area'}))
-            .rejects.toMatchObject({name: 'AbortError'});
-        recognize.mockResolvedValueOnce({data: {blocks: []}}).mockRejectedValueOnce(new Error('retry failed'));
-        await expect(recognizeImage('retry-area', 'en', undefined, {profile: 'area'})).rejects.toThrow('retry failed');
-        await expect(recognizeImage('retry-area', 'en', undefined, {profile: 'area'})).resolves.toHaveLength(1);
-        expect(recognize).toHaveBeenCalledTimes(5);
-    });
+        await downloadImageOcrLanguages(['eng', 'jpn'], undefined, onProgress);
+        expect(onProgress).toHaveBeenNthCalledWith(1, {loaded: 25_000, total: 100_000});
+        expect(onProgress).toHaveBeenNthCalledWith(2, {loaded: 100_000, total: 100_000});
 
-    it('解码无事件时按时失败并清理来源、监听器和计时器，可以随后重试', async () => {
-        vi.useFakeTimers();
-        const pending = recognizeImage('pending', 'en');
-        const rejection = expect(pending).rejects.toThrow('图片解码超时');
-        await vi.advanceTimersByTimeAsync(15_000);
-        await rejection;
-        expect(sources[0]).toMatchObject({src: '', onload: null, onerror: null});
-        expect(vi.getTimerCount()).toBe(0);
-        expect(recognize).not.toHaveBeenCalled();
-        vi.useRealTimers();
-        const retry = recognizeImage('pending', 'en');
-        sources[1].onload?.();
-        await expect(retry).resolves.toHaveLength(1);
-    });
-
-    it('解码完成与准备继续之间取消，释放解码源并不启动 OCR', async () => {
-        const controller = new AbortController();
-        const pending = recognizeImage('pending', 'en', controller.signal);
-        sources[0].onload?.();
-        controller.abort();
-        await expect(pending).rejects.toMatchObject({name: 'AbortError'});
-        expect(sources[0].src).toBe('');
-        expect(recognize).not.toHaveBeenCalled();
-    });
-
-    it('创建解码对象期间或编码完成时取消，不赋予来源或启动后续 OCR', async () => {
-        const constructing = new AbortController();
-        onImageCreated = () => constructing.abort();
-        await expect(recognizeImage('never-started', 'en', constructing.signal)).rejects.toMatchObject({name: 'AbortError'});
-        expect(sources[0]).toMatchObject({src: '', onload: null, onerror: null});
-        onImageCreated = undefined;
-        const encoding = new AbortController();
-        canvas.toBlob.mockImplementationOnce((callback: BlobCallback) => {encoding.abort(); callback(pngBlob);});
-        await expect(recognizeImage('encoded-abort', 'en', encoding.signal, {profile: 'area'}))
-            .rejects.toMatchObject({name: 'AbortError'});
-        expect(sources[1].src).toBe('');
-        expect(canvas).toMatchObject({width: 0, height: 0});
-        expect(recognize).not.toHaveBeenCalled();
-    });
-
-    it.each(['context', 'drawing', 'encoding'])('画布%s失败也释放画布像素与解码源', async stage => {
-        dimensions = {width: 8000, height: 1000};
-        if (stage === 'context') canvas.getContext.mockReturnValueOnce(null);
-        if (stage === 'drawing') context.drawImage.mockImplementationOnce(() => { throw new Error('draw failed'); });
-        if (stage === 'encoding') canvas.toBlob.mockImplementationOnce(() => {throw new Error('encode failed');});
-        await expect(recognizeImage('canvas-failure', 'en')).rejects.toThrow();
-        expect(canvas).toMatchObject({width: 0, height: 0});
-        expect(sources[0].src).toBe('');
-        expect(recognize).not.toHaveBeenCalled();
-        await expect(recognizeImage('canvas-failure', 'en')).resolves.toHaveLength(1);
-    });
-
-    it('预取消请求不读取缓存或解码，取消解码会移除图片监听器', async () => {
-        await recognizeImage('cached', 'en');
-        const controller = new AbortController();
-        controller.abort();
-        await expect(recognizeImage('cached', 'en', controller.signal)).rejects.toMatchObject({name: 'AbortError'});
-        expect(sources).toHaveLength(1);
-        const pendingController = new AbortController();
-        const pending = recognizeImage('pending', 'en', pendingController.signal);
-        pendingController.abort();
-        await expect(pending).rejects.toMatchObject({name: 'AbortError'});
-        expect(sources[1]).toMatchObject({src: '', onload: null, onerror: null});
-        expect(recognize).toHaveBeenCalledOnce();
-    });
-
-    it('识别取消后即使底层迟到成功也不写缓存', async () => {
-        const controller = new AbortController();
-        recognize.mockImplementationOnce(async () => {
-            controller.abort();
-            return blockResult();
+        // 无进度回调也能安全执行
+        mocks.loadMangaOcrAssets.mockImplementationOnce(async (_signal, report) => {
+            report(50);
         });
-        await expect(recognizeImage('cancelled', 'en', controller.signal)).rejects.toMatchObject({name: 'AbortError'});
-        await recognizeImage('cancelled', 'en');
-        expect(recognize).toHaveBeenCalledTimes(2);
+        await expect(downloadImageOcrLanguages(['chi_sim'])).resolves.toBeUndefined();
     });
 
-    it('解码失败、非法尺寸、Canvas 不可用和识别失败均可明确失败后重试', async () => {
-        await expect(recognizeImage('broken', 'en')).rejects.toThrow('图片数据无法解码');
-        expect(sources[0]).toMatchObject({src: '', onload: null, onerror: null});
-        dimensions = {width: 0, height: 0};
-        await expect(recognizeImage('invalid', 'en')).rejects.toThrow('图片尺寸无效');
-        dimensions = {width: 8000, height: 1000};
-        canvas.getContext.mockReturnValueOnce(null);
-        await expect(recognizeImage('no-canvas', 'en')).rejects.toThrow('浏览器不支持图片处理');
-        dimensions = {width: 100, height: 100};
-        recognize.mockRejectedValueOnce(new Error('engine failed'));
-        await expect(recognizeImage('retry', 'en')).rejects.toThrow('engine failed');
-        await expect(recognizeImage('retry', 'en')).resolves.toHaveLength(1);
-        expect(recognize).toHaveBeenCalledTimes(2);
+    it('removeImageOcrLanguages 清理历史 IndexedDB 缓存键并清空内存完成缓存', async () => {
+        await recognizeImage('cached-before-remove', 'ja');
+        expect(mocks.mangaRecognize).toHaveBeenCalledOnce();
+
+        await removeImageOcrLanguages(['jpn', 'eng']);
+        expect(mocks.removeOcrModelFiles).toHaveBeenCalledExactlyOnceWith(['jpn', 'jpn_vert', 'eng']);
+
+        await recognizeImage('cached-before-remove', 'ja');
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(2);
+    });
+
+    it('disposeImageOcrWorker 释放底层会话（吞掉释放异常）并清空内存缓存', async () => {
+        await recognizeImage('cached-before-dispose', 'en');
+        mocks.mangaDispose.mockRejectedValueOnce(new Error('already disposed'));
+        disposeImageOcrWorker();
+        await Promise.resolve();
+        expect(mocks.mangaDispose).toHaveBeenCalledOnce();
+
+        await recognizeImage('cached-before-dispose', 'en');
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(2);
+    });
+
+    it('显式选择韩语/俄语/阿拉伯语/希伯来语时在解码和推理前直接抛出明确引导错误', async () => {
+        for (const [lang, label] of [['ko', '韩语'], ['ru', '俄语'], ['ar', '阿拉伯语'], ['he', '希伯来语']] as const) {
+            await expect(recognizeImage('data:image/png;base64,img', lang))
+                .rejects.toThrow(`当前本地 PaddleOCR 暂不支持${label}文字识别，请切换为 AI 视觉识图翻译`);
+        }
+        expect(createdImages).toHaveLength(0);
+        expect(mocks.mangaRecognize).not.toHaveBeenCalled();
+    });
+
+    it('area 与 document 识别默认跳过图片检测与段落间距侧车，document 走高保真文档 profile 且单图显式关闭时保留侧车', async () => {
+        await recognizeImage('area-img', 'en', undefined, {profile: 'area'});
+        expect(mocks.mangaRecognize).toHaveBeenLastCalledWith(
+            'area-img', 'en', 120, 60, expect.any(AbortSignal), expect.any(Function), expect.anything(), 'image', {skipImageEvidence: true},
+        );
+        await recognizeImage('doc-img', 'en', undefined, {profile: 'document'});
+        expect(mocks.mangaRecognize).toHaveBeenLastCalledWith(
+            'doc-img', 'en', 120, 60, expect.any(AbortSignal), expect.any(Function), expect.anything(), 'document', {skipImageEvidence: true, documentLayout: 'auto'},
+        );
+        const {recognizeDocumentImage} = await import('@/src/features/image-translation/services/ocrRuntime');
+        await recognizeDocumentImage('doc-default-img', 'en');
+        expect(mocks.mangaRecognize).toHaveBeenLastCalledWith(
+            'doc-default-img', 'en', 120, 60, expect.any(AbortSignal), expect.any(Function), expect.anything(), 'document', {skipImageEvidence: true, documentLayout: 'auto'},
+        );
+        await recognizeDocumentImage('doc-sparse-img', 'en', undefined, {documentLayout: 'sparse'});
+        expect(mocks.mangaRecognize).toHaveBeenLastCalledWith(
+            'doc-sparse-img', 'en', 120, 60, expect.any(AbortSignal), expect.any(Function), expect.anything(), 'document', {skipImageEvidence: true, documentLayout: 'sparse'},
+        );
+        // 有 Canvas 2D 时，area 预处理将 2x+pad 图像交给识别器并把结果坐标映回原图
+        const fakeCanvas = {
+            width: 0, height: 0,
+            getContext: () => ({fillStyle: '', imageSmoothingEnabled: false, imageSmoothingQuality: '', fillRect: vi.fn(), drawImage: vi.fn()}),
+            toDataURL: () => 'data:image/png;base64,area-2x',
+        };
+        vi.stubGlobal('document', {createElement: () => fakeCanvas});
+        mocks.mangaRecognize.mockResolvedValueOnce([{text: 'hi', bbox: {x0: 30, y0: 20, x1: 110, y1: 50}}]);
+        const restoredArea = await recognizeImage('area-upscale', 'en', undefined, {profile: 'area'});
+        expect(mocks.mangaRecognize).toHaveBeenLastCalledWith(
+            'data:image/png;base64,area-2x', 'en', 260, 140, expect.any(AbortSignal), expect.any(Function), undefined, 'image', {skipImageEvidence: true},
+        );
+        expect(restoredArea).toEqual([{text: 'hi', bbox: {x0: 10, y0: 5, x1: 50, y1: 20}}]);
+        vi.stubGlobal('document', undefined);
+        await recognizeImage('area-with-evidence', 'en', undefined, {profile: 'area', skipImageEvidence: false});
+        expect(mocks.mangaRecognize.mock.calls.at(-1)).toHaveLength(8);
+    });
+
+    it('已知非 SVG 图片尺寸时跳过重复 DOM Image 解码，SVG 与非法 dimensions 仍安全校验', async () => {
+        const result = await recognizeImage('data:image/png;base64,known-size', 'en', undefined, {
+            profile: 'area',
+            dimensions: {width: 320, height: 180},
+        });
+        expect(result).toEqual([sampleLine()]);
+        expect(createdImages).toHaveLength(0);
+        expect(mocks.mangaRecognize).toHaveBeenLastCalledWith(
+            'data:image/png;base64,known-size',
+            'en',
+            320,
+            180,
+            expect.any(AbortSignal),
+            expect.any(Function),
+            undefined,
+            'image',
+            {skipImageEvidence: true},
+        );
+
+        // SVG 必须继续解码出 HTMLImageElement 供 Worker 栅格化，即使传入了 dimensions
+        await recognizeImage('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=', 'en', undefined, {
+            profile: 'area',
+            dimensions: {width: 120, height: 60},
+        });
+        expect(createdImages).toHaveLength(1);
+        expect(createdImages[0].src).toBe('');
+
+        // 非法 dimensions 直接报错且不触发解码或推理
+        const callCount = mocks.mangaRecognize.mock.calls.length;
+        for (const bad of [{width: 0, height: 10}, {width: 10, height: Number.NaN}]) {
+            await expect(recognizeImage('data:image/png;base64,bad-dim', 'en', undefined, {
+                profile: 'area',
+                dimensions: bad,
+            })).rejects.toThrow('图片尺寸无效');
+        }
+        expect(createdImages).toHaveLength(1);
+        expect(mocks.mangaRecognize).toHaveBeenCalledTimes(callCount);
     });
 });
 

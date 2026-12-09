@@ -1,29 +1,31 @@
 # Bilingual share cards
 
-Turn a sentence you love into a high-resolution image.
+Turn any selection excerpt and translation into a clean bilingual image locally, with zero extra API calls or uploads. Open **Selection card top-right → Create card**.
 
-<GuideVisual kind="share" en />
+<LiveDemo kind="share-card-live" en />
 
-## Make a card
+## Quick start
 
-1. Select text and translate it. Choose **Create card** in the selection result.
-2. Pick a style. Adjust the text in **Edit excerpt** and layout in **More settings**.
-3. Save a PNG or copy the image, then share it yourself.
+1. Select a passage on any webpage, open its selection card, and click **Create card**.
+2. Pick a visual theme. Click **Edit excerpt** to refine wording for this card only, or **More options** to change canvas size, font size, and bilingual order.
+3. Check the preview, then click **Copy image** or **Save image**.
 
-Images are generated locally, with no extra translation request or upload. The entry appears only inside selection results.
+## Styles & privacy
 
-<details class="guide-details">
-<summary>Styles, formats and copying</summary>
+| Option | Details |
+| --- | --- |
+| 8 visual themes | Coral, Sky, Prism, Pearl, Matcha, Linen, Sunset, Blueprint |
+| Canvas size | **Adaptive height** fits longer passages, while **Square** suits short quotes; switch back to adaptive if text overflows |
+| Source & credit | Starts with the site domain; rename to an author, hide it, or toggle the brand credit |
 
-The eight styles are Coral, Sky, Prism, Pearl, Matcha, Book, Sunset, and Blueprint. Choose an adaptive or square format, font size, language order, source, and FluentRead credit. Editing the excerpt does not change your webpage or translation. The source defaults to the domain.
+- **Generated locally**: Style preferences are saved, while excerpts and rendered images are never written to extension settings (rich text and math render as plain text).
+- **Copy image failed**: Click **Save image** instead and open the file from your browser's download list.
 
-The preview matches the exported image. Choose an adaptive format or shorten text that does not fit a square; text is not silently cropped. Appearance preferences are saved, but excerpt text and generated images are not. Formulas and rich content are rendered as text.
-
-Some pages cannot copy images to the clipboard; save the PNG instead. Status appears in the fixed bottom bar. A save confirmation means a download was started; check your browser downloads.
-
-</details>
-
-## Related guides
-
-- [Selection translation](/en/guide/deepseek-harness)
-- [Learning center](/en/guide/vocabulary-book)
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/deepseek-harness">Selection translation →</a>
+    <a href="/en/guide/vocabulary-book">Learning center →</a>
+    <a href="/en/guide/privacy">Privacy policy →</a>
+  </div>
+</div>

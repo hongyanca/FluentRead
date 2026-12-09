@@ -1,5 +1,5 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {huggingFaceDownloadOrigins, isModelCacheSource, modelDownloadSources, withModelDownload} from '@/src/platform/http/modelDownloads';
+import {createModelDownloadSessionMemory, huggingFaceDownloadOrigins, isModelCacheSource, modelDownloadSources, withModelDownload} from '@/src/platform/http/modelDownloads';
 import type {ModelDownloadStatus} from '@/src/core/download/progress';
 
 const url = 'https://huggingface.co/test/model/resolve/pinned/weights.onnx';
@@ -12,6 +12,52 @@ function deferred<T>() {
 }
 
 describe('model download source and stream boundaries', () => {
+    it('keeps cancellation bookkeeping bounded while reading many model chunks', async () => {
+        let remaining = 2048;
+        const body = new ReadableStream<Uint8Array>({
+            pull(stream) {
+                if (remaining-- > 0) stream.enqueue(new Uint8Array([7]));
+                else stream.close();
+            },
+        });
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(body)));
+        const nativeRace = Promise.race.bind(Promise), registrations = new WeakMap<object, number>();
+        let mostRegistrations = 0;
+        const race = vi.spyOn(Promise, 'race').mockImplementation(values => {
+            const inputs = Array.from(values);
+            if (inputs.length === 2 && inputs[1] instanceof Promise) {
+                const count = (registrations.get(inputs[1]) ?? 0) + 1;
+                registrations.set(inputs[1], count); mostRegistrations = Math.max(mostRegistrations, count);
+            }
+            return nativeRace(inputs);
+        });
+        try {
+            const bytes = new Uint8Array(await withModelDownload('https://example.com/model', response => response.arrayBuffer()));
+            expect(bytes).toEqual(new Uint8Array(2048).fill(7));
+            expect(mostRegistrations).toBeLessThanOrEqual(2);
+        } finally {
+            race.mockRestore();
+        }
+    });
+    it('does not commit a chunk when cancellation arrives as its read settles', async () => {
+        const caller = new AbortController(), progress: number[] = [];
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(new Uint8Array([7]))));
+        const nativeRace = Promise.race.bind(Promise);
+        let calls = 0;
+        const race = vi.spyOn(Promise, 'race').mockImplementation(values => {
+            const result = nativeRace(values);
+            if (++calls === 3) return result.then(value => {caller.abort(); return value;});
+            return result;
+        });
+        try {
+            await expect(withModelDownload('https://example.com/model', item => item.arrayBuffer(), {
+                signal: caller.signal, onProgress: loaded => progress.push(loaded),
+            })).rejects.toMatchObject({name: 'AbortError'});
+            expect(progress).toEqual([0]);
+        } finally {
+            race.mockRestore();
+        }
+    });
     it('retains exact historical cached provenance while never downloading from its retired origin', () => {
         const pinned = `${url}?download=true`, legacy = pinned.replace('huggingface.co', 'hf-mirror.net');
         expect(isModelCacheSource(pinned, pinned)).toBe(true);
@@ -280,5 +326,52 @@ describe('model download source and stream boundaries', () => {
         expect(reader.releaseLock).toHaveBeenCalled();
         const result=await withModelDownload('https://example.com/model',async response=>{await response.body!.cancel();return 'cancelled';});
         expect(result).toBe('cancelled');expect(cancel).toHaveBeenCalled();
+    });
+    it('strips Content-Encoding/Content-Length on decompressed streams plus Vary:* and Set-Cookie before caching', async () => {
+        const fetched = vi.fn(async () => new Response('{"ok":true}', {
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Encoding': 'gzip',
+                'Content-Length': '9',
+                'Set-Cookie': 'sid=123',
+                'Vary': '*',
+            },
+        }));
+        vi.stubGlobal('fetch', fetched);
+        const captured = await withModelDownload('https://example.com/config.json', async response => ({
+            text: await response.text(),
+            contentType: response.headers.get('Content-Type'),
+            contentEncoding: response.headers.get('Content-Encoding'),
+            contentLength: response.headers.get('Content-Length'),
+            setCookie: response.headers.get('Set-Cookie'),
+            vary: response.headers.get('Vary'),
+        }));
+        expect(captured).toEqual({
+            text: '{"ok":true}',
+            contentType: 'application/json',
+            contentEncoding: null,
+            contentLength: null,
+            setCookie: null,
+            vary: null,
+        });
+    });
+    it('remembers failed and working origins within a multi-file sessionMemory without mutating global order', async () => {
+        vi.stubGlobal('navigator', {language: 'zh-CN'});
+        const memory = createModelDownloadSessionMemory();
+        const whisperFile = (file: string) => `https://modelscope.cn/models/onnx-community/whisper-small/resolve/master/${file}`;
+        const fetcher = vi.fn()
+            .mockRejectedValueOnce(new Error('modelscope stalled'))
+            .mockResolvedValueOnce(new Response('file1'))
+            .mockResolvedValueOnce(new Response('file2'));
+        vi.stubGlobal('fetch', fetcher);
+        await expect(withModelDownload(whisperFile('config.json'), r => r.text(), {sessionMemory: memory})).resolves.toBe('file1');
+        await expect(withModelDownload(whisperFile('tokenizer.json'), r => r.text(), {sessionMemory: memory})).resolves.toBe('file2');
+        expect(fetcher.mock.calls.map(([target]) => target)).toEqual([
+            'https://modelscope.cn/models/onnx-community/whisper-small/resolve/master/config.json',
+            'https://hf-mirror.com/onnx-community/whisper-small/resolve/main/config.json',
+            'https://hf-mirror.com/onnx-community/whisper-small/resolve/main/tokenizer.json',
+        ]);
+        // 全局排序未受污染。
+        expect(modelDownloadSources(whisperFile('config.json'))[0]).toBe(whisperFile('config.json'));
     });
 });

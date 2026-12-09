@@ -71,6 +71,7 @@ describe('hotkey parsing', () => {
         });
         expect(parseHotkey('F4')).toMatchObject({isValid: true, key: 'f4'});
         expect(parseHotkey('/')).toMatchObject({isValid: true, key: '/'});
+        expect(parseHotkey('Ctrl++')).toMatchObject({isValid: true, modifiers: ['ctrl'], key: '+'});
     });
 
     it('以稳定格式保留多个 Ctrl 方案，并统一别名与修饰键顺序', () => {
@@ -87,9 +88,62 @@ describe('hotkey parsing', () => {
         expect(canonicalizeHotkey('Cmd+Y')).toBe('');
         expect(canonicalizeHotkey('y')).toBe('');
     });
+
+    it('按平台隔离缓存并在超过容量上限时安全清空重建', () => {
+        for (let index = 0; index < 140; index += 1) {
+            const parsed = parseHotkey(`Ctrl+Alt+unknown_${index}`);
+            expect(parsed.isValid).toBe(false);
+        }
+        const first = parseHotkey('Ctrl+Alt+T');
+        first.modifiers.push('mutated');
+        const second = parseHotkey('Ctrl+Alt+T');
+        expect(second.modifiers).toEqual(['ctrl', 'alt']);
+    });
 });
 
 describe('hotkey matching', () => {
+    it.each([undefined, null, 7, false, {}])('键值缺失或类型异常（%j）时安全回退有效 code，并拒绝无按键的误触发', (value) => {
+        const event = keyboardEvent({key: value as string, code: 'KeyT', ctrlKey: true});
+        expect(normalizeHotkeyEventKey(event)).toBe('t');
+        expect(matchesConfiguredHotkey(event, 'Ctrl+T')).toBe(true);
+        expect(matchesConfiguredHotkey(event, 'Ctrl+Y')).toBe(false);
+        expect(matchesModifierOnlyHotkey(event, 'Control')).toBe(false);
+
+        const pressed = new Set<string>(['y']);
+        const keyByCode = new Map<string, string>([['KeyY', 'y']]);
+        addPressedHotkeyEventKey(event, pressed, keyByCode);
+        expect([...pressed]).toEqual(['y', 't']);
+        deletePressedHotkeyEventKey(event, pressed, keyByCode);
+        expect([...pressed]).toEqual(['y']);
+        expect([...keyByCode]).toEqual([['KeyY', 'y']]);
+
+        const withoutCode = {...event, code: ''};
+        expect(normalizeHotkeyEventKey(withoutCode)).toBe('');
+        expect(matchesConfiguredHotkey(withoutCode, 'Ctrl+T')).toBe(false);
+        addPressedHotkeyEventKey(withoutCode, pressed, keyByCode);
+        deletePressedHotkeyEventKey(withoutCode, pressed, keyByCode);
+        expect([...pressed]).toEqual(['y']);
+        expect([...keyByCode]).toEqual([['KeyY', 'y']]);
+    });
+
+    it.each([undefined, null, 7, false, {}])('code 缺失或类型异常（%j）时保留逻辑键，且不污染按住键索引', (value) => {
+        const event = keyboardEvent({key: 't', code: value as string, ctrlKey: true});
+        expect(normalizeHotkeyEventKey(event)).toBe('t');
+        expect(matchesConfiguredHotkey(event, 'Ctrl+T')).toBe(true);
+
+        const pressed = new Set<string>();
+        const keyByCode = new Map<string, string>();
+        addPressedHotkeyEventKey(event, pressed, keyByCode);
+        expect([...pressed]).toEqual(['t']);
+        expect([...keyByCode]).toEqual([]);
+        deletePressedHotkeyEventKey(event, pressed, keyByCode);
+        expect([...pressed]).toEqual([]);
+
+        const withoutKey = {...event, key: undefined as unknown as string};
+        expect(normalizeHotkeyEventKey(withoutKey)).toBe('');
+        expect(matchesConfiguredHotkey(withoutKey, 'Ctrl+T')).toBe(false);
+    });
+
     it('按住组合按物理 code 移除按下时的逻辑键，并忽略修饰键与不可配置按键', () => {
         const pressed = new Set<string>();
         const keyByCode = new Map<string, string>();
@@ -124,10 +178,15 @@ describe('hotkey matching', () => {
         expect(normalizeHotkeyEventKey(keyboardEvent({key: '§', code: ''}))).toBe('§');
         expect(normalizeHotkeyEventKey(keyboardEvent({key: 'Unidentified', code: 'KeyY'}))).toBe('y');
         expect(normalizeHotkeyEventKey(keyboardEvent({key: 'Dead', code: 'Digit2'}))).toBe('2');
+        expect(normalizeHotkeyEventKey(keyboardEvent({key: 'Process', code: 'KeyM'}))).toBe('m');
+        expect(normalizeHotkeyEventKey(keyboardEvent({key: 'Process', code: ''}))).toBe('process');
         expect(normalizeHotkeyEventKey(keyboardEvent({key: 'Unidentified', code: 'F9'}))).toBe('f9');
         expect(normalizeHotkeyEventKey(keyboardEvent({key: 'Unidentified', code: 'ArrowDown'}))).toBe('arrowdown');
         expect(normalizeHotkeyEventKey(keyboardEvent({key: 'Unidentified', code: ''}))).toBe('unidentified');
         expect(normalizeHotkeyEventKey(keyboardEvent({key: ' ', code: 'Space'}))).toBe('space');
+        expect(normalizeHotkeyEventKey(keyboardEvent({key: 'Control', code: 'ControlLeft'}))).toBe('ctrl');
+        expect(normalizeHotkeyEventKey(keyboardEvent({key: 'Alt', code: 'AltLeft'}))).toBe('alt');
+        expect(normalizeHotkeyEventKey(keyboardEvent({key: 'Meta', code: 'MetaLeft'}))).toBe('meta');
         expect(matchesConfiguredHotkey(
             keyboardEvent({key: 'y', code: 'KeyT', ctrlKey: true}), 'Ctrl+Y',
         )).toBe(true);
@@ -142,11 +201,35 @@ describe('hotkey matching', () => {
         )).toBe(true);
     });
 
-    it('无效解析结果和修饰键不完全匹配时不命中', () => {
+    it('无效解析结果和修饰键不完全匹配时不命中，且拦截欧洲键盘 AltGr 误触发与放行 IME Process 回退', () => {
         const parsed = parseHotkey('Ctrl+T');
         expect(matchesHotkey(keyboardEvent({ctrlKey: true}), {...parsed, isValid: false})).toBe(false);
+        expect(matchesHotkey(keyboardEvent({ctrlKey: true}), {...parsed, modifiers: ['hyper']})).toBe(false);
+        expect(matchesHotkey(keyboardEvent({ctrlKey: true}), {...parsed, modifiers: ['toString']})).toBe(false);
         expect(matchesHotkey(keyboardEvent({ctrlKey: true, shiftKey: true}), parsed)).toBe(false);
         expect(matchesHotkey(keyboardEvent({altKey: true}), parsed)).toBe(false);
+
+        const ctrlAltM = parseHotkey('Ctrl+Alt+M');
+        expect(matchesHotkey(keyboardEvent({key: 'm', code: 'KeyM', ctrlKey: true, altKey: true}), ctrlAltM)).toBe(true);
+        expect(matchesHotkey(keyboardEvent({
+            key: 'm',
+            code: 'KeyM',
+            ctrlKey: true,
+            altKey: true,
+            getModifierState: () => false,
+        }), ctrlAltM)).toBe(true);
+        expect(matchesHotkey(keyboardEvent({
+            key: 'µ',
+            code: 'KeyM',
+            ctrlKey: true,
+            altKey: true,
+            getModifierState: (state: string) => state === 'AltGraph',
+        }), ctrlAltM)).toBe(false);
+        expect(matchesHotkey(keyboardEvent({
+            key: 'Process',
+            code: 'KeyM',
+            altKey: true,
+        }), parseHotkey('Alt+M'))).toBe(true);
     });
 
     it('匹配特殊键、字母数字、功能键和符号键', () => {
@@ -205,5 +288,6 @@ describe('hotkey conflict validation', () => {
             conflictDescription: '与系统快捷键冲突: 重新打开关闭的标签页',
         });
         expect(validateHotkeyConflicts(parseHotkey('Ctrl+Alt+T'))).toEqual({hasConflict: false});
+        expect(validateHotkeyConflicts(parseHotkey('Ctrl+Alt+K'))).toEqual({hasConflict: false});
     });
 });

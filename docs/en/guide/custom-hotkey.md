@@ -1,59 +1,61 @@
-# Shortcuts and triggers
+# Shortcuts & triggers
 
-Keyboard shortcuts and mouse actions can trigger webpage, selection, and hover translation directly.
+Open the Command Palette, translate pages, hover paragraphs, or crop screen areas without leaving the keyboard. Customize bindings under **Settings → Translation & Interaction**, **Settings → Basics → General settings**, or each popup card (<kbd>Alt</kbd> maps to <kbd>Option</kbd> on macOS).
 
-| Action | Default |
+<LiveDemo kind="hotkey-live" en />
+
+## Customize keys {#where-to-change-them}
+
+- **Command Palette**: Default <kbd>Alt</kbd> + <kbd>K</kbd> (<kbd>Option</kbd> + <kbd>K</kbd> on Mac, on by default). Manage under **Settings → Basics → General settings → Command palette** to search and trigger actions from anywhere.
+- **Page, hover & section**: Record new combos under **Settings → Translation & Interaction → Web translation** or the matching popup card; conflicts are flagged automatically. Defaults: full page <kbd>Alt</kbd> + <kbd>T</kbd> (on), hover <kbd>Control</kbd> (on), section <kbd>Alt</kbd> + <kbd>R</kbd> (off), Smart Highlighting <kbd>Alt</kbd> + <kbd>H</kbd> (off), paragraph copy <kbd>Alt</kbd> + <kbd>C</kbd> (off).
+- **Selection, writing, crop & captions**: Customize under **Settings → Translation & Interaction** in **Selection translation**, **Input & Writing** (writing assistant <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>W</kbd>), **Image & Manga → Area translation** (<kbd>Shift</kbd> + <kbd>Z</kbd>, on by default), and **Video Subtitles** (<kbd>Alt</kbd> + <kbd>M</kbd> mode switch, off by default).
+- **Standalone window**: Assign a global shortcut for FluentRead on your browser's extension shortcuts page.
+
+::: tip Never interrupts typing
+Translation shortcuts automatically yield inside text fields, editors, and active IME composition so typing stays smooth.
+:::
+
+## Shortcut map
+
+Switch between Windows / Linux and macOS layouts below:
+
+<DocDiagram kind="shortcuts-board" en />
+
+## Profiles & triggers
+
+### Two-point selection {#two-point-selection}
+
+Enable under **Settings → Translation & Interaction → Selection translation → Trigger & display**:
+
+1. Press <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> (<kbd>Option</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> on Mac) to start two-point selection.
+2. Click the start of a passage and then the end—no dragging needed across long or multi-column text. Press <kbd>Esc</kbd> to cancel.
+
+### Extra profiles {#section-translation-and-extra-profiles}
+
+Hover, full-page, and section translation each support up to 8 extra profiles with their own shortcut, provider, model, target language, and display mode. For example, bind <kbd>Alt</kbd> + <kbd>1</kbd> to **Free translation combo** for fast bilingual reading and <kbd>Alt</kbd> + <kbd>2</kbd> to an AI model for deep study. Unspecified fields inherit your default webpage provider; clearing a profile's model reverts to that provider's default model.
+
+### Copy & trigger styles
+
+- **Paragraph copy (off by default)**: Hover any paragraph and press <kbd>Alt</kbd> + <kbd>C</kbd> (<kbd>Option</kbd> + <kbd>C</kbd> on Mac) to copy it without affecting native <kbd>Ctrl</kbd> + <kbd>C</kbd>. Enable and choose the output format under **Settings → Translation & Interaction → Web translation → Reading assistance**:
+
+| Copy mode | Copied content |
 | --- | --- |
-| Translate a paragraph | Hover over it and press **Control** |
-| Translate page / restore original | **Alt + T**; Alt is usually labeled Option on a Mac |
-| Capture an area | Press **Shift+Z** (configurable), then drag |
-| Copy the paragraph under the mouse | Point at it and press **Alt+C** (Option+C on a Mac) |
-| Translate one section of a page | Click **Section** in the extension menu, or turn on the **Alt+R** shortcut (Option+R on a Mac) |
-| Translate a selection | Enable selection translation, select text, and click the nearby icon |
+| Follow page display (default) | Copies bilingual or translation-only when translated; copies original if untranslated |
+| Original / Translation / Both | Always copies the selected format |
 
-<GuideVisual kind="shortcuts" en />
+- **Selection trigger styles**: Under **Settings → Translation & Interaction → Selection translation → Trigger & display**, pick Icon (default), Small dot, Direct popup, Hover icon, Shortcut only, or Context menu only.
 
-## Change a trigger
+## Troubleshooting {#not-working-or-conflicting}
 
-Open hover, selection, or the relevant feature settings in FluentRead. Choose a trigger or use its custom-shortcut field.
+1. Confirm the feature toggle is on and you are on a regular webpage (browser internal pages and web stores block extension scripts).
+2. Make sure focus is outside a text field, editor, or active IME composition.
+3. Rebind to another combo if it collides with your OS, input method, or site shortcuts.
 
-Custom page, hover, and selection shortcuts are saved when you confirm. Canceling or leaving that settings section closes the dialog and keeps the previous trigger. You can record a selection shortcut on your first visit. If an enabled extra translation profile uses the same combination, choose another before confirming.
-
-The area shortcut lives in area translation settings, where you can pick a preset or record your own combination. See [area translation](/en/guide/area-translation).
-
-Paragraph copy lives in **Settings → Translation → Paragraph copy**, where you can change the shortcut and choose what lands on the clipboard:
-
-- **Match what is shown** (default): a translated paragraph is copied the way it is displayed, and untranslated text is copied as the original.
-- **Original text**: always copies the page text.
-- **Translation**: always copies the translation, and falls back to the original text with a notice when the paragraph is not translated yet.
-- **Original and translation**: copies both blocks, ordered by your translated-text position setting.
-
-A notice tells you what was copied and how many characters. The shortcut stays inactive in input fields and editable areas, and **Ctrl+C** keeps copying the selected text.
-
-The section translation shortcut is off by default. Turn it on in **Settings → Translation → Section translation**, where you can pick a preset or record your own combination. Move the pointer to preview a section, then click to lock the selection. Press **↑/↓** to adjust the range and **Enter** to confirm translation or restoration, either during the preview or after locking. Press **Esc**, right-click, or press the shortcut again to exit. See [section translation](/en/guide/features#section-translation).
-
-Selection translation can show an icon or a small dot, open directly, wait for a key, or use **Context menu only**. The context-menu-only mode shows no selection icon or dot and claims no selection shortcut. Select text, then choose **Translate selected text** in the context menu. Keep both the context menu and its selection entry enabled in **Settings → Context menu**. The reading card controls its own selection hint.
-
-The browser’s extension shortcut page controls the extension commands listed by the browser. Paragraph and selection triggers are configured inside FluentRead.
-
-<details class="guide-details">
-<summary>A shortcut does nothing</summary>
-
-## A shortcut does nothing
-
-Check that translation works through the menu first. Avoid keys already used by the browser, input method, or website. Some shortcuts intentionally do not run in input fields.
-
-Custom combinations match the character your keyboard layout produced when you recorded them, including Dvorak or AZERTY layouts. When Option on a Mac turns a key into a special symbol, the physical key is matched instead.
-
-Try a regular webpage; browser internal pages and extension stores generally cannot be translated.
-
-</details>
-
-## Section shortcut profiles
-
-In **Settings → Translation → Section translation**, add independent section shortcuts with their own service, model, target language, and display mode. A shortcut opens the section picker: hover to preview, then click to lock the selection. Once locked, use **Expand selection**, **Shrink selection** or **Reselect**, then click **Translate selected section** to confirm. You can also adjust the range with **↑/↓** and press **Enter** during the preview or after locking to translate only the selected section. Selecting a translated section with the same profile requires **Restore original** or **Enter** to confirm restoration; confirming with another profile translates it with the new settings. Press **Esc**, right-click, press the same shortcut, or use the toolbar’s close button to exit. Independent profiles work even when the primary section shortcut is off.
-
-## Related guides
-
-- [All guides](/en/docs/)
-- [Troubleshooting](/en/guide/faq)
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/hover-translation">Hover paragraph translation →</a>
+    <a href="/en/guide/webpage-translation">Page &amp; section translation →</a>
+    <a href="/en/guide/deepseek-harness">Selection translation →</a>
+  </div>
+</div>

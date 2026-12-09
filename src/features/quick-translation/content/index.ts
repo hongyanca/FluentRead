@@ -1,7 +1,7 @@
 /**
  * @file src/features/quick-translation/content/index.ts
  * 文件职责：识别额外快捷翻译方案的可信键鼠手势，并把命中的完整方案转交给注入的悬停、全文或局部容器选择执行器。
- * 主要内容：监听 capture 阶段的 keydown/keyup，维护单次悬停手势与最后鼠标坐标，并处理划词优先、额外按键和生命周期清理。
+ * 主要内容：监听 capture 阶段的 keydown/keyup，冻结单次悬停方案并在执行前复验，按绘制帧合并可信鼠标坐标；处理划词优先、额外按键以及路由切换、页面隐藏、失焦和指针离开时的生命周期清理。
  * 模块边界：本模块不读取配置 store、不解析服务模型、不发起翻译；配置快照、站点资格和翻译执行器都由 content composition root 注入。
  */
 import type {QuickTranslationProfile} from '@/src/core/config/quickTranslation';
@@ -43,6 +43,7 @@ export interface QuickTranslationContentDependencies {
 
 interface ActiveHoverGesture {
     profile: QuickTranslationProfile;
+    keys: ReadonlySet<string>;
     moved: boolean;
     conflictsWithSelectionShortcut: boolean;
 }
@@ -86,10 +87,13 @@ function removeReleasedKey(
 
 function pressedKeysExactlyMatchHotkey(pressedKeys: ReadonlySet<string>, hotkey: string): boolean {
     const parsed = parseHotkey(hotkey);
-    if (!parsed.isValid) return false;
-    const expectedKeys = new Set([...parsed.modifiers, parsed.key]);
-    return expectedKeys.size === pressedKeys.size
-        && [...expectedKeys].every((key) => pressedKeys.has(key));
+    if (!parsed.isValid || pressedKeys.size !== parsed.modifiers.length + 1 || !pressedKeys.has(parsed.key)) {
+        return false;
+    }
+    for (const modifier of parsed.modifiers) {
+        if (!pressedKeys.has(modifier)) return false;
+    }
+    return true;
 }
 
 function configuredSelectionModifier(
@@ -108,15 +112,46 @@ function configuredSelectionPrimaryKey(
     return parsed.isValid ? parsed.key : '';
 }
 
-function enabledProfiles(config: QuickTranslationContentConfig): readonly QuickTranslationProfile[] {
-    return config.quickTranslationProfiles.filter((profile) => profile.enabled && Boolean(profile.hotkey));
+function sameGlossaryIds(
+    left: QuickTranslationProfile['glossaryIds'],
+    right: QuickTranslationProfile['glossaryIds'],
+): boolean {
+    if (left === right) return true;
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+        if (left[index] !== right[index]) return false;
+    }
+    return true;
 }
 
-function releasedKeyBelongsToHotkey(releasedKey: string, hotkey: string): boolean {
-    const parsed = parseHotkey(hotkey);
-    if (!parsed.isValid) return false;
+function isSameProfileSnapshot(current: QuickTranslationProfile, frozen: QuickTranslationProfile): boolean {
+    return current.id === frozen.id
+        && current.enabled === frozen.enabled
+        && current.action === frozen.action
+        && current.hotkey === frozen.hotkey
+        && current.service === frozen.service
+        && current.model === frozen.model
+        && current.targetLanguage === frozen.targetLanguage
+        && current.displayMode === frozen.displayMode
+        && current.fullPageMode === frozen.fullPageMode
+        && sameGlossaryIds(current.glossaryIds, frozen.glossaryIds);
+}
 
-    return [...parsed.modifiers, parsed.key].includes(releasedKey);
+function hasEnabledProfiles(config: QuickTranslationContentConfig): boolean {
+    for (const profile of config.quickTranslationProfiles) {
+        if (profile.enabled && Boolean(profile.hotkey)) return true;
+    }
+    return false;
+}
+
+function findMatchingProfile(
+    config: QuickTranslationContentConfig,
+    predicate: (profile: QuickTranslationProfile) => boolean,
+): QuickTranslationProfile | undefined {
+    for (const profile of config.quickTranslationProfiles) {
+        if (profile.enabled && Boolean(profile.hotkey) && predicate(profile)) return profile;
+    }
+    return undefined;
 }
 
 function claimKeyboardEvent(event: KeyboardEvent): void {
@@ -138,17 +173,61 @@ export function mountQuickTranslationContentFeature(
     let selectionShortcutReserved = false;
     let mouseX = 0;
     let mouseY = 0;
+    // 键盘不会携带坐标，首次触发必须等待可信指针样本，而不能命中默认 (0,0)。
+    let pointerPositionKnown = false;
     const pressedKeys = new Set<string>();
     const pressedKeyByCode = new Map<string, string>();
+    let hoverFrame: number | undefined;
+    let hoverPointDirty = false;
+    let hoverFrameGeneration = 0;
+    let lastHoverX: number | undefined;
+    let lastHoverY: number | undefined;
+    const cancelHoverFrame = () => {
+        if (hoverFrame !== undefined) deps.window.cancelAnimationFrame(hoverFrame);
+        hoverFrame = undefined;
+        hoverPointDirty = false;
+        hoverFrameGeneration += 1;
+    };
 
     const isAvailable = () => deps.config.on !== false && !deps.isSiteDisabled();
     const clearActiveHover = (cancelPending: boolean) => {
+        cancelHoverFrame();
+        lastHoverX = lastHoverY = undefined;
         activeHover = null;
         if (cancelPending) deps.cancelPendingHoverTranslation();
     };
 
+    const hoverIsCurrent = (gesture: ActiveHoverGesture): boolean => {
+        const current = deps.config.quickTranslationProfiles.find(profile => profile.id === gesture.profile.id);
+        return Boolean(current && current.enabled && deps.isProfileAvailable(current)
+            && isSameProfileSnapshot(current, gesture.profile));
+    };
+    const dispatchContinuousHover = (gesture: ActiveHoverGesture) => {
+        if (!isAvailable() || !hoverIsCurrent(gesture)
+            || (gesture.conflictsWithSelectionShortcut && deps.hasActiveSelectionTranslationCandidate())) {
+            clearActiveHover(true);
+            return;
+        }
+        hoverPointDirty = false;
+        lastHoverX = mouseX;
+        lastHoverY = mouseY;
+        const generation = hoverFrameGeneration;
+        void deps.runHover(gesture.profile, mouseX, mouseY,
+            {delayMs: deps.config.mouseHoverTranslationDelay, continuous: true});
+        if (generation !== hoverFrameGeneration) return;
+        hoverFrame = deps.window.requestAnimationFrame(() => {
+            if (generation !== hoverFrameGeneration) return;
+            hoverFrame = undefined;
+            if (hoverPointDirty) dispatchContinuousHover(gesture);
+        });
+    };
+
     const onKeydown = (event: KeyboardEvent) => {
         if (signal.aborted || !event.isTrusted) return;
+        if (event.isComposing || event.keyCode === 229) {
+            cancelGestureAndPressedKeys();
+            return;
+        }
         if (suppressedSelectionPrefixGesture) {
             deps.resetLegacyKeyboardGestures();
             claimKeyboardEvent(event);
@@ -164,7 +243,7 @@ export function mountQuickTranslationContentFeature(
             return;
         }
         if (event.repeat) return;
-        if (!isAvailable()) {
+        if (!isAvailable() || !hasEnabledProfiles(deps.config)) {
             pressedKeys.clear();
             pressedKeyByCode.clear();
             selectionShortcutReserved = false;
@@ -175,11 +254,11 @@ export function mountQuickTranslationContentFeature(
         const reservedByCurrentEvent = deps.shouldReserveSelectionShortcut(event);
         if (reservedByCurrentEvent) selectionShortcutReserved = true;
 
-        const profile = enabledProfiles(deps.config).find((candidate) => deps.isProfileAvailable(candidate)
+        const profile = findMatchingProfile(deps.config, (candidate) => deps.isProfileAvailable(candidate)
             && (
             pressedKeysExactlyMatchHotkey(pressedKeys, candidate.hotkey)
             && matchesConfiguredHotkey(event, candidate.hotkey)
-            && (candidate.action !== 'section' || !deps.isEditing(event))
+            && ((candidate.action !== 'section' && candidate.action !== 'hover') || !deps.isEditing(event))
         ));
         if (!profile) return;
 
@@ -217,7 +296,8 @@ export function mountQuickTranslationContentFeature(
         }
 
         activeHover = {
-            profile,
+            profile: {...profile, ...(Array.isArray(profile.glossaryIds) ? {glossaryIds: [...profile.glossaryIds]} : {})},
+            keys: new Set(pressedKeys),
             moved: false,
             conflictsWithSelectionShortcut: matchesConfiguredHotkey(
                 event,
@@ -229,6 +309,11 @@ export function mountQuickTranslationContentFeature(
 
     const onKeyup = (event: KeyboardEvent) => {
         if (signal.aborted || !event.isTrusted) return;
+        if (event.isComposing || event.keyCode === 229) {
+            cancelGestureAndPressedKeys();
+            return;
+        }
+        if (!claimedHotkey && !suppressedSelectionPrefixGesture && !selectionShortcutReserved && pressedKeys.size === 0) return;
         const releasedKey = removeReleasedKey(event, pressedKeys, pressedKeyByCode);
         if (suppressedSelectionPrefixGesture) {
             const selectionModifier = configuredSelectionModifier(
@@ -263,14 +348,17 @@ export function mountQuickTranslationContentFeature(
             }
             return;
         }
-        if (activeHover && releasedKeyBelongsToHotkey(releasedKey, activeHover.profile.hotkey)) {
+        if (activeHover && !hoverIsCurrent(activeHover)) clearActiveHover(true);
+        if (activeHover && activeHover.keys.has(releasedKey)) {
             const gesture = activeHover;
-            activeHover = null;
+            // 松键时提交本帧尚未采样的末点，并留下已派发的候选停留计时。
+            if (gesture.moved && hoverPointDirty) dispatchContinuousHover(gesture);
+            clearActiveHover(false);
             if (!gesture.moved) {
                 if (gesture.conflictsWithSelectionShortcut
                     && deps.hasActiveSelectionTranslationCandidate()) {
                     deps.cancelPendingHoverTranslation();
-                } else {
+                } else if (pointerPositionKnown) {
                     void deps.runHover(gesture.profile, mouseX, mouseY);
                 }
             }
@@ -285,8 +373,9 @@ export function mountQuickTranslationContentFeature(
         if (signal.aborted || !event.isTrusted) return;
         mouseX = event.clientX;
         mouseY = event.clientY;
+        pointerPositionKnown = true;
         if (!activeHover) return;
-        if (!isAvailable()) {
+        if (!isAvailable() || !hoverIsCurrent(activeHover)) {
             clearActiveHover(true);
             return;
         }
@@ -297,12 +386,8 @@ export function mountQuickTranslationContentFeature(
         }
 
         activeHover.moved = true;
-        void deps.runHover(
-            activeHover.profile,
-            mouseX,
-            mouseY,
-            {delayMs: deps.config.mouseHoverTranslationDelay, continuous: true},
-        );
+        hoverPointDirty = mouseX !== lastHoverX || mouseY !== lastHoverY;
+        if (hoverPointDirty && hoverFrame === undefined) dispatchContinuousHover(activeHover);
     };
 
     const cancelGesture = () => clearActiveHover(true);
@@ -329,11 +414,30 @@ export function mountQuickTranslationContentFeature(
     };
     const onBlur = () => {
         if (signal.aborted) return;
+        pointerPositionKnown = false;
         cancelGestureAndPressedKeys();
+    };
+    const onRouteChange = () => {
+        if (signal.aborted) return;
+        pointerPositionKnown = false;
+        cancelGestureAndPressedKeys();
+    };
+    const onVisibilitychange = () => {if (deps.document.visibilityState === 'hidden') onRouteChange();};
+    const onMouseout = (event: MouseEvent) => {if (event.isTrusted && event.relatedTarget === null) onRouteChange();};
+    const onMouseover = (event: MouseEvent) => {
+        if (signal.aborted || !event.isTrusted) return;
+        mouseX = event.clientX;
+        mouseY = event.clientY;
+        pointerPositionKnown = true;
     };
     const onPointerdown = (event: PointerEvent) => {
         if (signal.aborted || !event.isTrusted) return;
         cancelGesture();
+    };
+
+    const onCompositionstart = () => {
+        if (signal.aborted) return;
+        cancelGestureAndPressedKeys();
     };
 
     if (signal.aborted) {
@@ -344,8 +448,13 @@ export function mountQuickTranslationContentFeature(
     deps.window.addEventListener('keydown', onKeydown, {capture: true, signal});
     deps.window.addEventListener('keyup', onKeyup, {capture: true, signal});
     deps.window.addEventListener('blur', onBlur, {signal});
-    deps.document.addEventListener('mousemove', onMousemove, {signal});
+    deps.document.addEventListener('compositionstart', onCompositionstart, {capture: true, signal});
+    deps.document.addEventListener('mousemove', onMousemove, {passive: true, signal});
     deps.document.addEventListener('selectionchange', onSelectionchange, {signal});
     deps.document.addEventListener('pointerdown', onPointerdown, {capture: true, signal});
+    deps.document.addEventListener('fluentread-route-change', onRouteChange, {signal});
+    deps.document.addEventListener('visibilitychange', onVisibilitychange, {signal});
+    deps.document.addEventListener('mouseout', onMouseout, {signal});
+    deps.document.addEventListener('mouseover', onMouseover, {signal});
     signal.addEventListener('abort', cancelGestureAndPressedKeys, {once: true});
 }

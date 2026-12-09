@@ -1,79 +1,59 @@
 # 快速开始
 
-本页介绍流畅阅读的安装方法和基本用法。
+3 分钟装好流畅阅读，直接在原网页上双语对照阅读。日常开关在**工具栏弹窗**完成，全局服务与规则在**设置中心**管理。
 
-## 安装
+## 安装扩展 {#安装}
 
-通过当前浏览器的官方扩展商店安装流畅阅读。
+按你的浏览器前往官方商店安装：
 
 <BrowserInstall />
 
-Chrome 商店打不开时，可以从 [GitHub 官方发布页](https://github.com/FluentRead/FluentRead/releases/latest) 下载最新正式版的安装包，并参照[离线安装说明](/guide/offline-install)安装。也可以使用 [CRX搜搜（国内可用）](https://www.crxsoso.com/webstore/detail/djnlaiohfaaifbibleebjggkghlmcpcj)，这是第三方分发网站，版本同步时间可能与官方商店不同。
+- **无法打开商店**：按[离线安装](/guide/offline-install)下载官方 ZIP 包手动导入。
+- **手机或其他软件**：查看[移动端与 Safari](/guide/mobile-safari)、[油猴脚本](/guide/userscript)、[Thunderbird](/guide/thunderbird) 或 [Zotero](/guide/zotero)。
 
-下面演示在 Chrome 中的安装过程。点击 **添加至 Chrome** 后，核对浏览器列出的权限并点击 **添加扩展程序**。
+::: tip 安装后刷新已有页面
+安装前已打开的标签页，刷新一次即可开始翻译。`chrome://` 等浏览器内部页面与扩展商店不支持翻译。
+:::
 
-<GuideVisual kind="install" />
+## 固定图标
 
-<details class="guide-details">
-<summary>手机、油猴脚本与 Thunderbird</summary>
+点开地址栏右侧的**扩展程序**拼图图标，找到**流畅阅读**并点亮右侧图钉：
 
-支持扩展的 **安卓 Edge** 可从扩展入口搜索 FluentRead。安装后在扩展列表中打开流畅阅读菜单，再点击网页翻译。手机可通过菜单或悬浮球操作。iPhone/iPad 上的 Edge 是否支持扩展，请以浏览器提供的功能为准。
+<LiveDemo kind="pin-toolbar" />
 
-其他安装方式：[油猴脚本](/guide/userscript) · [Thunderbird 邮件翻译](/guide/thunderbird)。
+## 翻译第一页
 
-</details>
+1. 打开任意外语网页，点击工具栏里的**流畅阅读**图标。弹窗顶部右侧可直达**侧边栏翻译**、**赞助**与**设置**。
+2. 确认**目标语言**。源语言保持自动检测即可，默认的**免费翻译服务组合**内置 22 家免费线路，开箱即用。
+3. 点击**翻译**，或按 <kbd>Alt</kbd> + <kbd>T</kbd>（Mac 为 <kbd>Option</kbd> + <kbd>T</kbd>）。再次按下即可还原为原文。
 
-## 固定扩展图标
+<LiveDemo kind="popup-live" />
 
-将流畅阅读图标固定到工具栏后即可随时打开扩展菜单。
+弹窗里还集成了常用快捷操作：
 
-在 Chrome 中：
+- **局部与站点开关**：点击**局部**只译正文区块；点内联胶囊可设为**始终翻译此网站**或**在此网站禁用扩展**。
+- **显示切换**：点击右下角图标可即时切换**双语 / 仅译文**，点 **Aa** 可换用易读字体。
+- **底部快捷卡片**：默认提供**鼠标悬停翻译**（<kbd>Control</kbd>）、**划词翻译**（默认关闭）、**图片翻译**（含 <kbd>Shift</kbd> + <kbd>Z</kbd> 圈选）和**文档翻译**。
 
-1. 点击地址栏右侧的 **扩展程序** 图标，形状像一块拼图。
-2. 在列表中找到 **流畅阅读**，点击右侧的固定图标。
-3. 工具栏中出现流畅阅读图标后，点击它即可打开扩展菜单。
+译文会随页面滚动逐段出现在原文下方，保持原有排版不变：
 
-其他浏览器的工具栏菜单可能使用不同的名称。安装前已经打开的网页需要刷新后才能使用扩展。
+<LiveDemo kind="webpage-live" />
 
-<GuideVisual kind="pin" />
+::: info 界面语言与目标语言的区别
+**界面语言**控制按钮和设置页文字；**目标语言**控制网页要翻译成哪种语言。
+:::
 
-## 翻译网页
+## 常见排查
 
-1. 打开一篇外语文章，例如新闻或博客。浏览器设置页和扩展商店不支持翻译。
-2. 点击工具栏中的流畅阅读图标。首次使用时，点击 **设置界面语言 / Set interface language**，选择语言并点击 **确认 / Confirm**。
-3. 在主菜单中确认目标语言。源语言可保留 **自动检测**，翻译服务可保留默认的 **免费翻译服务**。
-4. 点击 **翻译当前网页**，译文会显示在原文下方。向下滚动即可继续阅读。
+- **点击翻译无反应**：刷新普通 `http(s)://` 网页重试；浏览器内部页面与扩展商店无法注入脚本。
+- **服务繁忙或超时**：稍候重试，或在[翻译服务与模型](/config/translation-engines)切换其他线路。
+- **修改语言或服务未生效**：先点**还原**回到原文，再重新点击**翻译**。
 
-免费翻译服务可以直接使用。界面语言用于显示按钮和设置名称，目标语言用于翻译网页内容，两者可以分别选择。
-
-确认界面语言后，请等待保存完成再继续。保存失败时会显示提示，可以重试；设置中的界面语言也遵循这一保存流程。
-
-<GuideVisual kind="first-translation" />
-
-需要回到原文时，打开扩展菜单并点击 **恢复当前网页**。更换目标语言或服务后，请先恢复原文再重新翻译。
-
-## 划词翻译
-
-点击扩展菜单中的 **划词翻译** 卡片并在弹出的设置面板中开启开关。然后用鼠标选中一个单词或句子。点击选中文字旁的流畅阅读图标，即可查看译文。
-
-<GuideVisual kind="selection" />
-
-查词、朗读和句子讲解的详细用法见[划词翻译](/guide/deepseek-harness)。
-
-## 悬浮段落翻译
-
-点击扩展菜单中的 **鼠标悬停翻译** 卡片并确认 **默认悬浮快捷键** 已开启。将鼠标停在需要翻译的段落上并按下 **Control**，译文就会显示在这一段下方。再次按下 **Control** 可以恢复原文。
-
-<GuideVisual kind="hover" />
-
-触发方式和快捷键可以修改，详见[悬浮段落翻译](/guide/hover-translation)。
-
-## 常见问题
-
-如果点击翻译后没有变化，请确认扩展已开启，并刷新普通网页后重试。免费服务繁忙时可以稍后再试，或[切换翻译服务](/config/translation-engines)。其他问题见[常见问题](/guide/faq)。
-
-## 相关文档
-
-- [网页翻译](/guide/webpage-translation)
-- [译文外观与阅读辅助](/config/appearance)
-- [翻译服务](/config/translation-engines)
+<div class="doc-next">
+  <p class="doc-next-label">继续阅读</p>
+  <div class="doc-next-links">
+    <a href="/guide/webpage-translation">全文与局部翻译 →</a>
+    <a href="/guide/deepseek-harness">划词翻译 →</a>
+    <a href="/config/">设置中心导览 →</a>
+  </div>
+</div>

@@ -1,5 +1,90 @@
 [
   {
+    "id": "inco-blog",
+    "name": "Inco 博客文章摘要",
+    "match": {
+      "hosts": ["inco.ai"],
+      "paths": ["/blog/*"],
+      "excludePaths": ["/blog/"]
+    },
+    "mode": "augment",
+    "content": [
+      {
+        "css": ["main#content > .post-page > header.post-head > p.post-dek"],
+        "resolve": "closest"
+      }
+    ],
+    "protect": ["code", "pre", "input", "textarea"]
+  },
+  {
+    "id": "llamaperf-mac",
+    "name": "Llamaperf Mac 基准测试",
+    "match": {
+      "hosts": ["llamaperf.com"],
+      "paths": ["/mac/*"]
+    },
+    "mode": "augment",
+    "content": [
+      {
+        "css": [
+          "#main-content > div > header:has(> h1) > p",
+          "#main-content > div > header:has(> h1) > div > p"
+        ],
+        "resolve": "closest"
+      }
+    ],
+    "protect": ["code", "pre", "input", "textarea"]
+  },
+  {
+    "id": "englio-article",
+    "name": "Englio 英语分级阅读",
+    "match": {
+      "hosts": ["englio.ai"],
+      "paths": ["/article/*"]
+    },
+    "mode": "augment",
+    "content": [
+      {
+        "css": ["main p[data-article-start]:has(> span[data-word-pos])"],
+        "resolve": "closest",
+        "atomic": true
+      }
+    ],
+    "protect": ["code", "pre", "input", "textarea"],
+    "exclude": ["nav"]
+  },
+  {
+    "id": "jetbrains-idea-whatsnew",
+    "name": "JetBrains IntelliJ IDEA 更新说明",
+    "match": {
+      "hosts": ["www.jetbrains.com"],
+      "paths": ["/idea/whatsnew", "/idea/whatsnew/*"]
+    },
+    "mode": "augment",
+    "content": [
+      {
+        "css": ["main.whatsnew-page-content article.whatsnew-feature-block > header > .whatsnew-feature-block__content p"],
+        "resolve": "closest"
+      }
+    ],
+    "protect": ["code", "pre", "input", "textarea"]
+  },
+  {
+    "id": "dart",
+    "name": "Dart 文档导语",
+    "match": {
+      "hosts": ["dart.dev"]
+    },
+    "mode": "augment",
+    "content": [
+      {
+        "css": ["#page-content article > .content > #site-content-title > p.page-description"]
+      }
+    ],
+    "protect": ["code", "pre", "input", "textarea"],
+    "exclude": ["nav"]
+  },
+  {
     "id": "mdn",
     "name": "MDN Web Docs",
     "match": {
@@ -652,7 +737,27 @@
         "/auth/*"
       ]
     },
-    "profile": "documentation"
+    "profile": "documentation",
+    "exclude": [
+      "main [data-code-block-header] > span.code-block-header-language"
+    ]
+  },
+  {
+    "id": "microsoft-learn-translator-v3-parameters",
+    "name": "Microsoft Learn Translator v3 参数",
+    "match": {
+      "hosts": ["learn.microsoft.com"],
+      "paths": [
+        "/en-us/azure/ai-services/translator/text-translation/reference/v3/translate",
+        "/en-us/azure/ai-services/translator/text-translation/reference/v3/translate/"
+      ]
+    },
+    "literalTokens": [
+      "main table[aria-label=\"Required parameters\"] tbody tr > td:first-child",
+      "main table[aria-label=\"Optional parameters\"] tbody tr > td:first-child",
+      "main table[aria-label=\"Response headers\"] tbody tr > td:first-child",
+      "main table[aria-label=\"Handle profanity\"] tbody tr > td:nth-child(-n+2)"
+    ]
   },
   {
     "id": "apple-docs",
@@ -2168,7 +2273,17 @@
         "/auth/*"
       ]
     },
-    "profile": "article"
+    "profile": "article",
+    "exclude": [
+      "article [data-testid=\"byline\"]",
+      "article [data-testid=\"image\"] > span",
+      "article [data-testid=\"hero-image\"] > span"
+    ],
+    "watchIgnore": [
+      "article [data-testid=\"byline\"]",
+      "article [data-testid=\"image\"] > span",
+      "article [data-testid=\"hero-image\"] > span"
+    ]
   },
   {
     "id": "guardian",
@@ -2441,7 +2556,13 @@
         "/auth/*"
       ]
     },
-    "profile": "article"
+    "profile": "article",
+    "protect": [
+      ".byline__name",
+      ".timestamp__time-since",
+      "figcaption.image_large-elevate__credit",
+      "figcaption.image-elevate__credit"
+    ]
   },
   {
     "id": "npr-news",
@@ -2889,7 +3010,15 @@
         "atomic": true
       },
       {
-        "css": [".mw-parser-output h2"],
+        "css": [
+          ".mw-parser-output h2"
+        ],
+        "atomic": false
+      },
+      {
+        "css": [
+          ".mw-parser-output ol.references > li > span.mw-reference-text:has(> ul)"
+        ],
         "atomic": false
       }
     ],
@@ -3078,6 +3207,13 @@
     "content": [
       {
         "css": [
+          ".ltx_authors .ltx_note_frontmatter.ltx_thanks_contribution .ltx_note_content"
+        ],
+        "resolve": "closest",
+        "atomic": true
+      },
+      {
+        "css": [
           "h1.title",
           "blockquote.abstract",
           ".ltx_para > p",
@@ -3085,6 +3221,23 @@
         ],
         "atomic": false
       }
+    ],
+    "exclude": [
+      "#announcement-banner.ds-announcement",
+      "#infobox.infobox",
+      ".arxiv-html-header",
+      ".ltx_page_navbar",
+      ".ltx_authors > :not(.ltx_creator)",
+      ".ltx_authors > .ltx_creator > :not(.ltx_note_frontmatter.ltx_thanks_contribution)",
+      ".ltx_authors .ltx_thanks_contribution > :not(.ltx_note_outer)",
+      ".ltx_authors .ltx_thanks_contribution .ltx_note_outer > :not(.ltx_note_content)",
+      ".ltx_bibliography"
+    ],
+    "protect": [
+      ".ltx_cite"
+    ],
+    "omit": [
+      ".ltx_authors .ltx_thanks_contribution .ltx_note_content :is(.ltx_note_mark, .ltx_note_type)"
     ]
   },
   {
@@ -3189,10 +3342,22 @@
       {
         "css": [
           ".abstract p",
-          "article p"
+          "article p",
+          ".front-matter h1",
+          ".main-article-body :is(h2, h3, h4, p, figcaption)"
         ],
         "atomic": false
       }
+    ],
+    "exclude": [
+      ".usa-banner",
+      ".pmc-header",
+      ".pmc-sidenav__container",
+      ".front-matter .ameta > :not(hgroup, h1)",
+      ".main-article-body .ref-list"
+    ],
+    "protect": [
+      ".main-article-body sup > a[href^=\"#\"][aria-describedby]"
     ]
   },
   {
@@ -3989,6 +4154,7 @@
         "www.producthunt.com"
       ],
       "paths": [
+        "/",
         "/posts/*",
         "/products/*"
       ],
@@ -4008,7 +4174,35 @@
         "/auth/*"
       ]
     },
-    "profile": "discussion"
+    "profile": "discussion",
+    "content": [
+      {
+        "css": [
+          "main [data-test^=\"homepage-section-\"] > section[data-container] > div > span:nth-of-type(2)"
+        ],
+        "key": "product-hunt-home-tagline",
+        "resolve": "closest",
+        "atomic": true
+      }
+    ],
+    "exclude": [
+      "main [data-test^=\"homepage-section-\"] > section[data-container] > div > span:first-of-type",
+      "main [data-test^=\"homepage-section-\"] a[href^=\"/topics/\"]",
+      "button",
+      "#root-container > footer",
+      "[data-test=\"newsletter-banner\"]",
+      "[data-test^=\"dismiss-HomepageNewsletterBanner\"]",
+      "[data-test=\"dismiss-CookiePopup\"]"
+    ],
+    "watchIgnore": [
+      "main [data-test^=\"homepage-section-\"] > section[data-container] > div > span:first-of-type",
+      "main [data-test^=\"homepage-section-\"] a[href^=\"/topics/\"]",
+      "button",
+      "#root-container > footer",
+      "[data-test=\"newsletter-banner\"]",
+      "[data-test^=\"dismiss-HomepageNewsletterBanner\"]",
+      "[data-test=\"dismiss-CookiePopup\"]"
+    ]
   },
   {
     "id": "goodreads",
@@ -4386,7 +4580,8 @@
       }
     ],
     "protect": [
-      ".a-price"
+      ".a-price",
+      "#acrPopover"
     ]
   },
   {
@@ -4536,6 +4731,13 @@
     "content": [
       {
         "css": [
+          "#app_reviews_hash a[href*=\"/recommended/\"] + div > div:nth-child(2) > div > div:nth-child(1)"
+        ],
+        "resolve": "self",
+        "atomic": true
+      },
+      {
+        "css": [
           "#game_area_description p",
           "#game_area_description li",
           ".game_description_snippet"
@@ -4545,7 +4747,9 @@
     ],
     "protect": [
       ".game_purchase_price",
-      ".discount_final_price"
+      ".discount_final_price",
+      "#freeGameBtn",
+      "#app_reviews_hash a[data-miniprofile]"
     ]
   },
   {
@@ -4572,11 +4776,15 @@
       ]
     },
     "profile": "product",
+    "forceTranslate": ["div[id^='game_comments_react_'][id*='_Game-Comments_']"],
     "content": [
       {
         "css": [
           ".formatted_description p",
-          ".formatted_description li"
+          ".formatted_description li",
+          ".post_body",
+          ".post_body p",
+          ".post_body li"
         ],
         "atomic": false
       }
@@ -4769,6 +4977,7 @@
       ],
       "paths": [
         "/*/-/issues/*",
+        "/*/-/work_items/*",
         "/*/-/merge_requests/*",
         "/*/-/blob/*",
         "/*/-/wikis/*",
@@ -4809,6 +5018,7 @@
     ],
     "protect": [
       ".gl-label-text",
+      ".gl-label-text-scoped",
       ".author-link"
     ],
     "exclude": [
@@ -5207,10 +5417,17 @@
     "match": {
       "hosts": [
         "www.google.com",
+        "google.com",
         "www.google.co.uk",
         "www.google.co.jp",
         "www.google.de",
-        "www.google.com.hk"
+        "www.google.com.hk",
+        "www.google.com.tw",
+        "www.google.com.sg",
+        "www.google.ca",
+        "www.google.com.au",
+        "www.google.fr",
+        "www.google.co.kr"
       ],
       "paths": [
         "/search"
@@ -5236,10 +5453,25 @@
       {
         "css": [
           "#search h3",
-          "#search .VwiC3b"
+          "#search .VwiC3b",
+          "#m-x-content :is(h2, h3, h4, h5, h6, [role=\"heading\"], p, li, [role=\"listitem\"], blockquote, dt, dd, th, td, figcaption, div)",
+          "[data-attrid=\"VisualDigestGeneratedDescription\"]",
+          "[data-attrid=\"VisualDigestGeneratedDescription\"] :is(h2, h3, h4, h5, h6, [role=\"heading\"], p, li, [role=\"listitem\"], blockquote, dt, dd, th, td, figcaption, div)",
+          "[data-attrid=\"AIOverview\"]",
+          "[data-attrid=\"AIOverview\"] :is(h2, h3, h4, h5, h6, [role=\"heading\"], p, li, [role=\"listitem\"], blockquote, dt, dd, th, td, figcaption, div)",
+          "[data-mcpr] :is(h2, h3, h4, h5, h6, [role=\"heading\"], p, li, [role=\"listitem\"], blockquote, dt, dd, th, td, figcaption, div)",
+          "[data-tr-rsts] :is(h2, h3, h4, h5, h6, [role=\"heading\"], p, li, [role=\"listitem\"], blockquote, dt, dd, th, td, figcaption, div)",
+          "[data-subtree=\"aimp\"]",
+          ":is([data-subtree=\"aimc\"], [data-subtree=\"aimp\"], [data-subtree=\"aimfl\"]) :is(h2, h3, h4, h5, h6, [role=\"heading\"], p, li, [role=\"listitem\"], blockquote, dt, dd, th, td, figcaption, div)"
         ],
         "atomic": false
       }
+    ],
+    "exclude": [
+      "[role=\"button\"]",
+      "[data-container-id=\"rhs-col\"]",
+      "[data-attrid=\"VisualDigestWebResult\"]",
+      "[data-attrid=\"VisualDigestVideoResult\"]"
     ]
   },
   {
@@ -5438,7 +5670,22 @@
         "/auth/*"
       ]
     },
-    "profile": "article"
+    "profile": "article",
+    "exclude": [
+      "article.article-main > header .publisher-author-card > .base-main-card__info > .base-main-card__title",
+      "article.article-main > header .publisher-author-card > .base-main-card__info > .base-main-card__metadata",
+      "article.article-main .inline-articles .inline-article-meta",
+      "main .right-rail .aside-article-card .base-aside-card__metadata",
+      "main .article-social-activity a.social-action-bar__button",
+      "main .comments section.comment .comment__actions a.comment__reply[data-feed-action=\"replyToComment\"]:not(.comment__text *)"
+    ],
+    "watchIgnore": [
+      "article.article-main > header .publisher-author-card > .base-main-card__info > .base-main-card__title",
+      "article.article-main > header .publisher-author-card > .base-main-card__info > .base-main-card__metadata",
+      "article.article-main .inline-articles .inline-article-meta",
+      "main .right-rail .aside-article-card .base-aside-card__metadata",
+      "main .article-social-activity a.social-action-bar__button"
+    ]
   },
   {
     "id": "seekingalpha",
@@ -5630,6 +5877,525 @@
         ],
         "atomic": false
       }
+    ]
+  },
+  {
+    "id": "bing-search",
+    "name": "Bing 普通搜索结果",
+    "match": {
+      "hosts": [
+        "www.bing.com"
+      ],
+      "paths": [
+        "/search"
+      ]
+    },
+    "profile": "search",
+    "mode": "focus",
+    "content": [
+      {
+        "css": [
+          "#b_results > .b_algo h2",
+          "#b_results > .b_algo .b_caption > p"
+        ],
+        "resolve": "self",
+        "atomic": false,
+        "key": "bing-organic-result-prose"
+      }
+    ],
+    "exclude": [
+      "#b_header",
+      "#b_footer",
+      "#b_context",
+      "#b_results > .b_ad",
+      "#b_results > .b_ans",
+      "#b_results > .b_pag",
+      ".b_tpcn",
+      ".b_attribution",
+      ".tptxt",
+      "#b_results > .b_algo .b_caption .b_algoReadMore"
+    ],
+    "omit": [
+      "#b_results > .b_algo .b_caption .news_dt",
+      "#b_results > .b_algo .b_caption .b_algoReadMore"
+    ],
+    "watchIgnore": [
+      "#b_header",
+      "#b_footer",
+      "#b_context",
+      "#b_results > .b_ad",
+      "#b_results > .b_ans",
+      "#b_results > .b_pag",
+      ".b_tpcn",
+      ".b_attribution",
+      ".tptxt",
+      ".news_dt",
+      "#b_results > .b_algo .b_caption .b_algoReadMore"
+    ],
+    "protect": [
+      "#b_results > .b_algo .b_caption .b_algoReadMore"
+    ]
+  },
+  {
+    "id": "steam-community-discussions",
+    "name": "Steam 社区讨论",
+    "match": {
+      "hosts": [
+        "steamcommunity.com"
+      ],
+      "paths": [
+        "/app/*/discussions/",
+        "/app/*/discussions/*"
+      ]
+    },
+    "profile": "message",
+    "mode": "focus",
+    "content": [
+      {
+        "css": [
+          "#AppHubContent .forum_topics .forum_topic_name",
+          "#AppHubContent .forum_op > .topic"
+        ],
+        "resolve": "self",
+        "atomic": false,
+        "key": "steam-discussion-titles"
+      },
+      {
+        "css": [
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] h1",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] h2",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] h3",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] h4",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] h5",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] h6",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] p",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] li",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] dt",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] dd",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] blockquote",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] th",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] td",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"] figcaption",
+          "#AppHubContent .commentthread_comment_text h1",
+          "#AppHubContent .commentthread_comment_text h2",
+          "#AppHubContent .commentthread_comment_text h3",
+          "#AppHubContent .commentthread_comment_text h4",
+          "#AppHubContent .commentthread_comment_text h5",
+          "#AppHubContent .commentthread_comment_text h6",
+          "#AppHubContent .commentthread_comment_text p",
+          "#AppHubContent .commentthread_comment_text li",
+          "#AppHubContent .commentthread_comment_text dt",
+          "#AppHubContent .commentthread_comment_text dd",
+          "#AppHubContent .commentthread_comment_text blockquote",
+          "#AppHubContent .commentthread_comment_text th",
+          "#AppHubContent .commentthread_comment_text td",
+          "#AppHubContent .commentthread_comment_text figcaption",
+          "#AppHubContent .forum_op > .content[id^=\"forum_op_content_\"]",
+          "#AppHubContent .commentthread_comment_text"
+        ],
+        "resolve": "self",
+        "atomic": false,
+        "key": "steam-discussion-body"
+      }
+    ],
+    "exclude": [
+      "#global_header",
+      "#global_actions",
+      "#footer",
+      ".apphub_sectionTabs",
+      ".rightcol",
+      ".forum_paging",
+      ".forum_topic_details",
+      ".forum_topic_op",
+      ".forum_op_header",
+      ".forum_op_footer",
+      ".commentthread_comment_author",
+      ".commentthread_comment_timestamp",
+      ".commentthread_comment_actions",
+      ".commentthread_entry",
+      ".bb_code",
+      ".bb_quoteauthor"
+    ],
+    "omit": [
+      ".forum_topic_label",
+      ".bb_quoteauthor"
+    ],
+    "watchIgnore": [
+      "#global_header",
+      "#global_actions",
+      "#footer",
+      ".apphub_sectionTabs",
+      ".rightcol",
+      ".forum_paging",
+      ".forum_topic_details",
+      ".forum_topic_op",
+      ".forum_op_header",
+      ".forum_op_footer",
+      ".commentthread_comment_author",
+      ".commentthread_comment_timestamp",
+      ".commentthread_comment_actions",
+      ".commentthread_entry",
+      ".forum_topic_label",
+      ".bb_code",
+      ".bb_quoteauthor"
+    ],
+    "protect": [
+      ".bb_code",
+      ".bb_quoteauthor"
+    ]
+  },
+  {
+    "id": "google-news-home-headlines",
+    "name": "Google News 首页标题",
+    "match": {
+      "hosts": [
+        "news.google.com"
+      ],
+      "paths": [
+        "/home"
+      ]
+    },
+    "profile": "search",
+    "mode": "focus",
+    "content": [
+      {
+        "css": [
+          "main a[href^=\"./read/\"]:not([aria-hidden=\"true\"])"
+        ],
+        "resolve": "self",
+        "atomic": false,
+        "key": "google-news-home-read-headline"
+      },
+      {
+        "css": [
+          "main h1"
+        ],
+        "resolve": "self",
+        "atomic": false,
+        "key": "google-news-home-page-heading"
+      }
+    ],
+    "exclude": [
+      "main aside",
+      "[role=\"complementary\"]",
+      "[aria-hidden=\"true\"]"
+    ],
+    "watchIgnore": [
+      "header",
+      "nav",
+      "footer",
+      "main aside",
+      "[role=\"complementary\"]",
+      "[aria-hidden=\"true\"]",
+      "time",
+      "button"
+    ]
+  },
+  {
+    "id": "github-gist",
+    "name": "GitHub Gist 正文与评论",
+    "match": {
+      "hosts": [
+        "gist.github.com"
+      ],
+      "paths": [
+        "/*/*"
+      ],
+      "excludePaths": [
+        "/login",
+        "/login/*",
+        "/signin",
+        "/signin/*",
+        "/signup",
+        "/signup/*",
+        "/account",
+        "/account/*",
+        "/settings",
+        "/settings/*",
+        "/checkout",
+        "/checkout/*",
+        "/auth/*",
+        "/*/*/edit",
+        "/*/*/edit/*"
+      ]
+    },
+    "profile": "message",
+    "content": [
+      {
+        "css": [
+          ".gist-content .markdown-body h1",
+          ".gist-content .markdown-body h2",
+          ".gist-content .markdown-body h3",
+          ".gist-content .markdown-body h4",
+          ".gist-content .markdown-body h5",
+          ".gist-content .markdown-body h6",
+          ".gist-content .markdown-body p",
+          ".gist-content .markdown-body li",
+          ".gist-content .markdown-body dt",
+          ".gist-content .markdown-body dd",
+          ".gist-content .markdown-body blockquote",
+          ".gist-content .markdown-body th",
+          ".gist-content .markdown-body td",
+          ".gist-content .markdown-body figcaption",
+          ".gist-content .markdown-body"
+        ],
+        "resolve": "self",
+        "atomic": false,
+        "key": "gist-readable-markdown"
+      }
+    ],
+    "protect": [
+      ".user-mention",
+      ".blob-code",
+      ".blob-num"
+    ],
+    "exclude": [
+      ".gisthead",
+      ".file-header",
+      ".blob-wrapper",
+      ".blob-code",
+      ".blob-num",
+      ".timeline-comment-header",
+      ".comment-reactions",
+      ".user-mention"
+    ],
+    "watchIgnore": [
+      ".gisthead",
+      ".file-header",
+      ".blob-wrapper",
+      ".blob-code",
+      ".blob-num",
+      ".timeline-comment-header",
+      ".comment-reactions",
+      ".user-mention"
+    ]
+  },
+  {
+    "id": "firefox-addons",
+    "name": "Firefox Add-ons 描述与评论",
+    "match": {
+      "hosts": [
+        "addons.mozilla.org"
+      ],
+      "paths": [
+        "/*/firefox/addon/*"
+      ],
+      "excludePaths": [
+        "/login",
+        "/login/*",
+        "/signin",
+        "/signin/*",
+        "/signup",
+        "/signup/*",
+        "/account",
+        "/account/*",
+        "/settings",
+        "/settings/*",
+        "/checkout",
+        "/checkout/*",
+        "/auth/*",
+        "/developers/*",
+        "/*/developers/*"
+      ]
+    },
+    "content": [
+      {
+        "css": [
+          "p.Addon-summary"
+        ],
+        "atomic": false,
+        "key": "addon-summary",
+        "resolve": "self"
+      },
+      {
+        "css": [
+          ".AddonDescription-contents h1",
+          ".AddonDescription-contents h2",
+          ".AddonDescription-contents h3",
+          ".AddonDescription-contents h4",
+          ".AddonDescription-contents h5",
+          ".AddonDescription-contents h6",
+          ".AddonDescription-contents p",
+          ".AddonDescription-contents li",
+          ".AddonDescription-contents dt",
+          ".AddonDescription-contents dd",
+          ".AddonDescription-contents blockquote",
+          ".AddonDescription-contents th",
+          ".AddonDescription-contents td",
+          ".AddonDescription-contents figcaption",
+          ".Addon-developer-comments-contents h1",
+          ".Addon-developer-comments-contents h2",
+          ".Addon-developer-comments-contents h3",
+          ".Addon-developer-comments-contents h4",
+          ".Addon-developer-comments-contents h5",
+          ".Addon-developer-comments-contents h6",
+          ".Addon-developer-comments-contents p",
+          ".Addon-developer-comments-contents li",
+          ".Addon-developer-comments-contents dt",
+          ".Addon-developer-comments-contents dd",
+          ".Addon-developer-comments-contents blockquote",
+          ".Addon-developer-comments-contents th",
+          ".Addon-developer-comments-contents td",
+          ".Addon-developer-comments-contents figcaption"
+        ],
+        "atomic": false,
+        "key": "addon-readable-blocks",
+        "resolve": "self"
+      },
+      {
+        "css": [
+          ".AddonDescription-contents",
+          ".Addon-developer-comments-contents",
+          ".UserReview-body > .Card-contents > .ShowMoreCard-contents > div"
+        ],
+        "atomic": false,
+        "key": "addon-direct-lines",
+        "resolve": "self"
+      }
+    ],
+    "exclude": [
+      "nav",
+      "[role=\"navigation\"]",
+      "[role=\"search\"]",
+      "[role=\"tablist\"]",
+      "[role=\"toolbar\"]",
+      "[role=\"menu\"]",
+      "footer:not(article footer) p",
+      "footer:not(article footer) li",
+      "footer:not(article footer) dd",
+      "footer:not(article footer) blockquote",
+      "footer:not(article footer) figcaption",
+      "aside:not(article aside):not(main aside):not([role=\"main\"] aside)",
+      "aside:not(article aside):not([role=\"note\"]):not(.admonition):not(.callout):not(.caution):not(.important):not(.note):not(.notice):not(.tip):not(.warning)",
+      "[role=\"complementary\"]",
+      "form",
+      "aside",
+      ".AddonTitle",
+      ".UserReview-byLine",
+      ".AddonReviewCard-authorByLine",
+      ".AddonReviewCard-allControls",
+      ".ShowMoreCard-expand-link",
+      ".AddonBadges",
+      ".Addon-install",
+      ".AddonReviewCard-control"
+    ],
+    "watchIgnore": [
+      "[role=\"status\"]",
+      "[role=\"progressbar\"]",
+      ".AddonTitle",
+      ".UserReview-byLine",
+      ".AddonReviewCard-authorByLine",
+      ".AddonReviewCard-allControls",
+      ".ShowMoreCard-expand-link",
+      ".AddonBadges",
+      ".Addon-install",
+      ".AddonReviewCard-control"
+    ],
+    "mode": "focus",
+    "protect": [
+      "pre",
+      "code",
+      "kbd",
+      "samp",
+      "var",
+      "math",
+      ".katex",
+      ".MathJax",
+      "button",
+      "input",
+      "textarea",
+      "select",
+      "[contenteditable=\"true\"]",
+      "time",
+      "[role=\"menuitem\"]"
+    ]
+  },
+  {
+    "id": "bluesky-profile-metadata",
+    "name": "Bluesky 公开资料与帖子元数据",
+    "match": {
+      "hosts": [
+        "bsky.app"
+      ],
+      "paths": [
+        "/profile/*"
+      ]
+    },
+    "mode": "augment",
+    "exclude": [
+      "[data-testid=\"profileHeaderDisplayName\"]",
+      "[data-testid^=\"feedItem-by-\"] a[aria-label][dir=\"auto\"][href^=\"/profile/\"]:not([href*=\"/post/\"]):not([data-testid=\"postText\"] a):not(div[role=\"link\"][aria-label] a)",
+      "[data-testid^=\"feedItem-by-\"] > div > div:nth-child(2) > div:nth-child(2) > a[role=\"link\"][aria-label][aria-pressed][data-no-underline][href^=\"/profile/\"]:not([href*=\"/post/\"]):has(> svg):has(> div > div > div[dir=\"auto\"]):not([data-testid=\"postText\"] a):not(div[role=\"link\"][aria-label] a)",
+      "[data-testid^=\"feedItem-by-\"] a[data-tooltip][href*=\"/post/\"]",
+      "[data-testid^=\"feedItem-by-\"] div:has(> div > [data-testid=\"replyBtn\"]):has([data-testid=\"likeCount\"])",
+      "div:has(> [data-testid=\"profileHeaderDisplayName\"]) + div > div[dir=\"auto\"]:not([data-testid=\"profileHeaderDescription\"]):only-child",
+      "div:has(> a[data-testid=\"profileHeaderFollowersButton\"]):has(> a[data-testid=\"profileHeaderFollowsButton\"])",
+      "[data-testid^=\"feedItem-by-\"] div[role=\"link\"][aria-label] > div:nth-child(1):has([data-testid=\"userAvatarImage\"]):has([data-tooltip])"
+    ],
+    "watchIgnore": [
+      "[data-testid=\"profileHeaderDisplayName\"]",
+      "[data-testid^=\"feedItem-by-\"] a[aria-label][dir=\"auto\"][href^=\"/profile/\"]:not([href*=\"/post/\"]):not([data-testid=\"postText\"] a):not(div[role=\"link\"][aria-label] a)",
+      "[data-testid^=\"feedItem-by-\"] a[data-tooltip][href*=\"/post/\"]",
+      "[data-testid^=\"feedItem-by-\"] div:has(> div > [data-testid=\"replyBtn\"]):has([data-testid=\"likeCount\"])",
+      "div:has(> [data-testid=\"profileHeaderDisplayName\"]) + div > div[dir=\"auto\"]:not([data-testid=\"profileHeaderDescription\"]):only-child",
+      "div:has(> a[data-testid=\"profileHeaderFollowersButton\"]):has(> a[data-testid=\"profileHeaderFollowsButton\"])",
+      "[data-testid^=\"feedItem-by-\"] div[role=\"link\"][aria-label] > div:nth-child(1):has([data-testid=\"userAvatarImage\"]):has([data-tooltip])"
+    ]
+  },
+  {
+    "id": "facebook-public-post",
+    "name": "Facebook 公开帖子作者",
+    "match": {
+      "hosts": [
+        "www.facebook.com"
+      ],
+      "paths": [
+        "/*/posts/*"
+      ]
+    },
+    "mode": "augment",
+    "protect": [
+      "[role=\"article\"][aria-posinset=\"1\"] [data-ad-rendering-role=\"profile_name\"]:not([data-ad-preview=\"message\"] *)",
+      "[role=\"article\"][aria-label] span:has(+ div > span[dir=\"auto\"][lang]):not(span[dir=\"auto\"][lang] *):not([data-ad-preview=\"message\"] *)"
+    ],
+    "watchIgnore": [
+      "[role=\"article\"][aria-posinset=\"1\"] [data-ad-rendering-role=\"profile_name\"]:not([data-ad-preview=\"message\"] *)",
+      "[role=\"article\"][aria-label] span:has(+ div > span[dir=\"auto\"][lang]):not(span[dir=\"auto\"][lang] *):not([data-ad-preview=\"message\"] *)"
+    ]
+  },
+  {
+    "id": "paulgraham-essays",
+    "name": "Paul Graham 文章",
+    "match": {
+      "hosts": [
+        "paulgraham.com",
+        "www.paulgraham.com"
+      ]
+    },
+    "mode": "augment",
+    "content": [
+      {
+        "css": [
+          "td > font:has(> br)"
+        ],
+        "key": "paulgraham-essay-lines",
+        "resolve": "closest",
+        "atomic": true,
+        "splitOnBr": true
+      }
+    ],
+    "protect": [
+      "pre",
+      "code",
+      "kbd",
+      "samp",
+      "input",
+      "textarea",
+      "button",
+      "select"
+    ],
+    "exclude": [
+      "nav"
     ]
   }
 ]

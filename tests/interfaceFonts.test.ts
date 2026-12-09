@@ -1,13 +1,25 @@
-import {readFileSync} from 'node:fs'
+import {existsSync, readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
-import {webcrypto} from 'node:crypto'
+import {createHash, webcrypto} from 'node:crypto'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 import {interfaceFontOptions} from '@/src/core/config/interfaceAppearance'
 import {getClearableInterfaceFontAssets, getInterfaceFontAssets, getInterfaceFontUrl, interfaceFontSources, INTERFACE_FONT_REVISION, type InterfaceFontAsset} from '@/src/core/config/interfaceFontAssets'
 import {createInterfaceFontLoader, getCachedInterfaceFonts, verifyInterfaceFont, type InterfaceFontLoadState} from '@/src/services/interfaceFonts'
+import {UI_LANGUAGE_BUNDLES} from '@/src/core/i18n/bundles'
+import {zhCNMessages} from '@/src/core/i18n/messages/zh-CN'
+import {
+  createInterfaceFontPreviewSpec,
+  ensureInterfaceFontPreviewsLoaded,
+  INTERFACE_FONT_PREVIEW_ASSETS,
+  INTERFACE_FONT_PREVIEW_REVISION,
+  resetInterfaceFontPreviewLoaderForTests,
+} from '@/src/features/settings/ui/interfaceFontPreviews'
+import previewManifest from '../assets/interface-font-previews/manifest.json'
 
 const digest = (data: ArrayBuffer) => webcrypto.subtle.digest('SHA-256', data)
 const bytes = (file: string) => Uint8Array.from(readFileSync(resolve(__dirname, '../assets/interface-fonts', file))).buffer
+const previewCatalogs: Record<string, Readonly<Record<string, string>>> = {'zh-CN': zhCNMessages,
+  ...Object.fromEntries(Object.entries(UI_LANGUAGE_BUNDLES).map(([language, bundle]) => [language, bundle.messages]))}
 function harness() {
   const entries = new Map<string, Response>()
   const cache = {
@@ -30,6 +42,17 @@ function harness() {
 afterEach(() => vi.useRealTimers())
 
 describe('按需字体资源契约', () => {
+  it('下载状态回调立即切回系统字体时，不再启动已排队的 fetch', async () => {
+    const h = harness()
+    let replacement: Promise<void> | undefined
+    h.deps.onState = state => {
+      h.states.push(state)
+      if (state.status === 'loading' && state.source && !replacement) replacement = h.loader.load('system')
+    }
+    await h.loader.load('noto-sans-sc'); await replacement
+    expect(h.deps.fetch).not.toHaveBeenCalled(); expect(h.deps.install).not.toHaveBeenCalled()
+    expect(h.states.at(-1)).toMatchObject({font: 'system', status: 'system'})
+  })
   it('只读取缓存键展示下载状态；共享中文未齐全时不把英文字体标成已下载', async () => {
     const cache = {keys: vi.fn(async () => getInterfaceFontAssets('inter').map(asset => new Request(`https://fluentread.app/__interface_fonts__/${asset.sha256}`)))}
     const open = vi.fn(async () => cache as unknown as Cache)
@@ -56,7 +79,7 @@ describe('按需字体资源契约', () => {
     for (const asset of assets.values()) await verifyInterfaceFont(asset, bytes(asset.file), digest)
   })
 
-  it('拒绝大小或摘要错误的数据，字体不再随包附带或由预览提前请求', async () => {
+  it('拒绝大小或摘要错误的数据，完整字体不随包附带或由预览提前请求', async () => {
     const asset = getInterfaceFontAssets('manrope')[0]
     await expect(verifyInterfaceFont(asset, new ArrayBuffer(1), digest)).rejects.toThrow('size')
     await expect(verifyInterfaceFont(asset, new ArrayBuffer(asset.bytes), digest)).rejects.toThrow('integrity')
@@ -64,6 +87,132 @@ describe('按需字体资源契约', () => {
     expect(css).not.toContain('@font-face')
     expect(css).not.toContain('url(')
     expect(css).toContain('system-ui')
+  })
+
+  it('内置预览覆盖所有语言的当前卡片文案，避免文案更新后静默缺字', () => {
+    const keys = [...interfaceFontOptions.flatMap(font => [font.labelKey, font.descriptionKey]),
+      'settings.interface.font.preview'].sort()
+    const texts = Object.fromEntries(Object.entries(previewCatalogs).sort(([a], [b]) => a.localeCompare(b))
+      .map(([language, catalog]) => [language, keys.map(key => catalog[key]).join('\n') + '\nAa Bb Cc · 0123456789']))
+    const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
+    expect(previewManifest.languages.toSorted()).toEqual(Object.keys(previewCatalogs).toSorted())
+    expect(previewManifest.corpusSha256).toBe(sha256(JSON.stringify(texts)))
+    for (const [language, text] of Object.entries(texts)) {
+      expect(previewManifest.corpus[language as keyof typeof previewManifest.corpus].sha256).toBe(sha256(text))
+    }
+  })
+
+  it('按卡片与字重精准保留字形，共享中文只补齐主字体缺字', () => {
+    const codepoints = (text: string) => new Set([...text]
+      .filter(character => character === ' ' || !/\s/u.test(character)).map(character => character.codePointAt(0)!))
+    const labels = (points: Iterable<number>) => [...points].sort((a, b) => a - b)
+      .map(point => `U+${point.toString(16).toUpperCase().padStart(4, '0')}`)
+    const decoded = (range: readonly string[]) => new Set(range.map(label => Number.parseInt(label.slice(2), 16)))
+    const options = interfaceFontOptions.filter(option => option.value !== 'system')
+    const faceFor = (option: string, weight: number) => previewManifest.fonts
+      .find(face => face.option === option && face.weight === weight)!
+    const rolePoints = (option: typeof options[number], catalog: Readonly<Record<string, string>>, weight: number) =>
+      codepoints(weight === 700 ? catalog[option.labelKey]
+        : `${catalog[option.descriptionKey]}\n${catalog['settings.interface.font.preview']}\nAa Bb Cc · 0123456789`)
+    for (const face of previewManifest.fonts) {
+      const option = options.find(option => option.value === face.option)!
+      const sourcePoints = decoded(face.sourceCorpusUnicodeRange)
+      const renderedPoints = decoded(face.unicodeRange)
+      const requestedPoints = new Set<number>()
+      for (const [language, catalog] of Object.entries(previewCatalogs)) {
+        const points = rolePoints(option, catalog, face.weight)
+        if (option.value === 'noto-sans-sc') {
+          for (const other of options.filter(other => other.value !== option.value)) {
+            const primarySourcePoints = decoded(faceFor(other.value, face.weight).sourceCorpusUnicodeRange)
+            for (const point of rolePoints(other, catalog, face.weight)) {
+              if (!primarySourcePoints.has(point)) points.add(point)
+            }
+          }
+        }
+        for (const point of points) requestedPoints.add(point)
+        expect(face.missingByLanguage[language as keyof typeof face.missingByLanguage])
+          .toEqual(labels([...points].filter(point => !renderedPoints.has(point))))
+      }
+      expect(face.requestedUnicodeRange).toEqual(labels(requestedPoints))
+      expect(face.unicodeRange).toEqual(labels([...requestedPoints].filter(point => sourcePoints.has(point))))
+    }
+  })
+
+  it('预览字库改为按需校验加载，不再保留静态 CSS 或打入 WOFF2，400/700 摘要与完整字体缓存分离', async () => {
+    expect(existsSync(resolve(__dirname, '../src/features/settings/ui/interface-font-previews.css'))).toBe(false)
+    expect(previewManifest.fonts).toHaveLength((interfaceFontOptions.length - 1) * 2)
+    expect(INTERFACE_FONT_PREVIEW_ASSETS).toHaveLength(previewManifest.fonts.length)
+    expect(previewManifest.totalFontBytes).toBeLessThan(256 * 1024)
+    const byAsset = new Map(INTERFACE_FONT_PREVIEW_ASSETS.map(item => [item.asset, item]))
+    for (const font of previewManifest.fonts) {
+      const data = readFileSync(resolve(__dirname, '../assets/interface-font-previews', font.asset))
+      expect(data.subarray(0, 4).toString()).toBe('wOF2')
+      expect(data.byteLength).toBe(font.bytes)
+      expect(createHash('sha256').update(data).digest('hex')).toBe(font.sha256)
+      expect(font.family).toMatch(/^FluentRead Preview /u)
+      const pinned = byAsset.get(font.asset)
+      expect(pinned).toEqual({
+        asset: font.asset,
+        family: font.cssFamily,
+        weight: String(font.weight),
+        bytes: font.bytes,
+        sha256: font.sha256,
+      })
+      const spec = createInterfaceFontPreviewSpec(pinned!, 'zh-CN')
+      expect(spec.urls).toHaveLength(4)
+      expect(spec.urls.every(url => url.includes(INTERFACE_FONT_PREVIEW_REVISION))).toBe(true)
+      const fullAssets = getInterfaceFontAssets(font.option as typeof interfaceFontOptions[number]['value'])
+      expect(fullAssets.every(asset => asset.sha256 !== font.sha256 && asset.family !== font.cssFamily)).toBe(true)
+      expect(fullAssets.find(asset => asset.file === font.sourceAsset)?.sha256).toBe(font.sourceAssetSha256)
+    }
+
+    // 验证按需预览加载器：无 FontFace 环境静默跳过、并发去重、离线优雅回退与成功注册后跳过重复下载
+    resetInterfaceFontPreviewLoaderForTests()
+    await ensureInterfaceFontPreviewsLoaded()
+
+    const added: unknown[] = []
+    const load = vi.fn(async function (this: unknown) { return this })
+    vi.stubGlobal('FontFace', class {
+      constructor(public family: string, public source: Uint8Array, public desc: Record<string, string>) {}
+      load() { return load.call(this) }
+    })
+    vi.stubGlobal('document', {fonts: {add: (face: unknown) => { added.push(face) }}})
+
+    const previewBytes = new Map(INTERFACE_FONT_PREVIEW_ASSETS.map(entry => [
+      entry.asset,
+      Uint8Array.from(readFileSync(resolve(__dirname, '../assets/interface-font-previews', entry.asset))),
+    ]))
+    const cacheEntries = new Map<string, Response>()
+    const previewCache = {
+      match: vi.fn(async (key: RequestInfo | URL) => cacheEntries.get(String(key))?.clone()),
+      put: vi.fn(async (key: RequestInfo | URL, response: Response) => { cacheEntries.set(String(key), response.clone()) }),
+      delete: vi.fn(async (key: RequestInfo | URL) => cacheEntries.delete(String(key))),
+    }
+    try {
+      // 离线失败：不抛异常，不注册字体
+      const offlineFetch = vi.fn(async () => { throw new Error('offline') })
+      await ensureInterfaceFontPreviewsLoaded({fetch: offlineFetch, openCache: async () => previewCache, digest})
+      expect(added).toHaveLength(0)
+
+      // 恢复在线：并发两次调用共享同一轮加载，18 份全部注册，再次调用不再重复拉取
+      const onlineFetch = vi.fn(async (url: RequestInfo | URL) => {
+        const asset = decodeURIComponent(String(url).split('/').at(-1)!)
+        return new Response(previewBytes.get(asset)!.slice(), {headers: {'Content-Type': 'font/woff2'}})
+      })
+      const deps = {fetch: onlineFetch, openCache: async () => previewCache, digest}
+      const first = ensureInterfaceFontPreviewsLoaded(deps)
+      const second = ensureInterfaceFontPreviewsLoaded(deps)
+      expect(second).toBe(first)
+      await Promise.all([first, second])
+      expect(added).toHaveLength(18)
+      expect(onlineFetch).toHaveBeenCalledTimes(18)
+
+      await ensureInterfaceFontPreviewsLoaded(deps)
+      expect(onlineFetch).toHaveBeenCalledTimes(18)
+    } finally {
+      vi.unstubAllGlobals()
+      resetInterfaceFontPreviewLoaderForTests()
+    }
   })
 })
 
@@ -102,16 +251,19 @@ describe('字体下载、缓存和切换生命周期', () => {
   it.each(['http', 'empty', 'length', 'oversized', 'truncated', 'digest'] as const)('从 %s 错误自动切换备用源，不缓存错误数据', async failure => {
     const h = harness()
     const asset = getInterfaceFontAssets('noto-sans-sc')[0]
-    const bad = failure === 'http' ? new Response(null, {status: 503})
+    const bad = failure === 'http' ? new Response('unavailable', {status: 503})
       : failure === 'empty' ? new Response(null)
         : failure === 'length' ? new Response('x', {headers: {'Content-Length': String(asset.bytes + 1)}})
           : failure === 'oversized' ? new Response(new Uint8Array(asset.bytes + 1))
             : failure === 'truncated' ? new Response('x')
               : new Response(new Uint8Array(asset.bytes))
+    const cancel = bad.body ? vi.spyOn(bad.body, 'cancel') : undefined
     h.deps.fetch.mockResolvedValueOnce(bad)
     await h.loader.load('noto-sans-sc', 'github')
     expect(h.deps.fetch.mock.calls[0][0]).toContain('raw.githubusercontent.com')
     expect(h.deps.fetch.mock.calls[1][0]).toContain('cdn.jsdmirror.com')
+    expect(bad.body?.locked ?? false).toBe(false)
+    if (failure === 'http' || failure === 'length') expect(cancel).toHaveBeenCalledOnce()
     expect(h.deps.fetch).toHaveBeenCalledTimes(2)
     expect(h.cache.put).toHaveBeenCalledTimes(1)
     expect(h.states.at(-1)?.status).toBe('ready')
@@ -130,9 +282,10 @@ describe('字体下载、缓存和切换生命周期', () => {
     expect(h.states.at(-1)?.status).toBe('ready')
   })
 
-  it('缓存损坏会删除并重新下载，而不是把坏数据传入字体解析器', async () => {
+  it.each([false, true])('缓存损坏时删除失败=%s 仍重新下载并校验后注册字体', async deletionFails => {
     const h = harness()
     h.cache.match.mockResolvedValueOnce(new Response('corrupt'))
+    if (deletionFails) h.cache.delete.mockRejectedValueOnce(new Error('corrupt cache entry locked'))
     await h.loader.load('noto-sans-sc')
     expect(h.cache.delete).toHaveBeenCalledOnce()
     expect(h.deps.fetch).toHaveBeenCalledOnce()
@@ -159,8 +312,11 @@ describe('字体下载、缓存和切换生命周期', () => {
     const signal = h.deps.fetch.mock.calls[0][1]?.signal
     await h.loader.load('system')
     expect(signal?.aborted).toBe(true)
-    release(new Response(bytes('NotoSansSC.woff2')))
+    const lateBody = new ReadableStream<Uint8Array>()
+    const cancel = vi.spyOn(lateBody, 'cancel')
+    release(new Response(lateBody))
     await previous
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce())
     expect(h.states.at(-1)?.status).toBe('system')
     expect(h.deps.install).not.toHaveBeenCalled()
     expect(h.cache.put).not.toHaveBeenCalled()
@@ -202,13 +358,14 @@ describe('字体下载、缓存和切换生命周期', () => {
   it.each(['valid', 'oversized'])('在 %s 流清理期间切换，不继续缓存或重试旧选择', async kind => {
     const h = harness()
     const data = new Uint8Array(bytes('NotoSansSC.woff2'))
-    const response = new Response('placeholder')
-    const reader = {
-      read: vi.fn().mockResolvedValueOnce({done: false, value: kind === 'valid' ? data : new Uint8Array(data.length + 1)})
-        .mockResolvedValue({done: true}),
-      cancel: vi.fn(async () => { await h.loader.load('system') }),
-    }
-    vi.spyOn(response, 'body', 'get').mockReturnValue({getReader: () => reader} as unknown as ReadableStream<Uint8Array>)
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {controller.enqueue(kind === 'valid' ? data : new Uint8Array(data.length + 1)); controller.close()},
+    })
+    const response = new Response(body)
+    const reader = body.getReader()
+    const releaseLock = reader.releaseLock.bind(reader)
+    vi.spyOn(reader, 'releaseLock').mockImplementation(() => {releaseLock(); void h.loader.load('system')})
+    vi.spyOn(body, 'getReader').mockReturnValue(reader)
     h.deps.fetch.mockResolvedValueOnce(response)
     await h.loader.load('noto-sans-sc')
     expect(h.states.at(-1)?.status).toBe('system')
@@ -396,7 +553,7 @@ describe('字体任务队列和不可协作端口', () => {
     if (stage === 'read') {
       const response = new Response('placeholder')
       vi.spyOn(response, 'body', 'get').mockReturnValue({getReader: () => ({read: block,
-        cancel: () => Promise.resolve()})} as unknown as ReadableStream<Uint8Array>)
+        cancel: () => Promise.resolve()})} as unknown as NonNullable<Response['body']>)
       h.deps.fetch.mockResolvedValueOnce(response)
     }
     if (stage === 'digest') h.deps.digest = vi.fn().mockImplementationOnce(block).mockImplementation(digest)
@@ -412,28 +569,28 @@ describe('字体任务队列和不可协作端口', () => {
     }
     expect(h.states.at(-1)?.status).toBe('ready');expect(vi.getTimerCount()).toBe(0)
   })
-  it('流 cancel 不返回时也不阻塞成功下载和下一次选择', async () => {
-    const h = harness();const data = new Uint8Array(bytes('NotoSansSC.woff2'));const response = new Response('placeholder')
-    let release!: () => void;const stalled = new Promise<void>(resolve => {release = resolve})
-    const reader = {read: vi.fn().mockResolvedValueOnce({done: false, value: data}).mockResolvedValue({done: true}),
-      cancel: vi.fn(() => stalled)}
-    vi.spyOn(response, 'body', 'get').mockReturnValue({getReader: () => reader} as unknown as ReadableStream<Uint8Array>)
-    h.deps.fetch.mockResolvedValueOnce(response);let done = false
-    const job = h.loader.load('noto-sans-sc').then(() => {done = true})
-    await vi.waitFor(() => expect(reader.cancel).toHaveBeenCalledOnce())
-    await new Promise(resolve => setImmediate(resolve))
-    try {expect(done).toBe(true);expect(h.states.at(-1)?.status).toBe('ready')}
-    finally {release();await job}
+  it('超限流 cancel 不返回时也释放锁并完成备用源和下一次选择', async () => {
+    const h = harness();const asset = getInterfaceFontAssets('noto-sans-sc')[0]
+    const cancel = vi.fn(() => new Promise<void>(() => {}))
+    const body = new ReadableStream<Uint8Array>({start(controller) {controller.enqueue(new Uint8Array(asset.bytes + 1))}, cancel})
+    h.deps.fetch.mockResolvedValueOnce(new Response(body))
+    await h.loader.load('noto-sans-sc')
+    expect(cancel).toHaveBeenCalledOnce();expect(body.locked).toBe(false)
+    expect(h.states.at(-1)?.status).toBe('ready');expect(h.deps.fetch).toHaveBeenCalledTimes(2)
     await h.loader.load('system');expect(h.states.at(-1)?.status).toBe('system')
   })
   it('同时准备共享中文的两套缓存只调用一次中文解析注册', async () => {
-    const h = harness();await h.loader.load('inter');const reopened = createInterfaceFontLoader(h.deps)
+    const h = harness();await h.loader.load('inter');const digest = vi.spyOn(h.deps, 'digest');const reopened = createInterfaceFontLoader(h.deps)
     let release!: () => void;h.deps.install.mockClear();h.deps.install.mockImplementation(async asset => {
       if (asset.file === 'NotoSansSC.woff2') await new Promise<void>(resolve => {release = resolve})
     })
     const latin = reopened.loadCached('inter');const chinese = reopened.loadCached('noto-sans-sc')
-    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
-    await vi.waitFor(() => expect(h.deps.install).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => {
+      expect(release).toBeTypeOf('function')
+      expect(digest).toHaveBeenCalledTimes(3)
+      expect(h.deps.install).toHaveBeenCalledTimes(2)
+    })
+    await Promise.resolve();await Promise.resolve()
     release();expect(await latin).toBe(true);expect(await chinese).toBe(true)
     expect(h.deps.install.mock.calls.filter(([asset]) => asset.file === 'NotoSansSC.woff2')).toHaveLength(1)
   })
@@ -453,13 +610,19 @@ describe('字体任务队列和不可协作端口', () => {
     expect(current).not.toBe(old);release();await Promise.all([old, clear]);expect(await current).toBe(false)
     expect(h.entries.size).toBe(0)
   })
-  it.each(['throw', 'reject'])('流清理 %s 不隐藏成功下载或产生未处理拒绝', async kind => {
-    const h = harness();const data = new Uint8Array(bytes('NotoSansSC.woff2'));const response = new Response('placeholder')
-    const reader = {read: vi.fn().mockResolvedValueOnce({done: false, value: data}).mockResolvedValue({done: true}),
-      cancel: () => {if (kind === 'throw') throw new Error('cancel failed');return Promise.reject(new Error('cancel denied'))}}
-    vi.spyOn(response, 'body', 'get').mockReturnValue({getReader: () => reader} as unknown as ReadableStream<Uint8Array>)
+  it.each(['throw', 'reject'])('超限流清理 %s 不阻塞备用源或产生未处理拒绝', async kind => {
+    const h = harness();const asset = getInterfaceFontAssets('noto-sans-sc')[0]
+    const body = new ReadableStream<Uint8Array>({start(controller) {controller.enqueue(new Uint8Array(asset.bytes + 1))}})
+    const response = new Response(body)
+    const reader = body.getReader()
+    vi.spyOn(reader, 'cancel').mockImplementation(() => {
+      if (kind === 'throw') throw new Error('cancel failed')
+      return Promise.reject(new Error('cancel denied'))
+    })
+    vi.spyOn(body, 'getReader').mockReturnValue(reader)
     h.deps.fetch.mockResolvedValueOnce(response);await h.loader.load('noto-sans-sc')
-    expect(h.states.at(-1)?.status).toBe('ready');expect(h.deps.fetch).toHaveBeenCalledOnce()
+    expect(reader.cancel).toHaveBeenCalledOnce();expect(body.locked).toBe(false)
+    expect(h.states.at(-1)?.status).toBe('ready');expect(h.deps.fetch).toHaveBeenCalledTimes(2)
   })
   it('状态端口拒绝导致的失败任务从队列释放，后续清除和首屏缓存准备仍可恢复', async () => {
     const h = harness();let rejectState = true

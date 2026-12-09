@@ -7,6 +7,8 @@ import FeatureDemo from './FeatureDemo.vue'
 import TransferFlow from './TransferFlow.vue'
 import DemoSteps from './DemoSteps.vue'
 import SettingsGuide from './SettingsGuide.vue'
+import HighlightGuide from './HighlightGuide.vue'
+import ZoteroGuide from './ZoteroGuide.vue'
 import { useDemoPlayback } from './useDemoPlayback'
 const props = defineProps<{ kind: string; en?: boolean; compact?: boolean }>()
 const { lang } = useData()
@@ -108,7 +110,7 @@ const words = computed(
         t('查看对比结果', 'Show comparison'),
       ],
       userscript: [
-        t('脚本管理器 → FluentRead', 'Script manager → FluentRead'),
+        t('脚本管理器 → 流畅阅读', 'Script manager → FluentRead'),
         t('查看脚本启用示意', 'Show the enabled script'),
       ],
       email: [
@@ -237,6 +239,13 @@ const activeStage = computed(() => (step.value === 0 ? 0 : step.value < 3 ? 1 : 
     :kind="kind"
     :en="english"
   />
+  <HighlightGuide v-else-if="kind === 'highlight'" :en="english" />
+  <ZoteroGuide
+    v-else-if="kind === 'zotero-install' || kind === 'zotero-workflow' || kind === 'zotero-reading'"
+    :key="kind"
+    :kind="kind"
+    :en="english"
+  />
   <BrandReader v-else-if="kind === 'webpage'" :en="english" />
   <FeatureDemo v-else-if="kind === 'document'" kind="document" :en="english" />
   <SettingsGuide
@@ -251,6 +260,7 @@ const activeStage = computed(() => (step.value === 0 ? 0 : step.value < 3 ? 1 : 
         'rules',
         'stats',
         'learning',
+        'webdav',
       ].includes(kind)
     "
     :kind="kind"
@@ -305,7 +315,7 @@ const activeStage = computed(() => (step.value === 0 ? 0 : step.value < 3 ? 1 : 
                 : t('脚本管理器', 'Script manager')
             }}
           </span>
-          <b>{{ kind === 'settings' ? t('⌕ 目标语言', '⌕ Target language') : 'FluentRead' }}</b>
+          <b>{{ kind === 'settings' ? t('⌕ 目标语言', '⌕ Target language') : t('流畅阅读', 'FluentRead') }}</b>
           <div class="gv-rule-row">
             <span>
               {{
@@ -399,7 +409,7 @@ const activeStage = computed(() => (step.value === 0 ? 0 : step.value < 3 ? 1 : 
         </div>
         <div v-if="changed" class="gv-result">
           <strong>{{ t('识别与翻译', 'Recognition & translation') }}</strong>
-          <p>Stay curious → {{ t('保持好奇', 'Stay curious') }}</p>
+          <p>{{ t('Stay curious', '保持好奇') }} → {{ t('保持好奇', 'Stay curious') }}</p>
         </div>
       </template>
       <template v-else-if="kind === 'video'">
@@ -421,7 +431,7 @@ const activeStage = computed(() => (step.value === 0 ? 0 : step.value < 3 ? 1 : 
       <template v-else-if="['input', 'writing'].includes(kind)">
         <div class="gv-editor">
           <span>
-            {{ kind === 'writing' ? t('回复草稿', 'Reply draft') : t('输入框', 'Input field') }}
+            {{ kind === 'writing' ? t('回复草稿', 'Reply draft') : t('输入框 · 双语输出示例', 'Input field · bilingual output example') }}
           </span>
           <p>
             {{
@@ -458,7 +468,7 @@ const activeStage = computed(() => (step.value === 0 ? 0 : step.value < 3 ? 1 : 
             {{ t('Every language opens a new door.', '每一种语言都打开一扇新的门。') }}
           </blockquote>
           <p>{{ t('每一种语言都打开一扇新的门。', 'Every language opens a new door.') }}</p>
-          <small>FluentRead / example.com</small>
+          <small>{{ t('流畅阅读', 'FluentRead') }} / example.com</small>
         </div>
         <div v-else class="gv-sentence">
           <span>{{ t('你选中的好句子', 'Your selected sentence') }}</span>

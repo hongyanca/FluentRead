@@ -1,70 +1,339 @@
 <!--
  * @file src/features/settings/ui/LearningCenter.vue
- * 文件职责：把单词与句子、最近 30 天的阅读记录和长期学习笔记组织成统一的学习中心。
- * 主要内容：以轻量导航切换三个内容分区，集中展示本地保存说明和备份入口，支持从保存结果直达对应列表。
- * 模块边界：只组合 vocabulary 和 reading-assistant 的公开 UI；各 feature 继续拥有数据、请求、复习和删除生命周期。
+ * 文件职责：作为学习中心的统一顶层壳层，组织收藏与复习、阅读材料、阅读记录与学习笔记四个栏目，并提供紧凑的本机存储说明与备份快捷入口。
+ * 主要内容：在单一紧凑顶栏中提供带图标、标签与悬停说明的键盘可导航栏目切换（脚本版自动隐藏不支持的材料栏），右侧集中收纳本机存储护盾提示与备份恢复快捷图标按钮，移除各栏目重复描述与底部冗余折叠区；四个业务面板统一通过 defineAsyncComponent 按需加载，保留实时可见性 getter 透传、外层 KeepAlive 兼容、延迟加载态与重载错误恢复。
+ * 模块边界：只组合 vocabulary、reading-assistant 与 learning-memory 的公开 UI 面板及共享图标原语；各子栏目独立拥有数据读写与生命周期，页面重载与全局导航由外层 Options 壳层处理。
  -->
 <template>
   <div id="settings-vocabulary" class="fr-learning-center">
     <header class="fr-learning-center-header">
-      <SegmentedControl v-model="activeTab" :options="tabs" :label="t('learning.content')" />
+      <div
+        ref="tabListElement"
+        class="fr-learning-tabs"
+        role="radiogroup"
+        :aria-label="lc['shell.navLabel']"
+      >
+        <component
+          :is="tooltipComponent"
+          v-for="(tab, index) in tabs"
+          :key="tab.value"
+          :content="tab.tooltip"
+          :disabled="activeTab === tab.value"
+          :persistent="false"
+          :show-after="320"
+          :teleported="tooltipTeleported"
+          placement="top"
+          popper-class="fr-learning-tab-tooltip"
+        >
+          <span class="fr-learning-tab-host">
+            <button
+              type="button"
+              role="radio"
+              class="fr-learning-tab"
+              :class="{active: activeTab === tab.value}"
+              :data-option-index="index"
+              :data-learning-tab="tab.value"
+              :aria-checked="activeTab === tab.value"
+              :tabindex="activeTab === tab.value ? 0 : -1"
+              :title="useFloatingTooltip ? undefined : tab.tooltip"
+              @click="selectTab(tab.value)"
+              @keydown="handleTabKeydown($event, index)"
+            >
+              <UiIcon :name="tab.icon" :size="15" />
+              <span>{{ tab.label }}</span>
+            </button>
+          </span>
+        </component>
+      </div>
+      <div class="fr-learning-utilities">
+        <IconActionButton
+          icon="shield"
+          :label="lc['shell.localStorageLabel']"
+          :tooltip="lc['shell.localStorageTip']"
+          placement="bottom-end"
+          data-learning-utility="storage"
+        />
+        <IconActionButton
+          icon="download"
+          :label="lc['shell.backupLabel']"
+          :tooltip="lc['shell.backupTip']"
+          placement="bottom-end"
+          data-learning-utility="backup"
+          @click="emit('navigate', 'settings-data')"
+        />
+      </div>
     </header>
-    <p v-if="activeTab === 'saved'" class="fr-learning-center-purpose">{{ t(`learning.${activeTab}Description`) }}</p>
-    <VocabularyBook v-if="activeTab === 'saved'" @navigate="emit('navigate', $event)" />
-    <HarnessReadingHistory v-else-if="activeTab === 'history'" />
-    <LearningMemoryManager v-else :enabled="memoryEnabled" @navigate="emit('navigate', $event)" />
-    <footer class="fr-learning-local">
-      <details class="fr-learning-storage" @keydown.esc.stop.prevent="($event.currentTarget as HTMLDetailsElement).open = false">
-        <summary><UiIcon name="shield" :size="14" />{{ t('learning.localStorage') }}<UiIcon name="chevron-down" :size="12" /></summary>
-        <p>{{ t('learning.retention') }}<br>{{ t('learning.localStorageHelp') }}</p>
-      </details>
-      <button type="button" @click="emit('navigate', 'settings-data')">{{ t('learning.backup') }}</button>
-    </footer>
+
+    <div class="fr-learning-center-body">
+      <VocabularyBook v-if="activeTab === 'saved'" :is-visible="isPanelVisible" @navigate="emit('navigate', $event)" />
+      <MaterialWorkspace v-else-if="materialWorkspaceAvailable && activeTab === 'materials'" :is-visible="isPanelVisible" @navigate="emit('navigate', $event)" @open-tab="activeTab = $event" />
+      <HarnessReadingHistory v-else-if="activeTab === 'history'" :is-visible="isPanelVisible" />
+      <LearningMemoryManager v-else :enabled="memoryEnabled" :is-visible="isPanelVisible" @navigate="emit('navigate', $event)" />
+    </div>
   </div>
 </template>
-<script setup lang="ts">
-import {computed, onBeforeUnmount, ref, watch} from 'vue'
-import {VocabularyBook} from '@/src/features/vocabulary/ui/public'
-import {HarnessReadingHistory} from '@/src/features/reading-assistant/public'
-import {useUiI18n} from '@/src/ui/i18n'
-import SegmentedControl from './components/SegmentedControl.vue'
-import UiIcon from '@/src/ui/components/UiIcon.vue'
-import LearningMemoryManager from './LearningMemoryManager.vue'
-import {config, configReady, subscribeConfig} from '@/src/services/config/store'
 
-const emit = defineEmits<{navigate: [section: string]}>()
-const {t} = useUiI18n()
-const props = defineProps<{initialTab?: string}>()
-const activeTab = ref(['saved', 'history', 'memory'].includes(props.initialTab || '') ? props.initialTab! : 'saved')
-watch(() => props.initialTab, tab => { if (tab && ['saved', 'history', 'memory'].includes(tab)) activeTab.value = tab })
+<script setup lang="ts">
+import {computed, defineAsyncComponent, h, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch, type FunctionalComponent} from 'vue'
+import {ElTooltip} from 'element-plus'
+import * as vocabularyUi from '@/src/features/vocabulary/ui/public'
+import {useUiI18n} from '@/src/ui/i18n'
+import {getLearningCenterMessages} from '@/src/core/i18n/messages/learningCenter'
+import UiIcon from '@/src/ui/components/UiIcon.vue'
+import IconActionButton from '@/src/ui/components/IconActionButton.vue'
+import {config, configReady, subscribeConfig} from '@/src/services/config/store'
+import {browserCapabilities} from '@/src/platform/browser/capabilities'
+
+const emit = defineEmits<{navigate: [section: string]; reload: [tab: string]}>()
+const {language, t} = useUiI18n()
+const lc = computed(() => getLearningCenterMessages(language.value))
+const props = defineProps<{initialTab?: string; isVisible?: () => boolean}>()
+
+const PassThrough: FunctionalComponent = (_props, {slots}) => slots.default?.()
+const useFloatingTooltip = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+const tooltipComponent = useFloatingTooltip ? ElTooltip : PassThrough
+const tabListElement = ref<HTMLElement | null>(null)
+const tooltipTeleported = ref(false)
+const keptAliveVisible = ref(true)
+const viewActive = computed(() => (props.isVisible?.() ?? true) && keptAliveVisible.value)
+function isPanelVisible(): boolean {return viewActive.value}
+
+let pendingTabFocus: number | null = null
+function cancelPendingTabFocus(): void {
+  if (pendingTabFocus === null) return
+  cancelAnimationFrame(pendingTabFocus)
+  pendingTabFocus = null
+}
+
+onActivated(() => {keptAliveVisible.value = true})
+onDeactivated(() => {keptAliveVisible.value = false; cancelPendingTabFocus()})
+
+const materialWorkspaceAvailable = browserCapabilities.browser !== 'userscript'
+function resolveTab(tab?: string): string | undefined {
+  if (tab === 'materials' && !materialWorkspaceAvailable) return 'saved'
+  return tab && ['saved', 'materials', 'history', 'memory'].includes(tab) ? tab : undefined
+}
+const activeTab = ref(resolveTab(props.initialTab) ?? 'saved')
+watch(() => props.initialTab, tab => {
+  const nextTab = resolveTab(tab)
+  if (nextTab) activeTab.value = nextTab
+})
+
+const PanelLoading = () => h('p', {class: 'fr-learning-load', role: 'status'}, t('common.loading'))
+const PanelLoadError = () => h('div', {class: 'fr-learning-load', role: 'alert'}, [
+  h('p', t('learning.panelLoadError')),
+  h('button', {type: 'button', onClick: () => emit('reload', activeTab.value)}, t('learning.reloadPage')),
+])
+
+const VocabularyBook = vocabularyUi.VocabularyBook
+const MaterialWorkspace = defineAsyncComponent({
+  loader: async () => 'loadMaterialWorkspace' in vocabularyUi && typeof vocabularyUi.loadMaterialWorkspace === 'function'
+    ? await vocabularyUi.loadMaterialWorkspace()
+    : await vocabularyUi.MaterialWorkspace,
+  loadingComponent: PanelLoading,
+  errorComponent: PanelLoadError,
+})
+const HarnessReadingHistory = defineAsyncComponent({
+  loader: () => import('@/src/features/reading-assistant/ui/public').then(module => module.HarnessReadingHistory),
+  loadingComponent: PanelLoading,
+  errorComponent: PanelLoadError,
+})
+const LearningMemoryManager = defineAsyncComponent({
+  loader: () => import('./LearningMemoryManager.vue'),
+  loadingComponent: PanelLoading,
+  errorComponent: PanelLoadError,
+})
+
 const memoryEnabled = ref(config.harness.memoryEnabled)
 let mounted = true
-const unsubscribe = subscribeConfig(nextConfig => { memoryEnabled.value = nextConfig.harness.memoryEnabled })
-void configReady.then(() => { if (mounted) memoryEnabled.value = config.harness.memoryEnabled }).catch(() => undefined)
-onBeforeUnmount(() => { mounted = false; unsubscribe() })
+const unsubscribe = subscribeConfig(nextConfig => {memoryEnabled.value = nextConfig.harness.memoryEnabled})
+void configReady.then(() => {if (mounted) memoryEnabled.value = config.harness.memoryEnabled}).catch(() => undefined)
+
+onMounted(() => {
+  const root = tabListElement.value!.getRootNode() as {host?: unknown}
+  tooltipTeleported.value = useFloatingTooltip && !root.host
+})
+onBeforeUnmount(() => {
+  mounted = false
+  cancelPendingTabFocus()
+  unsubscribe()
+})
+
 const tabs = computed(() => [
-  {value: 'saved', label: t('learning.saved')},
-  {value: 'history', label: t('learning.history')},
-  {value: 'memory', label: t('learning.memory')},
+  {value: 'saved', icon: 'book', label: lc.value['tabs.saved'], tooltip: lc.value['tabs.savedTip']},
+  ...(materialWorkspaceAvailable ? [{value: 'materials', icon: 'card', label: lc.value['tabs.materials'], tooltip: lc.value['tabs.materialsTip']}] : []),
+  {value: 'history', icon: 'history', label: lc.value['tabs.history'], tooltip: lc.value['tabs.historyTip']},
+  {value: 'memory', icon: 'pen', label: lc.value['tabs.memory'], tooltip: lc.value['tabs.memoryTip']},
 ])
+
+function selectTab(value: string): void {
+  cancelPendingTabFocus()
+  activeTab.value = value
+}
+
+function handleTabKeydown(event: KeyboardEvent, currentIndex: number): void {
+  const count = tabs.value.length
+  let nextIndex: number
+  if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = (currentIndex + 1) % count
+  else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIndex = (currentIndex - 1 + count) % count
+  else if (event.key === 'Home') nextIndex = 0
+  else if (event.key === 'End') nextIndex = count - 1
+  else return
+  event.preventDefault()
+  cancelPendingTabFocus()
+  const nextValue = tabs.value[nextIndex].value
+  const list = tabListElement.value!
+  const origin = event.currentTarget
+  pendingTabFocus = requestAnimationFrame(() => {
+    pendingTabFocus = null
+    const root = list.getRootNode() as Document | ShadowRoot
+    if (list.isConnected && root.activeElement === origin && activeTab.value === nextValue) {
+      list.querySelector<HTMLButtonElement>(`button[data-option-index="${nextIndex}"]`)!.focus()
+    }
+  })
+  activeTab.value = nextValue
+}
 </script>
+
 <style scoped>
-.fr-learning-center { width:min(100%,1080px); margin-inline:auto; color:var(--ink); }
-.fr-learning-center-header { margin-bottom:18px; border-bottom:1px solid var(--line); }
-.fr-learning-center-header :deep(.segmented-control) { width:fit-content; max-width:100%; padding:0; border:0; border-radius:0; background:transparent; gap:26px; }
-.fr-learning-center-header :deep(.segmented-control button) { min-height:44px; padding:8px 1px 12px; border-radius:0; border-bottom:2px solid transparent; font-size:13px; font-weight:500; }
-.fr-learning-center-header :deep(.segmented-control button.active) { border-bottom-color:var(--brand); background:transparent; box-shadow:none; font-weight:650; }
-.fr-learning-center-purpose { margin:0 0 20px; color:var(--muted); font-size:12px; line-height:1.7; }
-.fr-learning-local { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin-top:24px; padding-top:14px; border-top:1px solid var(--line); color:var(--muted); font-size:11px; }
-.fr-learning-local button { flex:none; padding:3px 0; border:0; background:transparent; color:var(--muted); font:inherit; cursor:pointer; }
-.fr-learning-local button:hover { color:var(--brand-strong); }
-.fr-learning-center .fr-learning-local .fr-learning-storage > summary { display:flex; align-items:center; gap:6px; min-height:22px; margin:0; padding:0; border:0; border-radius:0; color:var(--muted); background:transparent; font:inherit; font-weight:400; cursor:pointer; list-style:none; }
-.fr-learning-center .fr-learning-local .fr-learning-storage > summary::after { display:none; content:none; }
-.fr-learning-storage summary::-webkit-details-marker { display:none; }
-.fr-learning-storage p { margin:8px 0 0; font-size:11px; line-height:1.8; }
-.fr-learning-local button:focus-visible,.fr-learning-storage summary:focus-visible { outline:2px solid var(--brand); outline-offset:3px; }
-@media (max-width:600px) {
-  .fr-learning-center-header :deep(.segmented-control) { width:100%; gap:14px; }
-  .fr-learning-center-header :deep(.segmented-control button) { font-size:12px; }
+.fr-learning-center {
+  width: min(100%, 1080px);
+  margin-inline: auto;
+  color: var(--ink);
+}
+
+.fr-learning-center-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fr-space-3, 12px);
+  margin-bottom: var(--fr-space-4, 16px);
+  border-bottom: 1px solid var(--line);
+}
+
+.fr-learning-tabs {
+  display: flex;
+  align-items: center;
+  gap: var(--fr-space-5, 20px);
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.fr-learning-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.fr-learning-tab-host {
+  display: inline-flex;
+  flex: none;
+}
+
+.fr-learning-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  min-height: 42px;
+  padding: 8px 2px 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--fr-text-base, 13px);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--fr-duration-instant, 120ms) var(--fr-ease-out, ease),
+    border-color var(--fr-duration-instant, 120ms) var(--fr-ease-out, ease);
+}
+
+.fr-learning-tab:hover {
+  color: var(--ink);
+}
+
+.fr-learning-tab.active {
+  color: var(--brand-strong);
+  border-bottom-color: var(--brand);
+  font-weight: 600;
+}
+
+.fr-learning-tab:focus-visible {
+  outline: var(--fr-focus-width, 2px) solid var(--fr-focus-color, var(--brand-strong));
+  outline-offset: -2px;
+  border-radius: var(--fr-radius-xs, 6px);
+}
+
+.fr-learning-utilities {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: var(--fr-space-1, 4px);
+  padding-bottom: 4px;
+}
+
+.fr-learning-center-body {
+  min-width: 0;
+}
+
+.fr-learning-center :deep(.fr-learning-load) {
+  padding: var(--fr-space-4, 16px);
+  color: var(--muted);
+  font-size: var(--fr-text-sm, 12px);
+  line-height: 1.7;
+}
+
+.fr-learning-center :deep(.fr-learning-load p) {
+  margin: 0;
+}
+
+.fr-learning-center :deep(.fr-learning-load button) {
+  margin-top: var(--fr-space-3, 12px);
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--fr-radius-sm, 8px);
+  background: var(--surface);
+  color: var(--brand-strong);
+  font: inherit;
+  cursor: pointer;
+}
+
+.fr-learning-center :deep(.fr-learning-load button:focus-visible) {
+  outline: var(--fr-focus-width, 2px) solid var(--fr-focus-color, var(--brand-strong));
+  outline-offset: 2px;
+}
+
+@media (max-width: 600px) {
+  .fr-learning-center-header {
+    gap: var(--fr-space-2, 8px);
+  }
+
+  .fr-learning-tabs {
+    gap: var(--fr-space-3, 12px);
+  }
+
+  .fr-learning-tab-host {
+  display: inline-flex;
+  flex: none;
+}
+
+.fr-learning-tab {
+    font-size: var(--fr-text-sm, 12px);
+    gap: 5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fr-learning-tab-host {
+  display: inline-flex;
+  flex: none;
+}
+
+.fr-learning-tab {
+    transition: none;
+  }
 }
 </style>

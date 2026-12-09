@@ -1,35 +1,32 @@
 /**
  * @file src/core/translation/text.ts
  *
- * 文件职责：提取和校验候选中的可读文本，拒绝标识符、独立时间与数值（含拆分行内节点的展示）、空白、扩展译文及脚本、表单或敏感区域的节点。
- * 主要内容：提供文本规范化、仅确认至少两个 Unicode 字母的 meaningful 判定与共享的 identifier 模式判定、元素与文本节点保护检查、嵌套 tooltip 来源隔离、WeakMap 状态缓存和受预算约束的深度扫描，避免在大型 DOM 上无限遍历。 可核对的公开符号包括 normalizeTranslationText、isIdentifierLikeText、isMeaningfulTranslationText、setMinimumTranslationTextLength、isTranslationTextNodeProtected、TranslationTextProtectionCache、createTranslationTextProtectionCache、isTranslationTextElementProtected、hasMeaningfulTranslationTextInNodes。
+ * 文件职责：提取和校验候选中的可读文本，拒绝标识符、独立时间与数值（含拆分行内节点的展示）、空白、扩展译文及脚本、表单或敏感区域的节点；已准备的 man 手册 PRE 只允许受信且仍为自然语言的说明段提供来源。
+ * 主要内容：提供文本规范化、仅确认至少两个 Unicode 字母的 meaningful 判定与共享的 identifier 模式判定、元素与文本节点保护检查、嵌套 tooltip 来源隔离、WeakMap 状态缓存和受预算约束的深度扫描；语言预检副本保留真实行内邻接，优先按计算后的 CSS display 识别块边界、跳过行内空元素、折叠普通 white-space 软换行，并在同块内受保护行内文本处用 U+FFFD 阻断串词而不切断句子，不改动翻译槽。 可核对的公开符号包括 normalizeTranslationText、isIdentifierLikeText、isMeaningfulTranslationText、setMinimumTranslationTextLength、isTranslationTextNodeProtected、TranslationTextProtectionCache、createTranslationTextProtectionCache、isTranslationTextElementProtected、hasMeaningfulTranslationTextInNodes。
  * 模块边界：本文件属于可独立测试的 core 候选领域；可以读取传入 DOM 以计算结果，但不访问配置存储、不调用 provider、不注册页面监听器，也不负责译文渲染或 feature 生命周期；文本语言与同目标跳过统一由 src/core/language 判断。
  */
 
 import {
+    createSynchronousDomReadCache,
+    getActiveDomReadCache,
+    getCachedComputedStyle,
     getTranslatableControlValueAttribute,
     isTextInNestedTranslationTooltip,
     getComposedParent,
     getElementTagName,
     isProtectedDescendantElement,
     maxComposedAncestorDepth,
+    withSynchronousDomReadCache,
 } from './dom';
 import type {TranslationTextProtectionOptions} from './dom';
+import {isUnpreparedManpageText} from './manpage';
 import {isNonTranslatableLiveData} from './liveData';
+import {isAcronymWord, isMixedCaseName, isNameVariantWord, isTechnicalAbbreviation} from '@/src/core/language/technicalTokens';
+import {isLatinFunctionWord} from '@/src/core/language/lexicon';
 import {
     DEFAULT_MIN_TRANSLATION_TEXT_LENGTH,
     normalizeMinTranslationTextLength,
 } from '@/src/core/config/pageTranslation';
-
-/** 注入网页前按用户正则移除模型标记；空值或无效表达式保留原译文。 */
-export function applyTranslationOutputFilter(text: string, pattern: string): string {
-    if (!pattern.trim()) return text;
-    try {
-        return text.replace(new RegExp(pattern, 'gs'), '');
-    } catch {
-        return text;
-    }
-}
 
 const identifierPatterns = [
     /^https?:\/\/\S+$/iu,
@@ -44,10 +41,32 @@ const identifierPatterns = [
 ];
 
 export function normalizeTranslationText(value: string): string {
+    const length = value.length;
+    if (length === 0) return '';
+    // 无首尾空白、无连续空格且无非常规空白时原样返回，避免每节点构造正则匹配。
+    if (value.charCodeAt(0) > 0x20 && value.charCodeAt(length - 1) > 0x20) {
+        let prevSpace = false;
+        let clean = true;
+        for (let index = 0; index < length; index += 1) {
+            const code = value.charCodeAt(index);
+            if (code === 0x20) {
+                if (prevSpace) { clean = false; break; }
+                prevSpace = true;
+                continue;
+            }
+            prevSpace = false;
+            if (code < 0x20 || (code >= 0x80 && (code === 0xA0 || code === 0x3000 || code === 0xFEFF || (code >= 0x1680 && code <= 0x205F)))) {
+                clean = false;
+                break;
+            }
+        }
+        if (clean) return value;
+    }
     return value.replace(/[\s\u3000]+/gu, ' ').trim();
 }
 
 function matchesIdentifierPatterns(text: string): boolean {
+    if (text.includes(' ')) return false;
     return identifierPatterns.some((pattern) => pattern.test(text));
 }
 
@@ -58,6 +77,26 @@ export function isIdentifierLikeText(value: string): boolean {
 
 // 非全局匹配确认第二个字母后即可结束，不为长正文分配全部字母的结果数组。
 const meaningfulLetters = /\p{L}.*?\p{L}/u;
+
+function hasAtLeastTwoLetters(text: string): boolean {
+    let letters = 0;
+    for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        if ((code >= 0x41 && code <= 0x5A) || (code >= 0x61 && code <= 0x7A)
+            || (code >= 0x4E00 && code <= 0x9FFF)
+            || (code >= 0x3041 && code <= 0x3096)
+            || (code >= 0x30A1 && code <= 0x30FA)
+            || (code >= 0xAC00 && code <= 0xD7A3)) {
+            if (++letters >= 2) return true;
+        } else if (code >= 0x80) {
+            return meaningfulLetters.test(text);
+        }
+    }
+    return false;
+}
+
+// 社交平台纯提及（含多 @handle、Mastodon 联邦句柄、u/user）、URL、邮箱与纯数字编号本身不可译。
+const nonTranslatableSocialTokens = /(?:https?:\/\/\S+|(?:^|(?<=[\s,，;；/·•|(（[【]))(?:@[\p{L}\p{N}_-]+(?:[.@][\p{L}\p{N}_-]+)*|u\/[\p{L}\p{N}_-]+|#[0-9]+)(?=$|[\s,，.。!！?？;；:：/·•|)）\]】]))/gu;
 
 // 阈值由应用层在读取配置后注入；core 自身不访问存储，默认与历史行为一致。
 let minimumTranslationTextLength = DEFAULT_MIN_TRANSLATION_TEXT_LENGTH;
@@ -70,10 +109,15 @@ export function setMinimumTranslationTextLength(value: unknown): number {
 
 export function isMeaningfulTranslationText(value: string): boolean {
     const text = normalizeTranslationText(value);
-    if (!text || matchesIdentifierPatterns(text) || isNonTranslatableLiveData(text)) return false;
-    // 字符长度按用户设定过滤短碎片；字母数仍保留原有的纯符号与编号防护。
-    if (text.length < minimumTranslationTextLength) return false;
-    return meaningfulLetters.test(text);
+    // 先过滤肯定不合阈值的短碎片，避免对其重复执行标识符和时间数值识别。
+    if (!text || text.length < minimumTranslationTextLength) return false;
+    if (matchesIdentifierPatterns(text) || isNonTranslatableLiveData(text)) return false;
+    if (text.includes('@') || text.includes('://') || text.includes('u/') || text.includes('#')) {
+        const remaining = normalizeTranslationText(text.replace(nonTranslatableSocialTokens, ' '));
+        if (!remaining || matchesIdentifierPatterns(remaining) || isNonTranslatableLiveData(remaining)) return false;
+        return hasAtLeastTwoLetters(remaining);
+    }
+    return hasAtLeastTwoLetters(text);
 }
 
 export function isTranslationTextNodeProtected(
@@ -84,7 +128,7 @@ export function isTranslationTextNodeProtected(
     protectionCache = createTranslationTextProtectionCache(),
 ): boolean {
     const parent = node.parentElement;
-    if (!parent || isNonTranslatableLiveData(node.nodeValue ?? '')) return true;
+    if (!parent || isUnpreparedManpageText(node) || isNonTranslatableLiveData(node.nodeValue ?? '')) return true;
     // 同一次同步提取中的文本节点共享祖先；调用方传入缓存时只在相同判定参数下复用。
     return isTranslationTextElementProtected(
         parent,
@@ -95,16 +139,151 @@ export function isTranslationTextNodeProtected(
     );
 }
 
+const languageContextBlockTags = /^(?:address|article|aside|blockquote|dd|div|dl|dt|figcaption|figure|footer|h[1-6]|header|li|main|nav|ol|p|pre|section|table|tbody|td|tfoot|th|thead|tr|ul)$/u;
+const languageContextInlineDisplay = /^(?:none$|contents$|inline|ruby)/u;
+
+function readComputedStyle(element: Element): CSSStyleDeclaration | undefined {
+    return getCachedComputedStyle(element) ?? undefined;
+}
+
+/** 只供识别副本区分相邻行内文字和不同语义块；优先遵守真实 CSS display，不反向依赖候选 layout 模块。 */
+function languageContextBlockOwner(element: Element | null, cache: WeakMap<Element, Element | null>): Element | null {
+    const chain: Element[] = [];
+    let current: Element | null = element;
+    while (current && !cache.has(current) && chain.length < maxComposedAncestorDepth) {
+        const display = readComputedStyle(current)?.display;
+        if (display) {
+            if (!languageContextInlineDisplay.test(display)) break;
+        } else if (languageContextBlockTags.test(getElementTagName(current))) {
+            break;
+        }
+        chain.push(current);
+        current = getComposedParent(current);
+    }
+    const owner = current && cache.has(current) ? cache.get(current)! : current;
+    for (const item of chain) cache.set(item, owner);
+    if (current) cache.set(current, owner);
+    return owner;
+}
+
+/** 与文本保护使用同一 composed 祖先，跨 ShadowRoot host 且只读取当前候选 roots；每个祖先只查询一次。 */
+function languageContextCodeOwner(element: Element, cache: WeakMap<Element, Element | null>): Element | null {
+    const chain: Element[] = [];
+    let current: Element | null = element;
+    while (current && !cache.has(current) && chain.length < maxComposedAncestorDepth) {
+        if (getElementTagName(current) === 'code') break;
+        chain.push(current);
+        current = getComposedParent(current);
+    }
+    const owner = current && cache.has(current) ? cache.get(current)! : current && getElementTagName(current) === 'code' ? current : null;
+    for (const item of chain) cache.set(item, owner);
+    if (current) cache.set(current, owner);
+    return owner;
+}
+
+type InlineCodeLanguageContext = 'name' | 'identifier' | 'neutral';
+
+/** 名称保留字形；明确短标识符成为无字母原子，自然代码只留不串词的中性边界。 */
+function inlineCodeLanguageContext(element: Element): InlineCodeLanguageContext {
+    // 后代元素可能换行、隐藏或另有保护；复杂代码只留边界，不用 textContent 折叠名称。
+    if (element.childElementCount > 0) return 'neutral';
+    const value = element.textContent!.trim();
+    if (value.length > 64) return 'neutral';
+    const words = value.split(/[ \t/→-]+/u);
+    const hasFunctionWord = (word: string): boolean => isLatinFunctionWord(word.toLowerCase());
+    const named = words.length <= 3 && words.every((word, index) => {
+        const technical = isTechnicalAbbreviation(word);
+        const variant = index > 0 && isNameVariantWord(word) && (isAcronymWord(words[0]!) || isMixedCaseName(words[0]!));
+        return ((technical && isAcronymWord(word)) || variant || !hasFunctionWord(word))
+            && (technical || isMixedCaseName(word) || isAcronymWord(word) || /^[A-Z][a-z]{1,23}$/u.test(word));
+    });
+    if (named) return 'name';
+    if (!words.some(hasFunctionWord) && (/^[a-z][\w$]{0,23}$/u.test(value)
+        || /^[a-z][\w$]*(?:→[a-z][\w$]*(?:[ \t][a-z][\w$]*){0,2})+$/u.test(value))) return 'identifier';
+    return 'neutral';
+}
+
 function collectReadableText(
     roots: readonly Node[],
     shouldStayOriginal?: (element: Element) => boolean,
     ignoredExtensionElement?: Element,
     protectionOptions?: TranslationTextProtectionOptions,
+    protectionCache = createTranslationTextProtectionCache(),
 ): string {
+    const activeCache = getActiveDomReadCache();
+    if (!activeCache) {
+        return withSynchronousDomReadCache(createSynchronousDomReadCache(), () =>
+            collectReadableText(roots, shouldStayOriginal, ignoredExtensionElement, protectionOptions, protectionCache));
+    }
     const parts: string[] = [];
+    const languageContext = protectionOptions?.includeInlineCodeForLanguage === true;
+    const blockOwners = new WeakMap<Element, Element | null>();
+    const codeOwners = new WeakMap<Element, Element | null>();
+    const codeContexts = new WeakMap<Element, InlineCodeLanguageContext>();
+    const emittedCodes = new WeakSet<Element>();
+    let previousBlock: Element | null | undefined;
+    let previousRoot: Node | undefined;
+    const append = (node: Text, root: Node): void => {
+        if (!languageContext) {
+            const value = normalizeTranslationText(node.nodeValue ?? '');
+            if (value) parts.push(value);
+            return;
+        }
+        const block = languageContextBlockOwner(node.parentElement!, blockOwners);
+        if (previousBlock !== undefined && previousBlock !== block) parts.push('\n');
+        previousBlock = block;
+        const code = languageContextCodeOwner(node.parentElement!, codeOwners);
+        if (code) {
+            // 只以当前 root 完整覆盖的代码判定资格，不从未提供的兄弟 Text 借名称或结构。
+            const completeCode = root.contains(code);
+            let context = completeCode ? codeContexts.get(code) : 'neutral';
+            if (context === undefined) {
+                context = inlineCodeLanguageContext(code);
+                codeContexts.set(code, context);
+            }
+            if (context !== 'name') {
+                if (!completeCode || !emittedCodes.has(code)) {
+                    // U+FFFC 表示明确代码原子；U+FFFD 只阻断名称串联，不提供技术锚点。
+                    parts.push(context === 'identifier' ? '\uFFFC' : '\uFFFD');
+                    if (completeCode) emittedCodes.add(code);
+                }
+                return;
+            }
+        }
+        let value = node.nodeValue ?? '';
+        if (/[\r\n]/u.test(value)) {
+            const whiteSpace = readComputedStyle(node.parentElement!)?.whiteSpace;
+            if (whiteSpace && !/^(?:pre|break-spaces)/u.test(whiteSpace)) value = value.replace(/\r\n?|\n/gu, ' ');
+        }
+        parts.push(value);
+    };
+    const appendProtectedBoundary = (node: Text): void => {
+        const block = languageContextBlockOwner(node.parentElement, blockOwners);
+        if (previousBlock !== undefined && block !== previousBlock) {
+            parts.push('\n');
+            previousBlock = block;
+        } else {
+            // 同块内受保护行内文本用 U+FFFD 阻断串词，不借换行切断句子。
+            parts.push('\uFFFD');
+        }
+    };
     // 每个文本节点都要复核完整祖先链；长文章中相邻文本共享祖先，逐节点重算会随正文规模二次增长。
-    const protectionCache = createTranslationTextProtectionCache();
+    const appendElementBoundary = (element: Element): void => {
+        // 空块也会分开可见行；隐藏、保护或行内空元素（如 img）没有可读块边界。
+        if (isTranslationTextElementProtected(element, shouldStayOriginal, protectionCache, protectionOptions, ignoredExtensionElement)) return;
+        const tag = getElementTagName(element);
+        if (tag === 'br') {
+            parts.push('\n');
+            return;
+        }
+        if (tag === 'img') return;
+        const block = languageContextBlockOwner(element, blockOwners);
+        if (previousBlock !== undefined && previousBlock !== block) parts.push('\n');
+        previousBlock = block;
+    };
     for (const root of roots) {
+        if (languageContext && previousRoot && previousRoot.nextSibling !== root) parts.push('\n');
+        previousRoot = root;
         if (root.nodeType === 3) {
             const textNode = root as Text;
             if (!isTranslationTextNodeProtected(
@@ -114,27 +293,40 @@ function collectReadableText(
                 protectionOptions,
                 protectionCache,
             )) {
-                const value = normalizeTranslationText(textNode.nodeValue ?? '');
-                if (value) parts.push(value);
+                append(textNode, root);
+            } else if (languageContext) {
+                appendProtectedBoundary(textNode);
             }
             continue;
         }
         if (root.nodeType !== 1) continue;
         const element = root as Element;
+        if (languageContext) {
+            // walker 不访问根本身，根级换行和空块仍须保留真实边界。
+            appendElementBoundary(element);
+            if (getElementTagName(element) === 'br') continue;
+        }
         // 按钮型 input 的可见标签只存在于 value 属性里。仅当它本身就是候选根时才读取：
         // 外层容器的译文经由文本槽或双语骨架渲染，无法写回子元素属性，把属性文本混进去
         // 只会让服务端翻译一段永远显示不出来的内容。
         const controlValueAttribute = getTranslatableControlValueAttribute(element);
         if (controlValueAttribute) {
             // 属性判定已确认该标签存在且非空白，这里只做与文本节点一致的空白归一。
-            parts.push(normalizeTranslationText(element.getAttribute(controlValueAttribute)!));
+            const value = normalizeTranslationText(element.getAttribute(controlValueAttribute)!);
+            if (languageContext) parts.push('\n', value, '\n');
+            else parts.push(value);
             continue;
         }
         const document = element.ownerDocument;
         if (!document?.createTreeWalker) continue;
-        const walker = document.createTreeWalker(element, 4);
+        const walker = document.createTreeWalker(element, languageContext ? 5 : 4);
         let current = walker.nextNode();
         while (current) {
+            if (current.nodeType === 1) {
+                appendElementBoundary(current as Element);
+                current = walker.nextNode();
+                continue;
+            }
             const textNode = current as Text;
             if (!isTextInNestedTranslationTooltip(textNode, element) && !isTranslationTextNodeProtected(
                 textNode,
@@ -143,13 +335,16 @@ function collectReadableText(
                 protectionOptions,
                 protectionCache,
             )) {
-                const value = normalizeTranslationText(textNode.nodeValue ?? '');
-                if (value) parts.push(value);
+                append(textNode, root);
+            } else if (languageContext) {
+                appendProtectedBoundary(textNode);
             }
             current = walker.nextNode();
         }
     }
-    return normalizeTranslationText(parts.join(' '));
+    // 换行分开正文句子，不把不同可见行或保护边界两侧的外语拼成一个名称。
+    return languageContext ? parts.join('').replace(/[\t \u3000]+/gu, ' ').trim()
+        : normalizeTranslationText(parts.join(' '));
 }
 
 const discoveryTextNodeBudget = 256;
@@ -174,9 +369,18 @@ const liveDataInlineTags = new Set(['a', 'abbr', 'b', 'bdi', 'bdo', 'br', 'cite'
 
 /** 有界读取同行内展示值；跳过禁译后代，不跨段落把数值和普通单位拼成时长。 */
 function isLiveDataDisplay(element: Element, isProtected: (element: Element) => boolean): boolean {
-    const stack: Node[] = [element];
+    const first = element.firstChild;
+    if (!first) return false;
+    if (!first.nextSibling && first.nodeType === 3) {
+        const value = first.nodeValue ?? '';
+        return value.length <= 128 && isNonTranslatableLiveData(value);
+    }
+    const rootChildren = element.childNodes;
+    if (rootChildren.length > 31) return false;
+    const stack: Node[] = [];
+    for (let index = rootChildren.length - 1; index >= 0; index -= 1) stack.push(rootChildren[index]!);
     let text = '';
-    let visited = 0;
+    let visited = 1;
     while (stack.length) {
         const node = stack.pop()!;
         visited += 1;
@@ -185,7 +389,7 @@ function isLiveDataDisplay(element: Element, isProtected: (element: Element) => 
             if (text.length + value.length > 128) return false;
             text += value;
         } else {
-            if (node !== element && node.nodeType === 1) {
+            if (node.nodeType === 1) {
                 const descendant = node as Element;
                 if (isProtected(descendant)) continue;
                 if (!liveDataInlineTags.has(getElementTagName(descendant))) return false;
@@ -263,7 +467,7 @@ export function hasMeaningfulTranslationTextInNodes(
     protectionCache = createTranslationTextProtectionCache(),
     protectionOptions?: TranslationTextProtectionOptions,
 ): boolean {
-    const stack: Array<{node: Node; nextChildIndex: number; entered: boolean}> = [];
+    const stack: Array<{node: Node; nextChild: ChildNode | null; entered: boolean}> = [];
     const parts: string[] = [];
     let textNodes = 0;
     let characters = 0;
@@ -283,7 +487,7 @@ export function hasMeaningfulTranslationTextInNodes(
             if (rootIndex >= roots.length) break;
             const root = roots[rootIndex];
             rootIndex += 1;
-            if (root) stack.push({node: root, nextChildIndex: 0, entered: false});
+            if (root) stack.push({node: root, nextChild: root.firstChild, entered: false});
             continue;
         }
 
@@ -302,7 +506,7 @@ export function hasMeaningfulTranslationTextInNodes(
         if (current.nodeType === 3) {
             stack.pop();
             const textNode = current as Text;
-            if (!textNode.parentElement || elementIsProtected(textNode.parentElement)) continue;
+            if (!textNode.parentElement || isUnpreparedManpageText(textNode) || elementIsProtected(textNode.parentElement)) continue;
             textNodes += 1;
             const remaining = discoveryCharacterBudget - characters;
             const value = normalizeTranslationText((textNode.nodeValue ?? '').slice(0, remaining));
@@ -320,10 +524,10 @@ export function hasMeaningfulTranslationTextInNodes(
             stack.pop();
             continue;
         }
-        const child = current.childNodes[frame.nextChildIndex];
-        frame.nextChildIndex += 1;
+        const child = frame.nextChild;
         if (child) {
-            stack.push({node: child, nextChildIndex: 0, entered: false});
+            frame.nextChild = child.nextSibling;
+            stack.push({node: child, nextChild: child.firstChild, entered: false});
         } else {
             stack.pop();
         }
@@ -337,12 +541,14 @@ export function extractTranslationTextFromNodes(
     shouldStayOriginal?: (element: Element) => boolean,
     ignoredExtensionElement?: Element,
     protectionOptions?: TranslationTextProtectionOptions,
+    protectionCache?: TranslationTextProtectionCache,
 ): string {
     return collectReadableText(
         nodes,
         shouldStayOriginal,
         ignoredExtensionElement,
         protectionOptions,
+        protectionCache,
     );
 }
 
@@ -352,11 +558,13 @@ export function extractTranslationText(
     shouldStayOriginal?: (element: Element) => boolean,
     ignoredExtensionElement?: Element,
     protectionOptions?: TranslationTextProtectionOptions,
+    protectionCache?: TranslationTextProtectionCache,
 ): string {
     return collectReadableText(
         [element],
         shouldStayOriginal,
         ignoredExtensionElement,
         protectionOptions,
+        protectionCache,
     );
 }

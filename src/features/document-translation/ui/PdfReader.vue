@@ -1,13 +1,21 @@
 <!--
  @file src/features/document-translation/ui/PdfReader.vue
- 文件职责：以左右对照的连续页面显示可划词的 PDF 原页和保持原版排版的译文页，并保留“重排阅读”作为可选的显示方式。
- 主要内容：智能高亮按所选模型重新评分，模型切换传递固定请求身份；页面占满阅读区且不再附带逐页标题；原版排版在原页像素上按段落叠加可选择的译文文字层，译文逐段到达时只更新对应段落，等待中的段落显示设置中选定的翻译加载样式；公式、图表和页眉页脚保持原样，放不下的段落悬停展开；悬停译文高亮对应原文；拖选原文时把选区终点钉在指针附近，避免划过空白选中整页；重排阅读按统一计划显示完整段落并保持阅读位置；目录按阅读顺序列出识别到的章节标题并标出当前位置，点击即跳转，可自行展开或传送到页面侧栏；缩放与显示方式使用与页面一致的菜单而非浏览器原生下拉；搜索同时匹配原文与译文并逐处跳转，译文样式可调字号与字体；只挂载附近五页，目录开关、页码、缩放和显示方式控件可以传送到页面工具栏；卸载时释放全部页面资源；显式开启的信息高亮只评分真实可选文字，进度放在按钮提示里、只有出错才在工具栏显示并可重试，配置、页面和文档失效时取消旧绘制。
+ 协作批注：批注面板提供官方 Hypothesis 侧栏开关与连接状态，复用 PDF 租约与虚拟页定位；重排按实际文字隔离指纹，翻译中暂停，可主动关闭，切换文件撤销；不读取账号或上传文件。
+ 智能配色：固定版式使用 sRGB SVG 滤镜更换纸张与文字颜色，并合回识别到的原图像素，按解析器确认的图形区域保护原色；遮罩不接管鼠标、选区或页资源，切换主题复用原始画布。
+ 阅读外观：原文、双语与译文均可重排，宽屏双语重排支持上下堆叠或左右分栏对照并保留全宽原图；字体、字号、行距、段距及六种配色按本机偏好显示；阅读外观变化复用页面资源，并在 DOM 更新前保留段落锚点。
+ 扫描核对：原页按 OCR 返回的有效页面坐标显示待核对内容的虚线框与独立校订角标按钮（点击触发原文校订）；识别行叠加透明原文选择层，沿用划词、复制和页内定位，缩放或其他页更新时保留节点；原图与画布不因补入文字层而重建。
+ 文件职责：以左右对照的连续页面显示可划词的 PDF 原页和保持原版排版的译文页，每个新译文段落用一次有界局部像素读回匹配版面配色，并保留“重排阅读”作为可选的显示方式。
+ 主要内容：智能高亮按所选模型重新评分，模型切换传递固定请求身份；页面占满阅读区且不再附带逐页标题；原版排版在原页像素上按段落叠加可选择的译文文字层，支持 90°/180°/270° 旋转页的取色、双语悬停与搜索高亮坐标映射，取色按 200 条 LRU 上限管理并与版面计算解耦，译文逐段到达时按页签名缓存只更新真正变更的常驻页，等待中的段落使用纯 CSS 轻量加载指示器，译前双语列显示非侵入式等待提示；公式、图表和页眉页脚保持原样，放不下的段落悬停展开并提供键盘可达的全文对照弹窗，拖选与原生选区保留期间保持展开，译文文字层接住段间空白且背景不拦截选择；悬停译文高亮对应原文；拖选原文时把选区终点钉在指针附近，避免划过空白选中整页；重排阅读使用同一实际计划组织正文与原图裁剪，区域身份或坐标变化才重裁剪，普通译文变化复用原像素并保持阅读位置；目录优先读取 PDF 原生书签并匹配译文标题，缺失时回退到版面识别标题与页码，滚动时用二分查找定位当前章节；搜索使用防抖输入与小写原文/译文缓存，同时匹配原文与译文并在原版和重排视图保持高亮直至清空，支持 Cmd/Ctrl+F 搜索与左右方向键翻页；适应宽度采用中位页宽避免个别横版附页缩小全文；快速跨页滚动使用轻量防抖避免瞬时中间页浪费渲染，页签隐藏零尺寸时不重置视口与页码；加载表面跟随界面主题并在可视区居中提示；按视口可见页数动态扩展常驻页上限（默认 5 页、最多 12 页并受像素预算约束），卸载时释放全部页面资源、租约与定时器。
+ 扫描续读：同源 OCR 逐页检查点保留当前页、滚动位置与已就绪画布；只在实际几何变化时调整阅读锚点。
+ 缩放与排版：原版译文固定在 PDF 页面坐标系中排版，画布、原文文字层、译文和遮罩共享同一个视口变换；缩放结束后才请求可见页补足画布清晰度。
+ 材料续读：仅公开等待 DOM 提交并淘汰旧布局锚点的 resumePage 页码方法，供已验证文件身份的文档组合根调用；原页渲染与下载结构保持自身职责。
+ 原位遮罩：表格单元格和图文卡片共用解析阶段确认的边界，避免擦除相邻版块。
  模块边界：组件只组织阅读布局、叠加层与页面调度；文档由组合根导入、翻译由既有服务提供，划词卡片由页面组合根复用统一翻译卡。
 -->
 <template>
   <section class="pdf-layout-viewer" :aria-label="t('document.pdfReading.readerLabel')" data-document-reader="pdf" :data-pdf-presentation="presentation" :data-segment-count="document.segments.length" :data-fluentread-pdf-title="document.fileName" :data-fluentread-pdf-source-url="sourceUrl || undefined" :data-fluentread-pdf-document-id="documentIdentity">
     <Teleport :to="controlsTarget || 'body'" :disabled="!controlsTarget">
-      <div class="pdf-viewer-toolbar" :class="{inline: !controlsTarget}" data-fluentread-pdf-decoration>
+      <div ref="toolbar" class="pdf-viewer-toolbar" :class="{inline: !controlsTarget}" data-fluentread-pdf-decoration>
         <button v-if="!outlineTarget" type="button" class="pdf-outline-toggle" :class="{active: outlineOpen}" :aria-label="t('document.pdfReading.outline')" :title="t('document.pdfReading.outline')" :aria-expanded="outlineOpen" aria-controls="pdf-reader-outline" @click="outlineOpen = !outlineOpen"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5" stroke="currentColor" stroke-width="1.4"/><path d="M7.5 3.5v13" stroke="currentColor" stroke-width="1.4"/></svg></button>
         <div class="pdf-page-navigation">
           <button type="button" :aria-label="t('document.pdfReading.previousPage')" :title="t('document.pdfReading.previousPage')" :disabled="currentPage <= 1" @click="jumpTo(currentPage - 1)">‹</button>
@@ -15,131 +23,450 @@
           <span class="pdf-page-total">/ {{ pages.length }}</span>
           <button type="button" :aria-label="t('document.pdfReading.nextPage')" :title="t('document.pdfReading.nextPage')" :disabled="currentPage >= pages.length" @click="jumpTo(currentPage + 1)">›</button>
         </div>
-        <div class="pdf-zoom-control">
+        <div class="pdf-zoom-control" :title="t('document.readerZoom.pdfHint')">
           <button type="button" :aria-label="t('document.pdfReading.zoomOut')" :title="t('document.pdfReading.zoomOut')" :disabled="scale <= ZOOM_STEPS[0]" @click="stepZoom(-1)">−</button>
           <div class="pdf-menu" :class="{open: openMenu === 'zoom'}">
             <button type="button" class="pdf-menu-button" aria-haspopup="listbox" :aria-expanded="openMenu === 'zoom'" :aria-label="t('document.pdfReading.zoomLabel')" @click="openMenu = openMenu === 'zoom' ? null : 'zoom'">{{ zoomLabel }}<i aria-hidden="true" /></button>
             <ul v-if="openMenu === 'zoom'" class="pdf-menu-list" role="listbox" :aria-label="t('document.pdfReading.zoomLabel')">
-              <li v-for="option in zoomOptions" :key="option.value" role="option" :aria-selected="zoom === option.value" :class="{selected: zoom === option.value}" :data-value="option.value" @click="zoom = option.value; openMenu = null">{{ option.label }}</li>
+              <li v-for="option in zoomOptions" :key="option.value" role="presentation" :class="{selected: zoom === option.value}"><button type="button" role="option" :aria-selected="zoom === option.value" :class="{selected: zoom === option.value}" :data-value="option.value" @click="chooseZoom(option.value); closeMenu(true)">{{ option.label }}</button></li>
             </ul>
           </div>
           <button type="button" :aria-label="t('document.pdfReading.zoomIn')" :title="t('document.pdfReading.zoomIn')" :disabled="scale >= ZOOM_STEPS[ZOOM_STEPS.length - 1]" @click="stepZoom(1)">+</button>
         </div>
-        <div v-if="mode !== 'source'" class="pdf-presentation-control pdf-menu" :class="{open: openMenu === 'presentation'}">
+        <div class="pdf-presentation-control pdf-menu" :class="{open: openMenu === 'presentation'}">
           <button type="button" class="pdf-menu-button" aria-haspopup="listbox" :aria-expanded="openMenu === 'presentation'" :aria-label="t('document.pdfReading.presentationLabel')" @click="openMenu = openMenu === 'presentation' ? null : 'presentation'">{{ t(presentation === 'layout' ? 'document.pdfReading.layoutPresentation' : 'document.pdfReading.readablePresentation') }}<i aria-hidden="true" /></button>
           <ul v-if="openMenu === 'presentation'" class="pdf-menu-list" role="listbox" :aria-label="t('document.pdfReading.presentationLabel')">
-            <li v-for="value in PRESENTATIONS" :key="value" role="option" :aria-selected="presentation === value" :class="{selected: presentation === value}" :data-value="value" @click="choosePresentation(value)">{{ t(value === 'layout' ? 'document.pdfReading.layoutPresentation' : 'document.pdfReading.readablePresentation') }}</li>
+            <li v-for="value in PRESENTATIONS" :key="value" role="presentation" :class="{selected: presentation === value}"><button type="button" role="option" :aria-selected="presentation === value" :class="{selected: presentation === value}" :data-value="value" @click="closeMenu(true); choosePresentation(value)">{{ t(value === 'layout' ? 'document.pdfReading.layoutPresentation' : 'document.pdfReading.readablePresentation') }}</button></li>
           </ul>
         </div>
         <div class="pdf-menu pdf-search" :class="{open: openMenu === 'search'}">
           <button type="button" class="pdf-tool-button" :class="{active: openMenu === 'search' || searchHits.length > 0}" aria-haspopup="dialog" :aria-expanded="openMenu === 'search'" :aria-label="t('document.pdfReading.search')" :title="t('document.pdfReading.search')" @click="toggleSearch"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.5"/><path d="m13.2 13.2 3.6 3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
           <div v-if="openMenu === 'search'" class="pdf-menu-panel pdf-search-panel" role="dialog" :aria-label="t('document.pdfReading.search')">
-            <input ref="searchInput" v-model="searchQuery" type="search" :placeholder="t('document.pdfReading.searchPlaceholder')" :aria-label="t('document.pdfReading.search')" @keydown.enter.prevent="stepSearch($event.shiftKey ? -1 : 1)" />
+            <input ref="searchInput" :value="searchInputValue" dir="auto" type="search" :placeholder="t('document.pdfReading.searchPlaceholder')" :aria-label="t('document.pdfReading.search')" @input="onSearchInput(($event.target as HTMLInputElement).value)" @keydown.enter.prevent="submitSearch($event.shiftKey ? -1 : 1)" />
             <span class="pdf-search-count" role="status">{{ searchHits.length ? `${searchIndex + 1} / ${searchHits.length}` : searchQuery.trim() ? '0' : '' }}</span>
             <button type="button" :disabled="!searchHits.length" :aria-label="t('document.pdfReading.searchPrevious')" :title="t('document.pdfReading.searchPrevious')" @click="stepSearch(-1)">‹</button>
             <button type="button" :disabled="!searchHits.length" :aria-label="t('document.pdfReading.searchNext')" :title="t('document.pdfReading.searchNext')" @click="stepSearch(1)">›</button>
           </div>
         </div>
-        <div v-if="mode !== 'source'" class="pdf-menu pdf-style" :class="{open: openMenu === 'style'}">
+        <div class="pdf-menu pdf-style" :class="{open: openMenu === 'style'}">
           <button type="button" class="pdf-tool-button" :class="{active: openMenu === 'style'}" aria-haspopup="dialog" :aria-expanded="openMenu === 'style'" :aria-label="t('document.pdfReading.style')" :title="t('document.pdfReading.style')" @click="openMenu = openMenu === 'style' ? null : 'style'"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 15.5 8.2 4.5h1.2l4.2 11M5.6 11.8h6.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.5 6.5v6M13 9.5h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
           <div v-if="openMenu === 'style'" class="pdf-menu-panel pdf-style-panel" role="dialog" :aria-label="t('document.pdfReading.style')">
             <div class="pdf-style-row"><span>{{ t('document.pdfReading.styleSize') }}</span><div class="pdf-style-stepper"><button type="button" :disabled="textScale <= 0.8" :aria-label="t('document.pdfReading.zoomOut')" @click="textScale = Math.max(0.8, Math.round((textScale - 0.05) * 100) / 100)">−</button><output>{{ Math.round(textScale * 100) }}%</output><button type="button" :disabled="textScale >= 1.3" :aria-label="t('document.pdfReading.zoomIn')" @click="textScale = Math.min(1.3, Math.round((textScale + 0.05) * 100) / 100)">+</button></div></div>
-            <label class="pdf-style-row pdf-style-switch"><span>{{ t('document.pdfReading.styleHighlight') }}</span><input v-model="hoverHighlight" type="checkbox" role="switch" /></label>
+            <label v-if="mode !== 'source' && !readable" class="pdf-style-row pdf-style-switch"><span>{{ t('document.pdfReading.styleHighlight') }}</span><input v-model="hoverHighlight" type="checkbox" role="switch" /></label>
             <div class="pdf-style-row"><span>{{ t('document.pdfReading.styleFont') }}</span><div class="pdf-style-fonts" role="group"><button v-for="font in FONT_CHOICES" :key="font" type="button" :class="{selected: textFont === font}" :aria-pressed="textFont === font" @click="textFont = font">{{ t(`document.pdfReading.styleFont.${font}`) }}</button></div></div>
+            <template v-if="readable">
+              <div v-if="mode === 'bilingual'" class="pdf-style-row"><span>{{ t('document.pdfReading.presentationLabel') }}</span><div class="pdf-style-fonts pdf-reflow-layout-toggle" role="group"><button type="button" :class="{selected: reflowBilingualLayout === 'stacked'}" :aria-pressed="reflowBilingualLayout === 'stacked'" @click="reflowBilingualLayout = 'stacked'">{{ t('document.pdfReading.bilingualStacked') }}</button><button type="button" :class="{selected: reflowBilingualLayout === 'split'}" :aria-pressed="reflowBilingualLayout === 'split'" @click="reflowBilingualLayout = 'split'">{{ t('document.pdfReading.bilingualSplit') }}</button></div></div>
+              <label class="pdf-style-row"><span>{{ t('document.pdfReading.lineSpacing') }}</span><input v-model.number="lineSpacing" type="range" min="1.3" max="2.2" step="0.1" /><output>{{ lineSpacing.toFixed(1) }}</output></label>
+              <label class="pdf-style-row"><span>{{ t('document.pdfReading.paragraphSpacing') }}</span><input v-model.number="paragraphSpacing" type="range" min="0.4" max="1.8" step="0.1" /><output>{{ paragraphSpacing.toFixed(1) }}</output></label>
+            </template>
+            <div class="pdf-style-row"><span>{{ t('document.pdfReading.theme') }}</span><div class="pdf-theme-choices" role="group" :aria-label="t('document.pdfReading.theme')"><button v-for="choice in THEME_CHOICES" :key="choice" type="button" :class="{selected: readingTheme === choice}" :aria-pressed="readingTheme === choice" @click="readingTheme = choice">{{ t(`document.pdfReading.theme.${choice}`) }}</button></div></div>
+            <div v-if="readingTheme === 'custom'" class="pdf-style-row"><label>{{ t('document.pdfReading.backgroundColor') }} <input v-model="backgroundColor" type="color" /></label><label>{{ t('document.pdfReading.textColor') }} <input v-model="textColor" type="color" /></label></div>
+            <p v-if="!readable" class="pdf-style-hint">{{ t('document.pdfReading.reflowStyleHint') }}</p>
           </div>
         </div>
-        <button v-if="informationHighlight" class="pdf-information-highlight" type="button" :aria-pressed="informationState.enabled" :disabled="!informationHighlight.available" :title="informationState.enabled ? `${t(`informationHighlight.phase.${informationState.phase}`)} · ${t('informationHighlight.progress', {paragraphs: informationState.processedParagraphs, spans: informationState.highlightedSpans})}` : undefined" @click="informationController?.setEnabled(!informationState.enabled)">{{ t('informationHighlight.title') }}</button>
+        <PdfAnnotations ref="annotationControls" :document="document" :root="viewport" :annotations="annotations" :translations="translations"
+          :storage-unavailable="annotationStorageUnavailable" :open="openMenu === 'annotations'" @toggle="openMenu = openMenu === 'annotations' ? null : 'annotations'"
+          @update:annotations="emit('update:annotations', $event)" @jump="jumpToAnnotation">
+          <template #collaboration>
+            <button class="pdf-hypothesis-toggle" type="button" data-testid="pdf-hypothesis-toggle" :aria-pressed="hypothesisCanCancel ? undefined : hypothesisRequested"
+              :aria-busy="hypothesisBusy && !hypothesisRequested" :aria-disabled="translating && !hypothesisRequested || undefined" :disabled="hypothesisBusy && !hypothesisRequested"
+              :title="t(hypothesisCanCancel ? 'document.pdfReading.hypothesisCancelConnection' : translating && !hypothesisRequested ? 'document.pdfReading.hypothesisWaiting' : 'document.pdfReading.hypothesisEmbeddedNotice')" @click="toggleHypothesis">
+              {{ t(hypothesisCanCancel ? 'document.pdfReading.hypothesisCancelConnection' : 'document.pdfReading.hypothesisToggle') }}
+            </button>
+          </template>
+          <template #collaboration-feedback>
+            <div v-if="hypothesisStatus" class="pdf-hypothesis-feedback">
+              <p role="status">{{ t(hypothesisStatus) }}</p>
+              <details v-if="hypothesisMessage === 'document.pdfReading.hypothesisFailed'">
+                <summary>{{ t('document.pdfReading.hypothesisFallback') }}</summary>
+                <p>{{ t(hypothesisUrl ? 'document.pdfReading.hypothesisNotice' : 'document.pdfReading.hypothesisLocal') }}</p>
+                <a v-if="hypothesisUrl" :href="hypothesisUrl" target="_blank" rel="noopener noreferrer">{{ t('document.pdfReading.hypothesisOpen') }}</a>
+                <a v-else href="https://web.hypothes.is/help/annotating-locally-saved-pdfs/" target="_blank" rel="noopener noreferrer">{{ t('document.pdfReading.hypothesisHelp') }}</a>
+              </details>
+            </div>
+          </template>
+        </PdfAnnotations>
+        <button v-if="figureTargets.length && mode !== 'source'" class="pdf-figure-toolbar-toggle" type="button" data-testid="pdf-figures-toolbar-toggle" :aria-pressed="translatedFigureCount > 0 ? showTranslatedFigures : undefined" :disabled="translatedFigureCount === 0 && !canTranslateFigures" :title="translatedFigureCount > 0 ? t(showTranslatedFigures ? 'document.pdfFigures.toolbarShowOriginal' : 'document.pdfFigures.toolbarShowTranslated') : t('document.pdfFigures.toolbarTranslateAll', {total: figureTargets.length})" @click="handleToolbarFiguresAction">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5" stroke="currentColor" stroke-width="1.4"/><circle cx="7" cy="8" r="1.4" fill="currentColor"/><path d="M3.5 14l4.2-4.2 3.1 3.1 2.2-2.2 3.5 3.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>{{ translatedFigureCount > 0 ? t('document.pdfFigures.toolbarToggle', {translated: translatedFigureCount, total: figureTargets.length}) : t('document.pdfFigures.toolbarTranslateAll', {total: figureTargets.length}) }}</span>
+        </button>
+        <button v-if="informationHighlight" class="pdf-information-highlight" type="button" :aria-pressed="informationState.enabled" :disabled="!informationHighlight.available" :title="informationState.enabled ? `${t(`informationHighlight.phase.${informationState.phase}`)} · ${t('informationHighlight.progress', {paragraphs: informationState.processedParagraphs, spans: informationState.highlightedSpans})}` : t('informationHighlight.title')" @click="informationController?.setEnabled(!informationState.enabled)">{{ t('informationHighlight.title') }}</button>
         <span v-if="informationState.enabled && informationState.phase === 'error'" class="pdf-information-status" role="status">{{ t('informationHighlight.phase.error') }} <button type="button" @click="informationController?.retry()">{{ t('informationHighlight.retry') }}</button></span>
       </div>
     </Teleport>
     <div class="pdf-reader-body">
     <Teleport :to="outlineTarget || 'body'" :disabled="!outlineTarget">
     <nav v-if="outlineOpen || outlineTarget" id="pdf-reader-outline" class="pdf-reader-outline" :class="{hosted: outlineTarget}" :aria-label="t('document.pdfReading.outline')" data-fluentread-pdf-decoration>
-      <div v-if="outline.length" class="pdf-outline-language" role="group" :aria-label="t('document.pdfReading.outline')">
+      <div v-if="outline.length" class="pdf-outline-language" role="group" :aria-label="t('document.pdfReading.outlineLanguageToggle')">
         <button type="button" :class="{selected: outlineLanguage === 'source'}" :aria-pressed="outlineLanguage === 'source'" @click="outlineLanguage = 'source'">{{ t('document.pdfReading.original') }}</button>
         <button type="button" :class="{selected: outlineLanguage === 'translated'}" :aria-pressed="outlineLanguage === 'translated'" @click="outlineLanguage = 'translated'">{{ t('document.pdfReading.translated') }}</button>
       </div>
-      <button v-for="item in outlineItems" :key="item.id" type="button" class="pdf-outline-item" :class="{current: item.id === activeOutlineId}" :style="{paddingLeft: `${12 + (item.level - 1) * 14}px`}" :aria-current="item.id === activeOutlineId ? 'location' : undefined" :title="item.source" data-i18n-ignore @click="jumpToPosition(item.pageIndex, item.y)"><span>{{ item.title }}</span><small>{{ item.pageIndex + 1 }}</small></button>
+      <p v-else class="pdf-outline-empty">{{ t('document.pdfReading.outlineEmpty') }}</p>
+      <button v-for="item in outlineItems" :key="item.id" type="button" class="pdf-outline-item" :class="{current: item.id === activeOutlineId}" :style="{paddingLeft: `${12 + (item.level - 1) * 14}px`}" :aria-current="item.id === activeOutlineId ? 'location' : undefined" :title="item.source" data-i18n-ignore @click="jumpToPosition(item.pageIndex, item.y, item.segmentIndex)"><span dir="auto">{{ item.title }}</span><small>{{ item.pageIndex + 1 }}</small></button>
     </nav>
     </Teleport>
-    <div ref="viewport" class="pdf-page-scroll" data-pdf-scroll tabindex="0" :aria-label="t('document.pdfReading.continuousPages')" @scroll.passive="scheduleViewport" @keydown="handleViewportKey">
-      <div class="pdf-page-list" :style="{ height: `${totalHeight}px` }">
+    <div ref="viewport" class="pdf-page-scroll" :class="{'pdf-reflow': readable}" :data-pdf-theme="readingTheme" data-pdf-scroll tabindex="0" :data-reader-zoom="scale" :style="{'--pdf-display-scale': scale, ...readingStyle}" :aria-label="t('document.pdfReading.continuousPages')" @scroll.passive="scheduleScrollViewport" @keydown="handleViewportKey">
+      <PaperEntityPopover
+        :entity="paperState.activeEntity"
+        :current-order-key="paperState.activeOrderKey"
+        :position="paperState.position"
+        :pinned="paperState.pinned"
+        :highlight-supported="paperState.highlightSupported"
+        :highlight-active="paperState.highlightActive"
+        :highlight-count="paperState.highlightCount"
+        :return-target="paperState.returnTarget"
+        @close="paperWorkbench?.closePopover()"
+        @toggle-pin="paperWorkbench?.togglePin()"
+        @pointer-enter="paperWorkbench?.handlePopoverPointerEnter()"
+        @pointer-leave="paperWorkbench?.handlePopoverPointerLeave()"
+        @jump-anchor="paperWorkbench?.jumpToAnchor($event)"
+        @toggle-highlight="paperWorkbench?.toggleHighlight($event)"
+        @copy="copyPaperEntityText"
+        @return-back="paperWorkbench?.returnBack()"
+        @dismiss-return="paperWorkbench?.dismissReturnPill()"
+      />
+      <p v-if="!pages.length" class="pdf-empty-state" role="status">{{ t('document.pdfReading.emptyPages') }}</p>
+      <div v-else class="pdf-page-list" :style="{ height: `${totalHeight}px`, width: `${totalWidth}px` }">
         <article v-for="layout in residentLayouts" :key="layout.page.pageNumber" class="pdf-page-row" :aria-label="t('document.pdfReading.pageNumber', {page: layout.page.pageNumber})" :data-page-number="layout.page.pageNumber" :data-render-state="states.get(layout.page.pageNumber)?.status ?? 'pending'" :style="{ top: `${layout.top}px`, height: `${layout.rowHeight}px` }">
-          <div class="pdf-page-stage" :class="{single: mode !== 'bilingual', stacked: stackedBilingual}" :style="{'--pdf-page-width': `${layout.width}px`, '--pdf-page-height': `${layout.height}px`}">
-            <figure v-if="mode !== 'translated'" class="pdf-page-column" :aria-label="t('document.pdfReading.original')">
-              <div class="pdf-page-frame">
-                <div :ref="element => setPageHost(layout.page.pageNumber, 'source', element)" class="pdf-canvas-host" />
-                <i v-if="highlight?.pageNumber === layout.page.pageNumber" class="pdf-source-highlight" :style="highlight.style" data-fluentread-pdf-decoration aria-hidden="true" />
-                <i v-if="searchHighlight?.pageNumber === layout.page.pageNumber" class="pdf-source-highlight search" :style="searchHighlight.style" data-fluentread-pdf-decoration aria-hidden="true" />
-                <span v-if="!states.has(layout.page.pageNumber) || states.get(layout.page.pageNumber)?.status === 'loading'" class="pdf-page-loading" data-fluentread-pdf-decoration role="status">{{ t('document.pdfReading.loadingSource') }}</span>
+          <svg v-if="fixedTheme" class="pdf-theme-definitions" width="0" height="0" data-fluentread-pdf-decoration aria-hidden="true"><defs>
+            <filter :id="themeId(layout.page.pageNumber)" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+              <feComponentTransfer in="SourceGraphic" result="readingColors"><feFuncR type="linear" :slope="themeTransfer[0].slope" :intercept="themeTransfer[0].intercept" /><feFuncG type="linear" :slope="themeTransfer[1].slope" :intercept="themeTransfer[1].intercept" /><feFuncB type="linear" :slope="themeTransfer[2].slope" :intercept="themeTransfer[2].intercept" /></feComponentTransfer>
+              <template v-if="themeRegions.get(layout.page.pageNumber)?.length">
+                <feFlood v-for="(rect, index) in themeRegions.get(layout.page.pageNumber)" :key="index" :x="rect.x" :y="rect.y" :width="rect.width" :height="rect.height" flood-color="white" :result="`figure-${index}`" />
+                <feMerge result="figureMask"><feMergeNode v-for="(_rect, index) in themeRegions.get(layout.page.pageNumber)" :key="index" :in="`figure-${index}`" /></feMerge>
+                <feComposite in="SourceGraphic" in2="figureMask" operator="in" result="originalFigures" />
+                <feMerge><feMergeNode in="readingColors" /><feMergeNode in="originalFigures" /></feMerge>
+              </template>
+            </filter>
+          </defs></svg>
+          <div class="pdf-page-stage" :class="{single: mode !== 'bilingual' || readable, stacked: stackedBilingual}" :style="{'--pdf-page-width': `${layout.width}px`, '--pdf-page-height': `${layout.height}px`, '--pdf-content-width': `${layout.page.width}px`, '--pdf-content-height': `${layout.page.height}px`}">
+            <figure v-if="mode !== 'translated' && !readable" class="pdf-page-column" :aria-label="t('document.pdfReading.original')">
+              <div class="pdf-page-frame" :data-page-number="layout.page.pageNumber">
+                <div class="pdf-page-content" :style="fixedThemeStyle(layout.page.pageNumber)">
+                  <div :ref="element => setPageHost(layout.page.pageNumber, 'source', element)" class="pdf-canvas-host" />
+                  <i v-if="highlight?.pageNumber === layout.page.pageNumber" class="pdf-source-highlight" :style="highlight.style" data-fluentread-pdf-decoration aria-hidden="true" />
+                  <i v-if="searchHighlight?.pageNumber === layout.page.pageNumber" class="pdf-source-highlight search" :style="searchHighlight.style" data-fluentread-pdf-decoration aria-hidden="true" />
+                  <i v-for="(region, index) in layout.page.ocrReviewRegions" :key="index" class="pdf-ocr-review" :style="{left: `${region.x}px`, top: `${region.y}px`, width: `${region.width}px`, height: `${region.height}px`}" data-fluentread-pdf-decoration aria-hidden="true" />
+                  <button v-for="(region, index) in layout.page.ocrReviewRegions" :key="`ocr-edit-${index}`" type="button" class="pdf-ocr-review-edit" :style="{left: `${region.x + region.width}px`, top: `${region.y}px`}" :aria-label="t('document.sourceEdit.open')" :title="t('document.sourceEdit.open')" data-fluentread-pdf-decoration @pointerdown.stop @click.stop="emitSourceEditForRegion(layout.page, region)">✎</button>
+                </div>
+
+                <template v-for="annotation in annotationsByPage.get(layout.page.pageNumber)" :key="annotation.id"><i v-for="(rect, index) in annotation.rects" :key="index" class="pdf-user-annotation" :class="annotation.kind" :data-pdf-annotation="annotation.id" :style="{left: `${rect.x * 100}%`, top: `${rect.y * 100}%`, width: `${rect.width * 100}%`, height: `${rect.height * 100}%`, '--annotation-color': PDF_ANNOTATION_COLORS[annotation.color]}" data-fluentread-pdf-decoration aria-hidden="true" /></template>
+                <div v-if="paperHotspotsForPage(layout.page.pageNumber).length" class="pdf-paper-hotspot-layer" data-fluentread-pdf-decoration>
+                  <button
+                    v-for="(hit, hitIndex) in paperHotspotsForPage(layout.page.pageNumber)"
+                    :key="`${hit.entityId}-${hitIndex}`"
+                    type="button"
+                    class="pdf-paper-hotspot"
+                    :class="`is-${hit.kind}`"
+                    :data-paper-entity-id="hit.entityId"
+                    :style="{left: `${hit.anchor.rect!.x * 100}%`, top: `${hit.anchor.rect!.y * 100}%`, width: `${hit.anchor.rect!.width * 100}%`, height: `${hit.anchor.rect!.height * 100}%`}"
+                    :aria-label="paperHotspotAriaLabel(hit)"
+                    @pointerenter="handlePaperHotspotHover(hit, $event)"
+                    @pointerleave="paperWorkbench?.cancelHoverOpen()"
+                    @click.stop="handlePaperHotspotPin(hit, $event)"
+                    @focus="handlePaperHotspotPin(hit, $event)"
+                  />
+                </div>
+                <span v-if="!states.has(layout.page.pageNumber) || states.get(layout.page.pageNumber)?.status === 'loading'" class="pdf-page-loading" data-fluentread-pdf-decoration role="status"><span class="pdf-page-loading-label">{{ t('document.pdfReading.loadingSource') }}</span></span>
               </div>
             </figure>
-            <figure v-if="mode !== 'source'" class="pdf-page-column translated" :aria-label="t('document.pdfReading.translated')">
-              <article v-if="presentation === 'readable'" :ref="element => setReadingHost(layout.page.pageNumber, element)" class="pdf-reading-sheet" :data-pdf-reading-page="layout.page.pageNumber" :style="{'--pdf-reading-font-size': `${readingFontSize}px`}">
+            <figure v-if="mode !== 'source' || readable" class="pdf-page-column" :class="{translated: mode !== 'source'}" :aria-label="t(mode === 'source' ? 'document.pdfReading.original' : 'document.pdfReading.translated')">
+              <article v-if="presentation === 'readable'" :ref="element => setReadingHost(layout.page.pageNumber, element)" class="pdf-reading-sheet" :class="{'pdf-reflow-split': reflowSplitActive}" :data-page-number="layout.page.pageNumber" :data-pdf-reading-page="layout.page.pageNumber" :style="{'--pdf-reading-font-size': `${readingFontSize}px`}">
                 <template v-for="entry in readingPlans.get(layout.page.pageNumber)?.entries" :key="entry.id">
-                  <figure v-if="entry.kind === 'region'" class="pdf-reading-region" :data-pdf-region-id="entry.id" :data-pdf-region-kind="entry.role" :data-pdf-source-rect="JSON.stringify(entry.sourceRect)">
-                    <div :ref="element => setRegionHost(layout.page.pageNumber, entry.id, element)" class="pdf-region-canvas" :style="{width: `${entry.sourceRect.width * (entry.role === 'figure' ? 2 : 1.5) * readingFontSize / 16}px`, aspectRatio: `${entry.sourceRect.width} / ${entry.sourceRect.height}`}" :aria-label="t('document.pdfReading.preservedRegion')" />
+                  <figure v-if="entry.kind === 'region'" class="pdf-reading-region" :class="{'has-figure-controls': Boolean(regionFigureTarget(layout.page.pageNumber, entry))}" :data-pdf-region-id="entry.id" :data-pdf-region-kind="entry.role" :data-pdf-source-rect="JSON.stringify(entry.sourceRect)">
+                    <div class="pdf-region-stage">
+                      <div :ref="element => setRegionHost(layout.page.pageNumber, entry.id, element)" class="pdf-region-canvas" :style="{width: `${entry.sourceRect.width * (entry.role === 'figure' ? 2 : 1.5) * readingFontSize / 16}px`, aspectRatio: `${entry.sourceRect.width} / ${entry.sourceRect.height}`}" :aria-label="t('document.pdfReading.preservedRegion')" />
+                      <template v-for="target in regionFigureTargets(layout.page.pageNumber, entry)" :key="target.key">
+                        <img v-if="mode !== 'source' && isFigureShowingTranslation(target.key) && figureUrl(target.key)" class="pdf-reading-figure-overlay" :src="figureUrl(target.key)" :style="readingFigureSubRectStyle(entry.sourceRect, target.rect)" alt="" draggable="false" @dblclick.stop="openFigureLightbox(target)" />
+                        <div v-if="mode !== 'source'" class="pdf-figure-controls pdf-reading-figure-controls" :class="{visible: isFigurePending(target.key) || Boolean(figureErrors[target.key])}" data-fluentread-pdf-decoration>
+                          <span v-if="isFigurePending(target.key)" class="pdf-figure-pill is-pending" role="status"><i class="pdf-figure-spinner" aria-hidden="true" />{{ t('document.pdfFigures.translating') }}</span>
+                          <template v-else>
+                            <span v-if="figureErrors[target.key]" class="pdf-figure-pill is-error" role="alert" :title="figureErrors[target.key]">{{ t('document.pdfFigures.failed') }}</span>
+                            <button v-if="hasTranslatedFigure(target.key)" type="button" class="pdf-figure-btn" @click.stop="toggleFigureOriginal(target.key)">{{ isFigureShowingTranslation(target.key) ? t('document.pdfFigures.showOriginal') : t('document.pdfFigures.showTranslated') }}</button>
+                            <button v-if="canTranslateFigures" type="button" class="pdf-figure-btn" @click.stop="emit('translate-figure', target)">{{ figureErrors[target.key] ? t('document.pdfFigures.retry') : hasTranslatedFigure(target.key) ? t('document.pdfFigures.retranslate') : t('document.pdfFigures.translate') }}</button>
+                            <button type="button" class="pdf-figure-btn" @click.stop="openFigureLightbox(target)">{{ t('document.pdfFigures.inspect') }}</button>
+                          </template>
+                        </div>
+                      </template>
+                    </div>
                   </figure>
-                  <p v-else class="pdf-reading-paragraph" :class="paragraphClasses(entry)" :data-pdf-segment-index="entry.segmentIndex" :data-pdf-source-text="entry.source" :data-pdf-source-id="entry.id" :data-pdf-role="entry.role" data-i18n-ignore>{{ entry.text }}<span v-if="translating && !entry.translated && isPending(entry.segmentIndex)" class="pdf-translation-spinner inline" data-fluentread-pdf-decoration aria-hidden="true"><TranslationLoadingPreview :loading-style="loadingStyle" :animated="animated" /></span></p>
+                  <p v-else class="pdf-reading-paragraph" :class="paragraphClasses(entry)" :style="paragraphAnnotationStyle(entry)" :data-pdf-segment-index="entry.segmentIndex" :data-pdf-source-text="entry.source" :data-pdf-source-id="entry.id" :data-pdf-role="entry.role" data-i18n-ignore><span v-if="mode === 'bilingual' && entry.translated" class="pdf-reflow-source" dir="auto">{{ entry.source }}</span><span class="pdf-reflow-target" dir="auto">{{ entry.text }}<span v-if="mode !== 'source' && translating && !entry.translated && isPending(entry.segmentIndex)" class="pdf-translation-spinner inline" :class="{animated}" :data-loading-style="resolvedLoadingStyle" data-fluentread-pdf-decoration aria-hidden="true"><i class="pdf-spinner-glyph" /></span><button v-if="continuationBySegment.has(entry.segmentIndex)" type="button" class="pdf-cross-page-context" data-fluentread-pdf-decoration :aria-label="t('document.pdfReading.crossPageContext')" :title="t('document.pdfReading.crossPageContext')" @click="openFullPassage(layout.page.pageNumber, entry.segmentIndex)"><svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true"><path d="m6 4-3 3 3 3M3 7h9a4 4 0 0 1 0 8H9m2-3-3 3 3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg></button></span></p>
                 </template>
               </article>
-              <div v-else class="pdf-page-frame">
-                <div :ref="element => setPageHost(layout.page.pageNumber, 'translated', element)" class="pdf-canvas-host" />
-                <div class="pdf-translation-layer" data-fluentread-pdf-translation :data-pdf-reading-page="layout.page.pageNumber" :style="layerStyle(layout)" @pointerleave="highlight = undefined">
-                  <i v-if="searchHighlight?.pageNumber === layout.page.pageNumber" class="pdf-source-highlight search" :style="searchHighlight.style" data-fluentread-pdf-decoration aria-hidden="true" />
-                  <template v-for="entry in overlayPages.get(layout.page.pageNumber)" :key="entry.id">
-                    <div v-if="entry.translated" class="pdf-translation-block" :class="{overflowing: entry.overflow, heading: entry.role === 'heading'}" :style="entry.boxStyle" :data-pdf-segment-index="entry.segmentIndex" :data-pdf-source-text="entry.source" :data-pdf-source-id="entry.id" :data-pdf-role="entry.role" data-i18n-ignore @pointerenter="showHighlight(layout, entry)">
-                      <i v-for="(rect, index) in entry.eraseStyles" :key="index" class="pdf-translation-erase" :style="rect" aria-hidden="true" />
-                      <p class="pdf-translation-text" :style="entry.textStyle" data-fluentread-pdf-lines><span v-for="(line, index) in entry.lines" :key="index" :class="{justified: line.justified}">{{ line.text }}</span></p>
+              <div v-else class="pdf-page-frame" :data-page-number="layout.page.pageNumber">
+                <div class="pdf-page-content" :style="fixedThemeStyle(layout.page.pageNumber)">
+                  <div :ref="element => setPageHost(layout.page.pageNumber, 'translated', element)" class="pdf-canvas-host" />
+                  <div class="pdf-translation-layer" data-fluentread-pdf-translation :data-pdf-reading-page="layout.page.pageNumber" :style="layerStyle(layout.page)" @pointerleave="highlight = undefined">
+                    <i v-if="searchTranslatedHighlight?.pageNumber === layout.page.pageNumber" class="pdf-source-highlight search" :style="searchTranslatedHighlight.style" data-fluentread-pdf-decoration aria-hidden="true" />
+                    <div v-for="target in figureTargetsByPage.get(layout.page.pageNumber)" :key="target.key" class="pdf-figure-overlay" :class="{'is-translated': isFigureShowingTranslation(target.key), 'is-pending': isFigurePending(target.key)}" :data-pdf-figure-key="target.key" :style="{left: px(target.rect.x), top: px(target.rect.y), width: px(target.rect.width), height: px(target.rect.height)}" @pointerenter="showFigureHighlight(layout, target)" @dblclick.stop="openFigureLightbox(target)">
+                      <img v-if="isFigureShowingTranslation(target.key) && figureUrl(target.key)" class="pdf-figure-image-img" :src="figureUrl(target.key)" alt="" draggable="false" />
+                      <div class="pdf-figure-controls" :class="{visible: isFigurePending(target.key) || Boolean(figureErrors[target.key]), 'is-near-top': shouldPlaceFigureControlsInside(target.rect.y)}" data-fluentread-pdf-decoration @pointerdown.stop>
+                        <span v-if="isFigurePending(target.key)" class="pdf-figure-pill is-pending" role="status"><i class="pdf-figure-spinner" aria-hidden="true" />{{ t('document.pdfFigures.translating') }}</span>
+                        <template v-else>
+                          <span v-if="figureErrors[target.key]" class="pdf-figure-pill is-error" role="alert" :title="figureErrors[target.key]">{{ t('document.pdfFigures.failed') }}</span>
+                          <button v-if="hasTranslatedFigure(target.key)" type="button" class="pdf-figure-btn" @click.stop="toggleFigureOriginal(target.key)">{{ isFigureShowingTranslation(target.key) ? t('document.pdfFigures.showOriginal') : t('document.pdfFigures.showTranslated') }}</button>
+                          <button v-if="canTranslateFigures" type="button" class="pdf-figure-btn" @click.stop="emit('translate-figure', target)">{{ figureErrors[target.key] ? t('document.pdfFigures.retry') : hasTranslatedFigure(target.key) ? t('document.pdfFigures.retranslate') : t('document.pdfFigures.translate') }}</button>
+                          <button type="button" class="pdf-figure-btn" @click.stop="openFigureLightbox(target)">{{ t('document.pdfFigures.inspect') }}</button>
+                        </template>
+                      </div>
                     </div>
-                    <span v-else-if="translating && entry.pending" class="pdf-translation-spinner" :style="entry.spinnerStyle" :data-pdf-pending-segment="entry.segmentIndex" data-fluentread-pdf-decoration role="status" :aria-label="t('document.pdfReading.translatingBlock')"><TranslationLoadingPreview :loading-style="loadingStyle" :animated="animated" /></span>
-                  </template>
+                    <template v-for="entry in overlayPages.get(layout.page.pageNumber)" :key="entry.id">
+                      <div v-if="entry.translated" class="pdf-translation-block" :class="{overflowing: entry.overflow, heading: entry.role === 'heading', 'selection-expanded': expandedSelectionBlocks.has(entry.id)}" :style="entryBoxStyle(entry)" :data-pdf-segment-index="entry.segmentIndex" :data-pdf-source-text="entry.source" :data-pdf-source-id="entry.id" :data-pdf-role="entry.role" data-i18n-ignore @pointerenter="showHighlight(layout, entry)">
+                        <i v-for="(rect, index) in entry.eraseStyles" :key="index" class="pdf-translation-erase" :style="rect" aria-hidden="true" />
+                        <p class="pdf-translation-text" :style="entryTextStyle(entry)" data-fluentread-pdf-lines><span v-for="(line, index) in entry.lines" :key="index" :class="{justified: line.justified}">{{ line.text }}</span></p>
+                        <button v-if="entry.overflow || continuationBySegment.has(entry.segmentIndex)" type="button" class="pdf-full-passage-button" data-fluentread-pdf-decoration :aria-label="t(continuationBySegment.has(entry.segmentIndex) ? 'document.pdfReading.crossPageContext' : 'document.pdfReading.fullPassage')" :title="t(continuationBySegment.has(entry.segmentIndex) ? 'document.pdfReading.crossPageContext' : 'document.pdfReading.fullPassage')" @click.stop="openFullPassage(layout.page.pageNumber, entry.segmentIndex)"><svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true"><path d="M10 5v11M3 4.5c2.4-.8 4.7-.5 7 1.2 2.3-1.7 4.6-2 7-1.2v10c-2.4-.8-4.7-.5-7 1.2-2.3-1.7-4.6-2-7-1.2z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
+                      </div>
+                      <span v-else-if="translating && entry.pending" class="pdf-translation-spinner" :class="{animated}" :data-loading-style="resolvedLoadingStyle" :style="entry.spinnerStyle" :data-pdf-pending-segment="entry.segmentIndex" data-fluentread-pdf-decoration role="status" :aria-label="t('document.pdfReading.translatingBlock')"><i class="pdf-spinner-glyph" /></span>
+                    </template>
+                  </div>
                 </div>
-                <span v-if="!states.has(layout.page.pageNumber) || states.get(layout.page.pageNumber)?.status === 'loading'" class="pdf-page-loading" data-fluentread-pdf-decoration role="status">{{ t('document.pdfReading.loadingTranslation') }}</span>
+
+                <span v-if="showPreTranslationHint" class="pdf-pre-translation-hint" data-fluentread-pdf-decoration aria-hidden="true">{{ t('document.pdfReading.waitingTranslation') }}</span>
+                <span v-if="!states.has(layout.page.pageNumber) || states.get(layout.page.pageNumber)?.status === 'loading'" class="pdf-page-loading" data-fluentread-pdf-decoration role="status"><span class="pdf-page-loading-label">{{ t('document.pdfReading.loadingTranslation') }}</span></span>
               </div>
             </figure>
           </div>
-          <div v-if="states.get(layout.page.pageNumber)?.status === 'error'" class="pdf-page-error" role="alert"><span>{{ errorFor(layout.page.pageNumber) }}</span><button type="button" @click="scheduler?.retry(layout.index)">{{ t('document.pdfReading.retryPage') }}</button></div>
+          <div v-if="errorFor(layout.page.pageNumber) !== undefined" class="pdf-page-error" role="alert"><span>{{ errorFor(layout.page.pageNumber) }}</span><button type="button" @click="scheduler?.retry(layout.index)">{{ t('document.pdfReading.retryPage') }}</button></div>
         </article>
       </div>
     </div>
     </div>
+    <dialog ref="fullPassageDialog" class="pdf-full-passage-dialog" aria-labelledby="pdf-full-passage-heading" @close="fullPassage = undefined">
+      <header><h2 id="pdf-full-passage-heading">{{ t(fullPassageParts.length > 1 ? 'document.pdfReading.crossPageContext' : 'document.pdfReading.fullPassage') }}<small v-if="fullPassage">{{ fullPassageParts.map(part => t('document.pdfReading.pageNumber', {page: part.page})).join(' → ') }}</small></h2><button type="button" autofocus :aria-label="t('document.pdfReading.closePassage')" @click="fullPassageDialog?.close()">×</button></header>
+      <div v-if="fullPassage" class="pdf-full-passage-content">
+        <div v-for="part in fullPassageParts" :key="part.segmentIndex" class="pdf-full-passage-pair">
+          <section class="pdf-full-passage-source"><h3>{{ t('document.pdfReading.original') }}<small v-if="fullPassageParts.length > 1"> · {{ t('document.pdfReading.pageNumber', {page: part.page}) }}</small></h3><p dir="auto" data-i18n-ignore>{{ document.segments[part.segmentIndex]?.source }}</p></section>
+          <section><h3>{{ t('document.pdfReading.translated') }}</h3><p dir="auto" class="pdf-full-passage-translation" data-i18n-ignore>{{ translations[part.segmentIndex] || t('document.pdfReading.waitingTranslation') }}</p></section>
+        </div>
+      </div>
+    </dialog>
+    <dialog ref="figureLightboxDialog" class="pdf-figure-lightbox" aria-labelledby="pdf-figure-lightbox-heading" @close="closeFigureLightboxState">
+      <header class="pdf-figure-lightbox-header">
+        <h2 id="pdf-figure-lightbox-heading">{{ t('document.pdfFigures.lightboxTitle') }}<small v-if="lightboxTarget">{{ t('document.pdfReading.pageNumber', {page: lightboxTarget.pageNumber}) }}</small></h2>
+        <div class="pdf-figure-lightbox-actions">
+          <div v-if="lightboxTarget && hasTranslatedFigure(lightboxTarget.key)" class="pdf-figure-lightbox-views" role="group">
+            <button type="button" :class="{selected: lightboxView === 'split'}" :aria-pressed="lightboxView === 'split'" @click="lightboxView = 'split'">{{ t('document.pdfFigures.viewSplit') }}</button>
+            <button type="button" :class="{selected: lightboxView === 'translated'}" :aria-pressed="lightboxView === 'translated'" @click="lightboxView = 'translated'">{{ t('document.pdfFigures.viewTranslated') }}</button>
+            <button type="button" :class="{selected: lightboxView === 'original'}" :aria-pressed="lightboxView === 'original'" @click="lightboxView = 'original'">{{ t('document.pdfFigures.viewOriginal') }}</button>
+          </div>
+          <div class="pdf-figure-lightbox-zoom">
+            <button type="button" :disabled="lightboxZoom <= FIGURE_LIGHTBOX_MIN_ZOOM" :aria-label="t('document.pdfReading.zoomOut')" @click="adjustLightboxZoom(-1)">−</button>
+            <button type="button" class="pdf-figure-lightbox-zoom-reset" data-testid="pdf-figure-lightbox-zoom-reset" :title="t('document.pdfFigures.zoomReset')" :aria-label="t('document.pdfFigures.zoomReset')" @click="resetLightboxZoom">{{ Math.round(lightboxZoom * 100) }}%</button>
+            <button type="button" :disabled="lightboxZoom >= FIGURE_LIGHTBOX_MAX_ZOOM" :aria-label="t('document.pdfReading.zoomIn')" @click="adjustLightboxZoom(1)">+</button>
+          </div>
+          <button v-if="lightboxTarget && canTranslateFigures" type="button" class="pdf-figure-lightbox-retranslate" :disabled="isFigurePending(lightboxTarget.key)" @click="emit('translate-figure', lightboxTarget)">{{ isFigurePending(lightboxTarget.key) ? t('document.pdfFigures.translating') : hasTranslatedFigure(lightboxTarget.key) ? t('document.pdfFigures.retranslate') : t('document.pdfFigures.translate') }}</button>
+          <button type="button" class="pdf-figure-lightbox-close" autofocus :aria-label="t('document.pdfFigures.lightboxClose')" @click="figureLightboxDialog?.close()">×</button>
+        </div>
+      </header>
+      <div v-if="lightboxTarget" class="pdf-figure-lightbox-body" :class="{'no-labels': !lightboxFigure}">
+        <div class="pdf-figure-lightbox-stage" :class="`view-${lightboxEffectiveView}`" @wheel="handleLightboxWheel">
+          <figure v-if="lightboxEffectiveView === 'split' || lightboxEffectiveView === 'original'" class="pdf-figure-lightbox-pane">
+            <figcaption>{{ t('document.pdfFigures.viewOriginal') }}</figcaption>
+            <div ref="lightboxOriginalCanvas" class="pdf-figure-lightbox-canvas" :class="lightboxCanvasClasses" data-testid="pdf-figure-lightbox-original-canvas" @scroll.passive="syncLightboxScroll('original')" @pointerdown="startLightboxPan('original', $event)">
+              <img v-if="lightboxOriginalUrl" :src="lightboxOriginalUrl" :class="{'has-computed-size': Boolean(lightboxComputedSize)}" :style="lightboxImageStyle" alt="" draggable="false" @load="handleLightboxImageLoad" />
+              <span v-else class="pdf-figure-lightbox-loading">{{ t('document.sourceEdit.loading') }}</span>
+            </div>
+          </figure>
+          <figure v-if="lightboxEffectiveView === 'split' || lightboxEffectiveView === 'translated'" class="pdf-figure-lightbox-pane">
+            <figcaption>{{ t('document.pdfFigures.viewTranslated') }}</figcaption>
+            <div ref="lightboxTranslatedCanvas" class="pdf-figure-lightbox-canvas" :class="lightboxCanvasClasses" data-testid="pdf-figure-lightbox-translated-canvas" @scroll.passive="syncLightboxScroll('translated')" @pointerdown="startLightboxPan('translated', $event)">
+              <img v-if="figureUrl(lightboxTarget.key)" :src="figureUrl(lightboxTarget.key)" :class="{'has-computed-size': Boolean(lightboxComputedSize)}" :style="lightboxImageStyle" alt="" draggable="false" @load="handleLightboxImageLoad" />
+              <span v-else class="pdf-figure-lightbox-loading">{{ t('document.pdfFigures.translating') }}</span>
+            </div>
+          </figure>
+        </div>
+        <aside v-if="lightboxFigure" class="pdf-figure-lightbox-labels">
+          <h3>{{ t('document.pdfFigures.labelsHeading', {count: lightboxTranslatableLines.length}) }}</h3>
+          <p v-if="!lightboxTranslatableLines.length" class="pdf-figure-lightbox-empty">{{ t('document.pdfFigures.labelsEmpty') }}</p>
+          <ul v-else>
+            <li v-for="(line, idx) in lightboxTranslatableLines" :key="idx">
+              <span class="pdf-figure-label-source" dir="auto" data-i18n-ignore>{{ line.sourceText }}</span>
+              <span class="pdf-figure-label-target" dir="auto" data-i18n-ignore>{{ line.translatedText }}</span>
+              <button type="button" class="pdf-figure-label-copy" @click="copyFigureLabel(line.translatedText, idx)">{{ copiedLabelIndex === idx ? t('document.pdfFigures.copied') : t('document.pdfFigures.copyLabel') }}</button>
+            </li>
+          </ul>
+        </aside>
+      </div>
+    </dialog>
   </section>
 </template>
 
 <script setup lang="ts">
 import {computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type ComponentPublicInstance} from 'vue';
 import {useUiI18n} from '@/src/ui/i18n';
-import TranslationLoadingPreview from '@/src/ui/components/TranslationLoadingPreview.vue';
-import {DEFAULT_TRANSLATION_LOADING_STYLE, type TranslationLoadingStyle} from '@/src/core/config/translationLoadingStyle';
+import PdfAnnotations from './PdfAnnotations.vue';
+import PaperEntityPopover from './PaperEntityPopover.vue';
+import {createPdfPaperWorkbench, type PdfPaperWorkbenchController, type PdfPaperWorkbenchState} from './pdfPaperWorkbench';
+import type {PaperAnchor, PaperAnchorHit} from '@/src/core/paper-index/public';
+import {pdfHypothesisUrl, PDF_ANNOTATION_COLORS, type PdfAnnotation} from '../core/pdfAnnotations';
+import {PDF_READING_THEMES as THEME_CHOICES, pdfReadingThemeColors, pdfReadingThemeTransfer, pdfReadingThemeRegions} from '../core/pdfReadingTheme';
+import {DEFAULT_TRANSLATION_LOADING_STYLE, resolveTranslationLoadingStyle, type ConcreteTranslationLoadingStyle, type TranslationLoadingStyle} from '@/src/core/config/translationLoadingStyle';
 import {hasDistinctTranslation} from '@/src/core/translation/result';
-import type {ParsedDocument, PdfDocumentPage} from '@/src/features/document-translation/core/document';
+import {findPdfContinuations} from '@/src/features/document-translation/core/pdfContinuations';
+import {matchPdfOutlineCandidate, resolvePdfOutlineTranslation} from '../core/pdfOutlineMatch';
+import type {ParsedDocument, PdfDocumentBlock, PdfDocumentPage} from '@/src/features/document-translation/core/document';
 import {fitPdfBlockText, pdfOverlayBlocks, type PdfBlockFit, type PdfOverlayBlock} from '@/src/features/document-translation/core/pdfBlockFit';
-import {buildPdfReadingPlan, type PdfReadingPlan, type PdfReadingPresentation, type PdfReadingTextEntry} from '@/src/features/document-translation/core/pdfReadingPlan';
-import {sampledBackgroundRgb, sampledForegroundColor} from '@/src/features/document-translation/ui/pdfPreview';
-import {createPdfReaderRenderPort, pdfReaderPageKey, pdfReaderPageWindow, PdfReaderScheduler, type PdfReaderMode, type PdfReaderPageState} from '@/src/features/document-translation/ui/pdfReader';
+import {buildPdfReadingPlan, type PdfReadingPlan, type PdfReadingPresentation, type PdfReadingRegionEntry, type PdfReadingTextEntry} from '@/src/features/document-translation/core/pdfReadingPlan';
+import {sampledPdfBlockColors, acquirePdfDocument, renderPdfFigureImage} from '@/src/features/document-translation/ui/pdfPreview';
+import {collectPdfFigureImageTargets, type PdfFigureImageTarget, type PdfTranslatedFigureImage} from '../core/pdfFigureImages';
+import {
+  FIGURE_LIGHTBOX_MAX_ZOOM,
+  FIGURE_LIGHTBOX_MIN_ZOOM,
+  computeFigureLightboxSize,
+  computeSynchronizedScrollPosition,
+  shouldPlaceFigureControlsInside,
+  stepFigureLightboxZoom,
+} from './pdfFigureLightbox';
+import {createHypothesisClient, injectHypothesisDocumentScript} from '@/src/features/hypothesis/public';
+import {installPdfHypothesisAdapter} from './pdfHypothesis';
+import {createPdfReaderRenderPort, PDF_READER_MAX_DYNAMIC_RESIDENT_PAGES, PDF_READER_MAX_RESIDENT_PAGES, pdfReaderDisplayRect, pdfReaderPageKey, pdfReaderPageWindow, PdfReaderScheduler, type PdfReaderMode, type PdfReaderPageState} from '@/src/features/document-translation/ui/pdfReader';
+import {updatePdfOcrTextLayer} from './pdfOcrTextLayer';
 import {installInformationHighlight, type InformationHighlightController} from '@/src/features/information-highlight/public';
 import {DEFAULT_INFORMATION_HIGHLIGHT_PREFERENCES, type InformationHighlightPreferences} from '@/src/core/config/informationHighlight';
-import type {InformationHighlightModelId} from '@/src/core/config/informationHighlightModel';
 import {matchesConfiguredHotkey} from '@/src/core/hotkey';
-import type {InformationHighlightResult, InformationHighlightState} from '@/src/features/information-highlight/protocol';
+import type {InformationHighlightState} from '@/src/features/information-highlight/protocol';
+import {installDocumentZoomGestures, type DocumentZoomPoint} from './documentZoom';
+import {captureVisiblePdfMaterialLocation, createPdfMaterialNavigation, resolvePdfMaterialSelection, waitPdfMaterialFrame, type PdfMaterialLocation} from './pdfMaterialNavigation';
 
-const props = withDefaults(defineProps<{document: ParsedDocument; translations?: readonly string[]; mode: PdfReaderMode; sourceUrl?: string; presentation?: PdfReadingPresentation; translating?: boolean; controlsTarget?: HTMLElement | null; outlineTarget?: HTMLElement | null; loadingStyle?: TranslationLoadingStyle; animated?: boolean; informationHighlight?: {preferences: InformationHighlightPreferences; scoreLocal(text: string, signal: AbortSignal, modelId?: InformationHighlightModelId): Promise<InformationHighlightResult>; available: boolean}}>(), {translations: () => [], sourceUrl: '', presentation: 'layout', translating: false, controlsTarget: null, outlineTarget: null, loadingStyle: DEFAULT_TRANSLATION_LOADING_STYLE, animated: true});
-const emit = defineEmits<{ 'update:presentation': [value: PdfReadingPresentation]; 'page-change': [page: number] }>();
+const annotationControls = ref<{markSelection(range: Range, kind: 'highlight' | 'underline'): boolean}>();
+const props = withDefaults(defineProps<{document: ParsedDocument; translations?: readonly string[]; annotations?: readonly PdfAnnotation[]; annotationStorageUnavailable?: boolean; mode: PdfReaderMode; sourceUrl?: string; presentation?: PdfReadingPresentation; translating?: boolean; controlsTarget?: HTMLElement | null; outlineTarget?: HTMLElement | null; loadingStyle?: TranslationLoadingStyle; animated?: boolean; translateOutlineTitles?: (titles: readonly string[], signal: AbortSignal) => Promise<readonly string[]>; outlineTranslationKey?: string; informationHighlight?: {preferences: InformationHighlightPreferences; available: boolean}; figureImages?: Readonly<Record<string, PdfTranslatedFigureImage>>; figurePendingKeys?: ReadonlySet<string>; figureErrors?: Readonly<Record<string, string>>; canTranslateFigures?: boolean}>(), {translations: () => [], annotations: () => [], annotationStorageUnavailable: false, sourceUrl: '', presentation: 'layout', translating: false, controlsTarget: null, outlineTarget: null, loadingStyle: DEFAULT_TRANSLATION_LOADING_STYLE, animated: true, outlineTranslationKey: '', figureImages: () => ({}), figurePendingKeys: () => new Set<string>(), figureErrors: () => ({}), canTranslateFigures: false});
+const emit = defineEmits<{ 'update:presentation': [value: PdfReadingPresentation]; 'update:annotations': [value: PdfAnnotation[]]; 'page-change': [page: number]; 'material-position-change': []; 'source-edit': [segmentIndex?: number]; 'translate-figure': [target: PdfFigureImageTarget]; 'translate-all-figures': [] }>();
+const resolvedLoadingStyle = ref<ConcreteTranslationLoadingStyle>(resolveTranslationLoadingStyle(props.loadingStyle));
+watch(() => [props.loadingStyle, props.translating] as const, ([style, translating], [, wasTranslating]) => {
+  if (style !== 'each-random' || (translating && !wasTranslating)) {
+    resolvedLoadingStyle.value = resolveTranslationLoadingStyle(style, {previousStyle: resolvedLoadingStyle.value});
+  }
+});
 const ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const PRESENTATIONS: PdfReadingPresentation[] = ['layout', 'readable'];
 const PAGE_GUTTER = 12;
+const RASTER_REFRESH_DELAY_MS = 160;
+const SEARCH_DEBOUNCE_MS = 150;
+const SCROLL_SETTLE_DELAY_MS = 80;
 const SERIF_FAMILY = '"Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", STSong, SimSun, Georgia, "Times New Roman", serif';
 const SANS_FAMILY = '"Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", "Arial Unicode MS", Arial, sans-serif';
+const annotationsByPage = computed(() => {
+  const map = new Map<number, PdfAnnotation[]>();
+  for (const annotation of props.annotations) {const list = map.get(annotation.page) ?? []; list.push(annotation); map.set(annotation.page, list);}
+  return map;
+});
+function paragraphAnnotations(entry: PdfReadingTextEntry): PdfAnnotation[] {
+  const list = annotationsByPage.value.get(entry.pageNumber);
+  if (!list?.length) return [];
+  const page = pageByNumber.value.get(entry.pageNumber);
+  if (!page) return [];
+  const source = pdfReaderDisplayRect(entry.sourceRect, page);
+  return list.filter(annotation => annotation.rects.some(rect =>
+    rect.x * page.width < source.x + source.width && (rect.x + rect.width) * page.width > source.x && rect.y * page.height < source.y + source.height && (rect.y + rect.height) * page.height > source.y));
+}
+function paragraphAnnotationStyle(entry: PdfReadingTextEntry): Record<string, string> {
+  const annotations = paragraphAnnotations(entry);
+  if (!annotations.length) return {};
+  return {'--pdf-annotation-highlight': PDF_ANNOTATION_COLORS[annotations.find(annotation => annotation.kind === 'highlight')?.color ?? 'yellow'],
+    '--pdf-annotation-underline': PDF_ANNOTATION_COLORS[annotations.find(annotation => annotation.kind === 'underline')?.color ?? 'green']};
+}
+function isReadingSearchHit(entry: PdfReadingTextEntry): boolean {
+  const hit = activeSearchHit.value;
+  if (!hit || hit.pageNumber !== entry.pageNumber) return false;
+  return entry.segmentIndex >= 0 ? hit.segmentIndex === entry.segmentIndex : hit.sourceId === entry.id;
+}
 function paragraphClasses(entry: PdfReadingTextEntry): Record<string, boolean> {
-  return {'pdf-reading-heading': entry.role === 'heading', 'pdf-reading-caption': entry.role === 'caption', 'pdf-reading-metadata': entry.role === 'metadata', 'pdf-reading-footer': entry.role === 'footer', 'pdf-reading-untranslated': !entry.translated};
+  const annotations = paragraphAnnotations(entry);
+  return {'pdf-reading-heading': entry.role === 'heading', 'pdf-reading-caption': entry.role === 'caption', 'pdf-reading-metadata': entry.role === 'metadata', 'pdf-reading-footer': entry.role === 'footer', 'pdf-reading-untranslated': !entry.translated, 'pdf-bilingual-pair': props.mode === 'bilingual' && entry.translated, 'pdf-reading-search-hit': isReadingSearchHit(entry), 'pdf-annotated-highlight': annotations.some(annotation => annotation.kind === 'highlight'), 'pdf-annotated-underline': annotations.some(annotation => annotation.kind === 'underline')};
 }
 const presentation = ref<PdfReadingPresentation>(props.presentation);
 watch(() => props.presentation, value => {presentation.value = value;});
 const {t} = useUiI18n();
 const viewport = ref<HTMLElement>();
+const toolbar = ref<HTMLElement>();
+/** 原位放不下的译文可用键盘打开独立全文；原生 dialog 管理焦点、Esc 与返回触发按钮。 */
+const fullPassageDialog = ref<HTMLDialogElement>();
+const fullPassage = ref<{page: number; segmentIndex: number}>();
+const continuationBySegment = computed(() => {
+  const map = new Map<number, ReturnType<typeof findPdfContinuations>>();
+  for (const pair of findPdfContinuations(props.document)) for (const part of [pair.from, pair.to]) {
+    const linked = map.get(part.segmentIndex) ?? []; linked.push(pair); map.set(part.segmentIndex, linked);
+  }
+  return map;
+});
+const fullPassageParts = computed(() => {
+  const current = fullPassage.value;
+  if (!current) return [];
+  const parts = new Map([[current.segmentIndex, current]]), queue = [current.segmentIndex];
+  for (let index = 0; index < queue.length; index++) for (const pair of continuationBySegment.value.get(queue[index]) ?? []) {
+    for (const part of [pair.from, pair.to]) if (!parts.has(part.segmentIndex)) {
+      parts.set(part.segmentIndex, {page: part.pageNumber, segmentIndex: part.segmentIndex}); queue.push(part.segmentIndex);
+    }
+  }
+  return [...parts.values()].sort((left, right) => left.page - right.page);
+});
+async function openFullPassage(page: number, segmentIndex: number): Promise<void> {
+  fullPassage.value = {page, segmentIndex};
+  await nextTick();
+  if (!closed && fullPassage.value) fullPassageDialog.value?.showModal();
+}
+const rasterScale = ref(1);
+let disposeZoomGestures: (() => void) | undefined;
+let rasterTimer: ReturnType<typeof setTimeout> | undefined;
+let zoomPoint: DocumentZoomPoint | undefined;
+interface ZoomAnchor {page: number; column: number; x: number; y: number; clientX: number; clientY: number}
+let pendingZoomAnchor: ZoomAnchor | undefined;
 let informationController: InformationHighlightController | undefined, informationWanted = false;
 const informationState = shallowRef<InformationHighlightState>({enabled: false, phase: 'idle', sessionId: '0', processedParagraphs: 0, queuedParagraphs: 0, highlightedSpans: 0, mode: props.informationHighlight?.preferences.mode ?? DEFAULT_INFORMATION_HIGHLIGHT_PREFERENCES.mode});
+const MAX_PAPER_HOTSPOTS_PER_PAGE = 120;
+let paperWorkbench: PdfPaperWorkbenchController | undefined;
+const paperState = shallowRef<PdfPaperWorkbenchState>({activeOrderKey: 0, pinned: false, highlightSupported: false, highlightActive: false, highlightCount: 0});
+function paperHotspotsForPage(pageNumber: number): readonly PaperAnchorHit[] {
+  const hits = paperState.value.index?.occurrencesByPage.get(pageNumber);
+  if (!hits?.length) return [];
+  return hits.filter(hit => Boolean(hit.anchor.rect)).slice(0, MAX_PAPER_HOTSPOTS_PER_PAGE);
+}
+function paperHotspotAriaLabel(hit: PaperAnchorHit): string {
+  if (hit.kind === 'citation') return t('paperIndex.hotspot.citationLabel', {label: hit.label});
+  if (hit.kind === 'acronym') return t('paperIndex.hotspot.acronymLabel', {label: hit.label});
+  return t('paperIndex.hotspot.symbolLabel', {label: hit.label});
+}
+function hotspotAnchorRect(event: Event): {left: number; top: number; width: number; height: number} {
+  const target = event.currentTarget as HTMLElement | null;
+  if (target && typeof target.getBoundingClientRect === 'function') {
+    const rect = target.getBoundingClientRect();
+    return {left: rect.left, top: rect.top, width: Math.max(12, rect.width), height: Math.max(14, rect.height)};
+  }
+  return {left: 80, top: 80, width: 32, height: 18};
+}
+function handlePaperHotspotHover(hit: PaperAnchorHit, event: Event): void {
+  paperWorkbench?.scheduleHoverHit(hit, hotspotAnchorRect(event));
+}
+function handlePaperHotspotPin(hit: PaperAnchorHit, event: Event): void {
+  paperWorkbench?.openHitPinned(hit, hotspotAnchorRect(event));
+}
+function copyPaperEntityText(text: string): void {
+  void globalThis.navigator?.clipboard?.writeText?.(text).catch(() => undefined);
+}
+function ensurePaperWorkbench(): PdfPaperWorkbenchController {
+  if (paperWorkbench) return paperWorkbench;
+  paperWorkbench = createPdfPaperWorkbench({
+    document: viewport.value?.ownerDocument ?? globalThis.document,
+    resolveScope: () => viewport.value,
+    resolveViewportSize: () => ({width: window.innerWidth || 1280, height: window.innerHeight || 720}),
+    captureReadingPosition: () => ({pageNumber: currentPage.value, scrollTop: viewport.value?.scrollTop ?? 0}),
+    restoreReadingPosition: position => {
+      if (viewport.value) viewport.value.scrollTop = position.scrollTop;
+      updateViewport();
+    },
+    jumpToAnchor: (anchor: PaperAnchor) => {
+      if (!anchor.pageNumber) return;
+      const pageIndex = pageIndexByNumber.value.get(anchor.pageNumber);
+      const targetPage = pageIndex === undefined ? undefined : pages.value[pageIndex];
+      if (pageIndex === undefined || !targetPage) return;
+      const targetY = anchor.rect ? anchor.rect.y * targetPage.height : 0;
+      jumpToPosition(pageIndex, targetY, anchor.segmentIndex);
+    },
+    acquirePdf: bytes => acquirePdfDocument(bytes),
+    onStateChange: next => {paperState.value = next;},
+  });
+  return paperWorkbench;
+}
 /** 与网页相同的快捷键开关当前文档，等同于点击工具栏按钮。 */
 function handleInformationHotkey(event: KeyboardEvent): void {
   const settings = props.informationHighlight;
@@ -148,12 +475,20 @@ function handleInformationHotkey(event: KeyboardEvent): void {
   event.preventDefault(); event.stopPropagation();
   informationController.setEnabled(!informationState.value.enabled);
 }
+function* seedInformationTexts(): Generator<string> {
+  if (props.mode !== 'translated') {
+    for (const segment of props.document.segments) yield segment.source;
+  }
+  if (props.mode !== 'source') {
+    for (const text of props.translations) yield text;
+  }
+}
 function syncInformationHighlight(): void {
   const settings = props.informationHighlight;
   if (!settings || !viewport.value) {informationController?.dispose(); informationController = undefined; informationWanted = false; return;}
   informationController ??= installInformationHighlight(viewport.value.ownerDocument, settings.preferences, {
     scope: viewport.value, isCurrent: () => !closed && Boolean(props.informationHighlight?.available),
-    scoreLocal: (text, signal, modelId) => props.informationHighlight!.scoreLocal(text, signal, modelId), changed: state => {informationState.value = state;},
+    seedTexts: seedInformationTexts, changed: state => {informationState.value = state;},
   });
   informationController.updatePreferences(settings.preferences);
   // 设置中的开关决定文档打开时的初始状态；工具栏按钮只临时切换当前文档。
@@ -162,10 +497,44 @@ function syncInformationHighlight(): void {
   else if (wanted !== informationWanted) informationController.setEnabled(wanted);
   informationWanted = wanted;
 }
-watch(() => [props.informationHighlight?.available, props.informationHighlight?.preferences.enabled, props.informationHighlight?.preferences.mode, props.informationHighlight?.preferences.model, props.informationHighlight?.preferences.density, props.informationHighlight?.preferences.color, props.informationHighlight?.preferences.style, props.informationHighlight?.preferences.intensity], syncInformationHighlight, {flush: 'post'});
+watch(() => [props.informationHighlight?.available, props.informationHighlight?.preferences.enabled, props.informationHighlight?.preferences.density, props.informationHighlight?.preferences.color, props.informationHighlight?.preferences.style, props.informationHighlight?.preferences.intensity], syncInformationHighlight, {flush: 'post'});
 const zoom = ref('fit');
 /** 工具栏菜单同一时间只展开一个；点击别处或按 Esc 收起。 */
-const openMenu = ref<'zoom' | 'presentation' | 'search' | 'style' | null>(null);
+const openMenu = ref<'zoom' | 'presentation' | 'search' | 'style' | 'annotations' | null>(null);
+/** 工具栏可在小窗口分组换行；浮层按实际按钮位置展开，再把横向边界收进窗口。 */
+function fitToolbarMenus(): void {
+  if (closed || !openMenu.value) return;
+  const view = toolbar.value?.ownerDocument.defaultView;
+  const width = view?.innerWidth, height = view?.innerHeight;
+  if (!width || !height) return;
+  const menus = Array.from(toolbar.value?.querySelectorAll<HTMLElement>('.pdf-menu-list,.pdf-menu-panel') ?? [])
+    .filter(menu => typeof menu.getBoundingClientRect === 'function');
+  if (!menus.length) return;
+  // 先重置再统一批量读取几何，最后写回边界偏移，避免循环内交替读写引发双倍强制重排。
+  for (const menu of menus) {
+    menu.style.marginLeft = '0px';
+    if (menu.closest('.pdf-annotations')) menu.style.marginRight = '0px';
+    menu.style.top = ''; menu.style.bottom = ''; menu.style.maxHeight = '';
+  }
+  const measurements = menus.map(menu => ({
+    menu,
+    rightAnchored: Boolean(menu.closest('.pdf-annotations')),
+    box: menu.getBoundingClientRect(),
+    parentTop: menu.parentElement?.getBoundingClientRect().top,
+  }));
+  for (const {menu, rightAnchored, box, parentTop} of measurements) {
+    const above = Math.max(0, (parentTop ?? box.top) - 8);
+    const below = Math.max(0, height - 8 - box.top);
+    if (below < Math.min(200, box.height) && above > below) {
+      menu.style.top = 'auto'; menu.style.bottom = 'calc(100% + 8px)'; menu.style.maxHeight = `${above}px`;
+    } else menu.style.maxHeight = `${below}px`;
+    menu.style.overflowY = 'auto';
+    const offset = Math.max(8 - box.left, Math.min(0, width - 8 - box.right));
+    if (rightAnchored) menu.style.marginRight = `${-offset}px`;
+    else menu.style.marginLeft = `${offset}px`;
+  }
+}
+watch(openMenu, () => {void nextTick(fitToolbarMenus);}, {flush: 'post'});
 /** 译文样式只影响原版排版里的译文文字：字号在原文字号上按比例调整，字体可以跟随原文或固定为宋体、黑体；选择保存在本机。 */
 const FONT_CHOICES = ['auto', 'serif', 'sans'] as const;
 const STYLE_KEY = 'fluentread.pdfReader.textStyle';
@@ -176,30 +545,113 @@ function storedStyle(): {scale: number; font: typeof FONT_CHOICES[number]; highl
   } catch {return {scale: 1, font: 'auto', highlight: true};}
 }
 /** 悬停译文时在原文页标出对应段落；觉得干扰可以关掉。 */
-const hoverHighlight = ref(storedStyle().highlight);
-const textScale = ref(storedStyle().scale);
-const textFont = ref<typeof FONT_CHOICES[number]>(storedStyle().font);
+const initialTextStyle = storedStyle();
+const hoverHighlight = ref(initialTextStyle.highlight);
+const textScale = ref(initialTextStyle.scale);
+const textFont = ref<typeof FONT_CHOICES[number]>(initialTextStyle.font);
 watch([textScale, textFont, hoverHighlight], ([scaleValue, font, highlightValue]) => {if (!highlightValue) highlight.value = undefined; try {globalThis.localStorage?.setItem(STYLE_KEY, JSON.stringify({scale: scaleValue, font, highlight: highlightValue}));} catch { /* 无法写入时只在本次阅读生效。 */ }});
-/** 搜索同时匹配原文与译文，按阅读顺序列出命中的段落；回车跳到下一处，Shift+回车回到上一处。 */
+/** 阅读外观与译文拟合参数分开保存；颜色仅接受十六进制，范围值在存储边界归一。 */
+const READING_STYLE_KEY = 'fluentread.pdfReader.readingStyle';
+function storedReadingStyle() {
+  let value: Record<string, unknown> = {};
+  try {value = JSON.parse(globalThis.localStorage?.getItem(READING_STYLE_KEY) || '{}') ?? {};} catch { /* 损坏设置使用默认阅读外观。 */ }
+  const bounded = (input: unknown, fallback: number, min: number, max: number) => typeof input === 'number' && Number.isFinite(input) ? Math.min(max, Math.max(min, input)) : fallback;
+  const color = (input: unknown, fallback: string) => typeof input === 'string' && /^#[\da-f]{6}$/iu.test(input) ? input : fallback;
+  return {theme: THEME_CHOICES.includes(value.theme as typeof THEME_CHOICES[number]) ? value.theme as typeof THEME_CHOICES[number] : 'auto' as const,
+    lineSpacing: bounded(value.lineSpacing, 1.7, 1.3, 2.2), paragraphSpacing: bounded(value.paragraphSpacing, 1.2, 0.4, 1.8),
+    background: color(value.background, '#fff7e6'), text: color(value.text, '#302b24'),
+    bilingualLayout: value.bilingualLayout === 'split' ? 'split' as const : 'stacked' as const};
+}
+const initialReadingStyle = storedReadingStyle();
+const readingTheme = ref(initialReadingStyle.theme), lineSpacing = ref(initialReadingStyle.lineSpacing), paragraphSpacing = ref(initialReadingStyle.paragraphSpacing);
+const backgroundColor = ref(initialReadingStyle.background), textColor = ref(initialReadingStyle.text);
+const reflowBilingualLayout = ref<'stacked' | 'split'>(initialReadingStyle.bilingualLayout);
+const themeColors = computed(() => pdfReadingThemeColors(readingTheme.value, backgroundColor.value, textColor.value));
+const themeTransfer = computed(() => pdfReadingThemeTransfer(themeColors.value ?? {background: '#ffffff', text: '#111827'}));
+const readingStyle = computed(() => {
+  return {'--pdf-reading-background': themeColors.value?.background ?? 'var(--surface)', '--pdf-reading-color': themeColors.value?.text ?? 'var(--ink)', '--pdf-reading-line-height': lineSpacing.value,
+    '--pdf-reading-paragraph-gap': `${paragraphSpacing.value}em`, '--pdf-reading-family': textFont.value === 'serif' ? SERIF_FAMILY : SANS_FAMILY};
+});
+watch([readingTheme, lineSpacing, paragraphSpacing, backgroundColor, textColor, reflowBilingualLayout], () => {
+  try {globalThis.localStorage?.setItem(READING_STYLE_KEY, JSON.stringify({theme: readingTheme.value, lineSpacing: lineSpacing.value, paragraphSpacing: paragraphSpacing.value, background: backgroundColor.value, text: textColor.value, bilingualLayout: reflowBilingualLayout.value}));} catch { /* 存储不可用时本次阅读继续生效。 */ }
+});
+/** 搜索同时匹配原文与译文，按阅读顺序列出命中的段落；输入 150ms 防抖并缓存小写原文，回车立即跳转，关闭面板后保留高亮直至清空。 */
 const searchInput = ref<HTMLInputElement>();
 const searchQuery = ref('');
+const searchInputValue = ref('');
 const searchIndex = ref(0);
+let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+const blockSourceLowerCache = new WeakMap<PdfDocumentBlock, {source: string; lower: string}>();
+const translationLowerCache = new Map<number, {raw: string; lower: string}>();
+function cachedBlockSourceLower(block: PdfDocumentBlock, rawSource: string): string {
+  const cached = blockSourceLowerCache.get(block);
+  if (cached && cached.source === rawSource) return cached.lower;
+  const lower = rawSource.toLocaleLowerCase();
+  blockSourceLowerCache.set(block, {source: rawSource, lower});
+  return lower;
+}
+function cachedTranslationLower(segmentIndex: number, rawTranslation: string): string {
+  if (!rawTranslation) return '';
+  const cached = translationLowerCache.get(segmentIndex);
+  if (cached && cached.raw === rawTranslation) return cached.lower;
+  const lower = rawTranslation.toLocaleLowerCase();
+  translationLowerCache.set(segmentIndex, {raw: rawTranslation, lower});
+  return lower;
+}
+function onSearchInput(value: string): void {
+  searchInputValue.value = value;
+  clearTimeout(searchDebounceTimer);
+  if (!value.trim()) {
+    searchDebounceTimer = undefined;
+    searchQuery.value = value;
+    return;
+  }
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = undefined;
+    searchQuery.value = searchInputValue.value;
+  }, SEARCH_DEBOUNCE_MS);
+}
+function flushSearchDebounce(): boolean {
+  if (searchDebounceTimer === undefined) return false;
+  clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = undefined;
+  if (searchQuery.value !== searchInputValue.value) {
+    searchQuery.value = searchInputValue.value;
+    return true;
+  }
+  return false;
+}
+function submitSearch(direction: 1 | -1): void {
+  if (flushSearchDebounce()) return;
+  stepSearch(direction);
+}
+watch(searchQuery, value => {if (searchInputValue.value !== value) searchInputValue.value = value;});
 const searchHits = computed(() => {
   const query = searchQuery.value.trim().toLocaleLowerCase();
   if (!query) return [];
-  return pages.value.flatMap((page, pageIndex) => page.blocks.flatMap(block => {
-    const source = props.document.segments[block.segmentIndex]?.source ?? '';
-    const translation = props.translations[block.segmentIndex] ?? '';
-    return block.segmentIndex >= 0 && (source.toLocaleLowerCase().includes(query) || translation.toLocaleLowerCase().includes(query)) ? [{pageIndex, pageNumber: page.pageNumber, rotation: page.rotation, x: block.x, y: block.y, width: block.width, height: block.height}] : [];
+  return pages.value.flatMap((page, pageIndex) => page.blocks.flatMap((block, blockIndex) => {
+    const source = props.document.segments[block.segmentIndex]?.source ?? block.source ?? (block.lines ?? []).map(line => line.text).join(' ');
+    const translation = block.segmentIndex >= 0 ? (props.translations[block.segmentIndex] ?? '') : '';
+    const sourceId = `pdf-${page.pageNumber}-${block.segmentIndex >= 0 ? `segment-${block.segmentIndex}` : `block-${blockIndex}`}`;
+    return cachedBlockSourceLower(block, source).includes(query) || cachedTranslationLower(block.segmentIndex, translation).includes(query)
+      ? [{pageIndex, pageNumber: page.pageNumber, rotation: page.rotation, segmentIndex: block.segmentIndex, sourceId, x: block.x, y: block.y, width: block.width, height: block.height}]
+      : [];
   }));
 });
+const activeSearchHit = computed(() => searchHits.value[searchIndex.value]);
 const searchHighlight = computed(() => {
-  const hit = searchHits.value[searchIndex.value];
-  if (!hit || hit.rotation || openMenu.value !== 'search') return undefined;
-  const s = scale.value;
-  return {pageNumber: hit.pageNumber, style: {left: px(hit.x * s - 3), top: px(hit.y * s - 3), width: px(hit.width * s + 6), height: px(hit.height * s + 6)}};
+  const hit = activeSearchHit.value;
+  if (!hit) return undefined;
+  const page = pageByNumber.value.get(hit.pageNumber);
+  const rect = page?.rotation ? pdfReaderDisplayRect(hit, page) : hit;
+  return {pageNumber: hit.pageNumber, style: highlightStyle(rect)};
 });
-function showSearchHit(): void {const hit = searchHits.value[searchIndex.value]; if (hit) jumpToPosition(hit.pageIndex, hit.y);}
+const searchTranslatedHighlight = computed(() => {
+  const hit = activeSearchHit.value;
+  if (!hit) return undefined;
+  return {pageNumber: hit.pageNumber, style: highlightStyle(hit)};
+});
+function showSearchHit(): void {const hit = activeSearchHit.value; if (hit) jumpToPosition(hit.pageIndex, hit.y, hit.segmentIndex);}
 function stepSearch(direction: 1 | -1): void {
   const count = searchHits.value.length;
   if (!count) return;
@@ -210,13 +662,25 @@ function toggleSearch(): void {
   openMenu.value = openMenu.value === 'search' ? null : 'search';
   if (openMenu.value === 'search') void nextTick(() => searchInput.value?.focus());
 }
-watch(searchQuery, () => {searchIndex.value = 0; showSearchHit();});
+watch([searchQuery, searchHits, () => props.document], ([query, hits, document], [previousQuery, previousHits, previousDocument]) => {
+  const previous = previousHits[searchIndex.value];
+  const preserved = query === previousQuery && document === previousDocument && previous
+    ? hits.findIndex(hit => hit.pageNumber === previous.pageNumber && hit.x === previous.x && hit.y === previous.y) : -1;
+  searchIndex.value = Math.max(0, preserved);
+  // 翻译分批完成可能在当前命中前新增结果；保留当前段落，只有原命中消失才跳回首个结果。
+  if (preserved < 0) showSearchHit();
+});
 const zoomOptions = computed(() => [{value: 'fit', label: t('document.pdfReading.fitWidth')}, {value: 'page', label: t('document.pdfReading.fitPage')}, ...ZOOM_STEPS.map(step => ({value: String(step), label: `${Math.round(step * 100)}%`}))]);
 const zoomLabel = computed(() => zoomOptions.value.find(option => option.value === zoom.value)?.label ?? `${Math.round(Number(zoom.value) * 100)}%`);
-function choosePresentation(value: PdfReadingPresentation): void {openMenu.value = null; if (presentation.value === value) return; presentation.value = value; emit('update:presentation', value);}
+function closeMenu(restoreFocus = false): void {
+  if (restoreFocus) toolbar.value?.querySelector<HTMLButtonElement>('.pdf-menu.open > .pdf-menu-button')?.focus();
+  openMenu.value = null;
+}
+function choosePresentation(value: PdfReadingPresentation): void {if (presentation.value === value) return; presentation.value = value; emit('update:presentation', value);}
 function closeMenus(event: Event): void {
   if (!openMenu.value) return;
-  if (event.type === 'keydown' ? (event as KeyboardEvent).key === 'Escape' : !(event.target as Element | null)?.closest?.('.pdf-menu')) openMenu.value = null;
+  if (event.type === 'keydown') {if ((event as KeyboardEvent).key === 'Escape') closeMenu(true);}
+  else if (!(event.target as Element | null)?.closest?.('.pdf-menu')) closeMenu();
 }
 const pageInput = ref(1);
 const currentPage = ref(1);
@@ -226,32 +690,86 @@ const states = shallowRef(new Map<number, PdfReaderPageState>());
 const residentIndexes = ref<number[]>([]);
 const documentIdentity = ref(`${Date.now()}-${Math.random().toString(36).slice(2)}`);
 const pages = computed(() => props.document.binary?.kind === 'pdf' ? props.document.binary.pages : []);
+const pageByNumber = computed(() => new Map(pages.value.map(page => [page.pageNumber, page])));
+const pageIndexByNumber = computed(() => new Map(pages.value.map((page, index) => [page.pageNumber, index])));
+const blockByPageSegment = computed(() => {
+  const map = new Map<number, Map<number, PdfDocumentBlock>>();
+  for (const page of pages.value) {
+    const blocks = new Map<number, PdfDocumentBlock>();
+    for (const block of page.blocks) {
+      if (block.segmentIndex >= 0 && !blocks.has(block.segmentIndex)) blocks.set(block.segmentIndex, block);
+    }
+    map.set(page.pageNumber, blocks);
+  }
+  return map;
+});
 const numericZoom = computed(() => zoom.value === 'fit' || zoom.value === 'page' ? 1 : Number(zoom.value));
-const readingFontSize = computed(() => 16 * numericZoom.value);
+const readingFontSize = computed(() => 16 * numericZoom.value * textScale.value);
 const readingHeights = shallowRef(new Map<number, number>());
-const readable = computed(() => presentation.value === 'readable' && props.mode !== 'source');
-const readingPlans = computed(() => new Map<number, PdfReadingPlan>(readable.value ? residentIndexes.value.flatMap(index => {
-  const page = pages.value[index];
-  return page ? [[page.pageNumber, buildPdfReadingPlan(props.document, page, props.translations)] as [number, PdfReadingPlan]] : [];
-}) : []));
-const stackedBilingual = computed(() => props.mode === 'bilingual' && viewportWidth.value < 900);
+const readable = computed(() => presentation.value === 'readable');
+const reflowSplitActive = computed(() => readable.value && props.mode === 'bilingual' && reflowBilingualLayout.value === 'split' && viewportWidth.value >= 1100);
+const hasAnyTranslation = computed(() => {
+  const length = Math.min(props.document.segments.length, props.translations.length);
+  for (let index = 0; index < length; index += 1) {
+    if (hasDistinctTranslation(props.document.segments[index]?.source ?? '', props.translations[index])) return true;
+  }
+  return false;
+});
+const showPreTranslationHint = computed(() => props.mode === 'bilingual' && !readable.value && !hasAnyTranslation.value && !props.translating);
+const readingPlanPageCache = new WeakMap<PdfDocumentPage, {document: ParsedDocument; mode: PdfReaderMode; signature: string; plan: PdfReadingPlan}>();
+const readingPlans = computed(() => {
+  const map = new Map<number, PdfReadingPlan>();
+  if (!readable.value) return map;
+  const doc = props.document;
+  const mode = props.mode;
+  const translations = mode === 'source' ? [] : props.translations;
+  for (const index of residentIndexes.value) {
+    const page = pages.value[index];
+    if (!page) continue;
+    let signature = '';
+    if (mode !== 'source') {
+      for (let i = 0; i < page.segmentIndexes.length; i += 1) {
+        const segIdx = page.segmentIndexes[i];
+        signature += `${segIdx}:${translations[segIdx] ?? ''}\x1f`;
+      }
+    }
+    const cached = readingPlanPageCache.get(page);
+    if (cached && cached.document === doc && cached.mode === mode && cached.signature === signature) {
+      map.set(page.pageNumber, cached.plan);
+      continue;
+    }
+    const plan = buildPdfReadingPlan(doc, page, translations);
+    readingPlanPageCache.set(page, {document: doc, mode, signature, plan});
+    map.set(page.pageNumber, plan);
+  }
+  return map;
+});
+const stackedBilingual = computed(() => !readable.value && props.mode === 'bilingual' && viewportWidth.value < 900);
+const medianPageWidth = computed(() => {
+  const list = pages.value;
+  if (!list.length) return 1;
+  const widths = list.map(page => page.width).sort((a, b) => a - b);
+  return Math.max(1, widths[Math.floor((widths.length - 1) / 2)]);
+});
 const scale = computed(() => {
   if (zoom.value !== 'fit' && zoom.value !== 'page') return Number(zoom.value);
-  const maxPageWidth = pages.value.reduce((width, page) => Math.max(width, page.width), 1);
-  const columns = props.mode === 'bilingual' && !stackedBilingual.value ? 2 : 1;
-  const widthScale = (viewportWidth.value - PAGE_GUTTER * 2 - (columns - 1) * PAGE_GUTTER) / columns / maxPageWidth;
-  const maxPageHeight = pages.value.reduce((height, page) => Math.max(height, page.height), 1);
-  const fitted = zoom.value === 'page' ? Math.min(widthScale, (viewportHeight.value - PAGE_GUTTER * 2) / maxPageHeight) : widthScale;
-  return Math.max(1 / maxPageWidth, Math.min(3, fitted));
+  const columns = !readable.value && props.mode === 'bilingual' && !stackedBilingual.value ? 2 : 1;
+  const currentModel = pages.value[currentPage.value - 1] ?? pages.value[0];
+  const refWidth = zoom.value === 'page' && currentModel ? Math.max(1, currentModel.width) : medianPageWidth.value;
+  const widthScale = (viewportWidth.value - PAGE_GUTTER * 2 - (columns - 1) * PAGE_GUTTER) / columns / refWidth;
+  const refHeight = zoom.value === 'page' && currentModel ? Math.max(1, currentModel.height) : pages.value.reduce((height, page) => Math.max(height, page.height), 1);
+  const fitted = zoom.value === 'page' ? Math.min(widthScale, (viewportHeight.value - PAGE_GUTTER * 2) / refHeight) : widthScale;
+  return Math.max(1 / refWidth, Math.min(3, fitted));
 });
 interface PageLayout {page: PdfDocumentPage; index: number; top: number; rowHeight: number; width: number; height: number}
 const layouts = computed<PageLayout[]>(() => {
   let top = PAGE_GUTTER;
+  const maxReadableWidth = reflowSplitActive.value ? 1240 : 900;
   return pages.value.map((page, index) => {
-    const width = Math.max(1, page.width * scale.value);
+    const width = readable.value ? Math.max(1, Math.min(maxReadableWidth, viewportWidth.value - PAGE_GUTTER * 2)) : Math.max(1, page.width * scale.value);
     const height = Math.max(1, page.height * scale.value);
     const translatedHeight = readable.value ? readingHeights.value.get(page.pageNumber) ?? height : height;
-    const rowHeight = props.mode === 'source' ? height : props.mode === 'translated' ? translatedHeight
+    const rowHeight = readable.value ? translatedHeight : props.mode === 'source' ? height : props.mode === 'translated' ? translatedHeight
       : stackedBilingual.value ? height + PAGE_GUTTER + translatedHeight : Math.max(height, translatedHeight);
     const layout = {page, index, top, rowHeight, width, height};
     top += rowHeight + PAGE_GUTTER;
@@ -259,33 +777,311 @@ const layouts = computed<PageLayout[]>(() => {
   });
 });
 const totalHeight = computed(() => {const last = layouts.value.at(-1); return last ? last.top + last.rowHeight + PAGE_GUTTER : 0;});
+const totalWidth = computed(() => {
+  const columns = !readable.value && props.mode === 'bilingual' && !stackedBilingual.value ? 2 : 1;
+  return layouts.value.reduce((width, layout) => Math.max(width, layout.width * columns + PAGE_GUTTER * (columns + 1)), 0);
+});
 const residentLayouts = computed(() => residentIndexes.value.map(index => layouts.value[index]).filter(Boolean).sort((left, right) => left.index - right.index));
+/** 遮罩只存在于附近五页；SVG 颜色映射与原图合成复用原画布，不重绘或覆盖原生文字层。 */
+const fixedTheme = computed(() => !readable.value && readingTheme.value !== 'auto');
+const themeRegions = computed(() => new Map(residentLayouts.value.map(({page}) => [page.pageNumber, pdfReadingThemeRegions(page).map(region => {
+  const rect = pdfReaderDisplayRect(region, page);
+  return {x: rect.x / page.width, y: rect.y / page.height, width: rect.width / page.width, height: rect.height / page.height};
+})])));
+function themeId(page: number): string {return `fluentread-pdf-colors-${documentIdentity.value}-${page}`;}
+function fixedThemeStyle(page: number): Record<string, string> {
+  return fixedTheme.value ? {filter: `url(#${themeId(page)})`} : {};
+}
+/** 记录指针下页面内的坐标；单独记录栏位，双语间距和居中留白不会被误当作页面一起放大。 */
+function captureZoomAnchor(point?: DocumentZoomPoint): ZoomAnchor | undefined {
+  const scroll = viewport.value;
+  if (!scroll || typeof scroll.getBoundingClientRect !== 'function') return;
+  const rect = scroll.getBoundingClientRect();
+  const clientX = point?.clientX ?? rect.left + scroll.clientWidth / 2;
+  const clientY = point?.clientY ?? rect.top + scroll.clientHeight / 2;
+  let nearest: {element: HTMLElement; distance: number; page: number; column: number} | undefined;
+  for (const row of scroll.querySelectorAll<HTMLElement>('.pdf-page-row')) {
+    for (const [column, element] of Array.from(row.querySelectorAll<HTMLElement>('.pdf-page-column')).entries()) {
+      if (typeof element.getBoundingClientRect !== 'function') continue;
+      const box = element.getBoundingClientRect();
+      if (!box.width || !box.height) continue;
+      const distance = Math.max(box.left - clientX, 0, clientX - box.right) + Math.max(box.top - clientY, 0, clientY - box.bottom);
+      if (!nearest || distance < nearest.distance) nearest = {element, distance, page: Number(row.dataset.pageNumber), column};
+    }
+  }
+  if (!nearest) return;
+  const box = nearest.element.getBoundingClientRect();
+  return {page: nearest.page, column: nearest.column, x: (clientX - box.left) / box.width, y: (clientY - box.top) / box.height, clientX, clientY};
+}
+function restoreZoomAnchor(anchor: ZoomAnchor): boolean {
+  const scroll = viewport.value;
+  const column = scroll?.querySelector(`[data-page-number="${anchor.page}"]`)?.querySelectorAll<HTMLElement>('.pdf-page-column')[anchor.column];
+  if (!scroll || !column || typeof column.getBoundingClientRect !== 'function') return false;
+  const box = column.getBoundingClientRect();
+  if (!box.width || !box.height) return false;
+  scroll.scrollLeft += box.left + box.width * anchor.x - anchor.clientX;
+  scroll.scrollTop += box.top + box.height * anchor.y - anchor.clientY;
+  return true;
+}
+function setGestureZoom(value: number, point?: DocumentZoomPoint): void {
+  zoomPoint = point;
+  zoom.value = String(value);
+}
+function bindZoomGestures(): void {
+  disposeZoomGestures?.();
+  if (viewport.value) disposeZoomGestures = installDocumentZoomGestures(viewport.value, {getScale: () => scale.value, setScale: setGestureZoom, minScale: 0.1, maxScale: 3, reset: resetZoom});
+}
+function chooseZoom(value: string): void {
+  bindZoomGestures();
+  zoomPoint = undefined;
+  zoom.value = value;
+}
+function resetZoom(): void {chooseZoom('fit');}
+watch(zoom, () => {pendingZoomAnchor = captureZoomAnchor(zoomPoint); zoomPoint = undefined;}, {flush: 'pre'});
+watch(scale, value => {
+  // 手势、工具栏和适合宽度共用一次延迟；页面几何立即提交，底图在连续操作中复用。
+  clearTimeout(rasterTimer);
+  rasterTimer = setTimeout(() => {
+    rasterTimer = undefined;
+    if (!closed) {rasterScale.value = value; updateViewport();}
+  }, RASTER_REFRESH_DELAY_MS);
+}, {flush: 'sync'});
 
+type OverlayLine = {text: string; justified: boolean};
 interface OverlayEntry {
   id: string; segmentIndex: number; source: string; role: string; translated: boolean; pending: boolean; overflow: boolean;
-  lines: Array<{text: string; justified: boolean}>; boxStyle: Record<string, string>; textStyle: Record<string, string>; eraseStyles: Array<Record<string, string>>; spinnerStyle: Record<string, string>;
+  lines: OverlayLine[]; boxStyle: Record<string, string>; textStyle: Record<string, string>; eraseStyles: Array<Record<string, string>>; spinnerStyle: Record<string, string>;
   rect: {x: number; y: number; width: number; height: number};
 }
+const MAX_BLOCK_COLOR_ENTRIES = 200;
 const overlayBlocks = new WeakMap<PdfDocumentPage, PdfOverlayBlock[]>();
-const fitCache = new WeakMap<object, {text: string; scale: number; style: string; fit: PdfBlockFit}>();
+const overlayPageCache = new WeakMap<PdfDocumentPage, {styleKey: string; signature: string; entries: OverlayEntry[]}>();
+const fitCache = new WeakMap<PdfOverlayBlock, {text: string; style: string; fit: PdfBlockFit; lines: OverlayLine[]}>();
 const blockColors = shallowRef(new Map<string, {background: string; foreground: string}>());
 const highlight = ref<{pageNumber: number; style: Record<string, string>}>();
-/** 目录来自版面分析识别出的标题；编号的层数决定缩进，已有译文时显示译文标题。 */
+/** 目录优先采用 PDF 原生书签（匹配已有译文标题），无书签时回退到版面分析识别出的标题。 */
 interface OutlineItem {id: string; pageIndex: number; y: number; level: number; source: string; segmentIndex: number}
+interface NativeOutlineEntry {id: string; pageIndex: number; y: number; level: number; source: string}
+interface PdfJsOutlineNode {title?: string; dest?: string | unknown[] | null; items?: PdfJsOutlineNode[]}
 const outlineOpen = ref(false);
 /** 目录标题的语言由读者选择；选了译文而某个标题尚未译出时先显示原文。 */
 const outlineLanguage = ref<'source' | 'translated'>('translated');
 const activeOutlineId = ref('');
-const outline = computed<OutlineItem[]>(() => pages.value.flatMap((page, pageIndex) => page.blocks.flatMap(block => {
+const nativeOutline = shallowRef<NativeOutlineEntry[]>([]);
+const fallbackOutlineTranslations = shallowRef<ReadonlyMap<string, string>>(new Map());
+let outlineLease: ReturnType<typeof acquirePdfDocument> | undefined;
+let outlineGeneration = 0;
+let outlineTranslationController: AbortController | undefined;
+let outlineTranslationKeyUsed = '';
+let attemptedOutlineTitles = new Set<string>();
+
+function releaseOutlineLease(): void {
+  outlineLease?.release();
+  outlineLease = undefined;
+}
+function resetOutlineTranslations(): void {
+  const controller = outlineTranslationController;
+  outlineTranslationController = undefined;
+  controller?.abort();
+  outlineTranslationKeyUsed = '';
+  attemptedOutlineTitles = new Set();
+  if (fallbackOutlineTranslations.value.size) fallbackOutlineTranslations.value = new Map();
+}
+async function loadNativeOutline(): Promise<void> {
+  releaseOutlineLease();
+  nativeOutline.value = [];
+  const binary = props.document.binary;
+  if (binary?.kind !== 'pdf' || !pages.value.length) return;
+  const generation = ++outlineGeneration;
+  const lease = acquirePdfDocument(binary.bytes);
+  outlineLease = lease;
+  try {
+    const pdf = await lease.promise as {
+      getOutline?: () => Promise<PdfJsOutlineNode[] | null>;
+      getDestination?: (dest: string) => Promise<unknown[] | null>;
+      getPageIndex?: (ref: unknown) => Promise<number>;
+    };
+    if (closed || generation !== outlineGeneration || typeof pdf?.getOutline !== 'function') return;
+    const raw = await pdf.getOutline();
+    if (closed || generation !== outlineGeneration || !raw?.length) return;
+    const entries: NativeOutlineEntry[] = [];
+    const MAX_OUTLINE_ITEMS = 500;
+    const walk = async (nodes: readonly PdfJsOutlineNode[], depth: number): Promise<void> => {
+      for (const node of nodes) {
+        if (closed || generation !== outlineGeneration || entries.length >= MAX_OUTLINE_ITEMS) return;
+        const source = typeof node.title === 'string' ? node.title.trim() : '';
+        if (source) {
+          let pageIndex = -1;
+          let y = 0;
+          try {
+            const dest = typeof node.dest === 'string'
+              ? (typeof pdf.getDestination === 'function' ? await pdf.getDestination(node.dest) : null)
+              : Array.isArray(node.dest) ? node.dest : null;
+            if (Array.isArray(dest) && dest[0] !== undefined && dest[0] !== null) {
+              if (typeof dest[0] === 'number') pageIndex = dest[0];
+              else if (typeof pdf.getPageIndex === 'function') pageIndex = await pdf.getPageIndex(dest[0]);
+              const targetPage = Number.isInteger(pageIndex) && pageIndex >= 0 && pageIndex < pages.value.length ? pages.value[pageIndex] : undefined;
+              if (targetPage && typeof dest[1] === 'object' && dest[1] !== null && (dest[1] as {name?: string}).name === 'XYZ' && typeof dest[3] === 'number' && Number.isFinite(dest[3])) {
+                y = Math.max(0, Math.min(targetPage.height, targetPage.height - dest[3]));
+              }
+            }
+          } catch { /* 跳过无效书签目标，继续解析其余目录。 */ }
+          if (Number.isInteger(pageIndex) && pageIndex >= 0 && pageIndex < pages.value.length) {
+            entries.push({id: `pdf-outline-${entries.length}`, pageIndex, y, level: Math.min(3, depth), source});
+          }
+        }
+        if (node.items?.length && depth < 6) await walk(node.items, depth + 1);
+      }
+    };
+    await walk(raw, 1);
+    if (!closed && generation === outlineGeneration && entries.length) nativeOutline.value = entries;
+  } catch { /* 无法读取 PDF 原生书签时回退到版面标题。 */ }
+  finally {
+    if (outlineLease === lease) outlineLease = undefined;
+    lease.release();
+  }
+}
+const heuristicOutline = computed<OutlineItem[]>(() => pages.value.flatMap((page, pageIndex) => page.blocks.flatMap(block => {
   const source = props.document.segments[block.segmentIndex]?.source?.trim() ?? '';
   if (block.kind !== 'heading' || !source || source.length > 140) return [];
   const numbering = /^(\d+(?:\.\d+)*)\.?\s/u.exec(source)?.[1];
   return [{id: `pdf-${page.pageNumber}-segment-${block.segmentIndex}`, pageIndex, y: block.y, level: Math.min(3, numbering ? numbering.split('.').length : 1), source, segmentIndex: block.segmentIndex}];
 })));
-const outlineItems = computed(() => (outline.value.length ? outline.value : pages.value.map((page, pageIndex) => ({id: `pdf-page-${page.pageNumber}`, pageIndex, y: 0, level: 1, source: t('document.pdfReading.pageNumber', {page: page.pageNumber}), segmentIndex: -1}))).map(item => {
-  const value = props.translations[item.segmentIndex];
-  return {...item, title: outlineLanguage.value === 'translated' && hasDistinctTranslation(item.source, value) ? value! : item.source};
-}));
+const outline = computed<OutlineItem[]>(() => {
+  if (!nativeOutline.value.length) return heuristicOutline.value;
+  const pageCandidates = new Map<number, Array<{block: PdfDocumentBlock; segmentIndex: number; source: string; isHeading: boolean; y: number}>>();
+  return nativeOutline.value.map(entry => {
+    let candidates = pageCandidates.get(entry.pageIndex);
+    if (!candidates) {
+      const page = pages.value[entry.pageIndex];
+      candidates = page ? page.blocks.flatMap(block => {
+        if (block.segmentIndex < 0) return [];
+        const text = props.document.segments[block.segmentIndex]?.source?.trim();
+        return text ? [{block, segmentIndex: block.segmentIndex, source: text, isHeading: block.kind === 'heading', y: block.y}] : [];
+      }) : [];
+      pageCandidates.set(entry.pageIndex, candidates);
+    }
+    const matched = matchPdfOutlineCandidate(entry.source, candidates, {targetY: entry.y > 0 ? entry.y : undefined})?.block;
+    return {...entry, y: entry.y || matched?.y || 0, segmentIndex: matched?.segmentIndex ?? -1};
+  });
+});
+const hasTranslatedSegment = hasAnyTranslation;
+function syncFallbackOutlineTranslations(): void {
+  if (closed || !mounted || outlineLanguage.value !== 'translated' || props.translating || !props.translateOutlineTitles || !hasTranslatedSegment.value) return;
+  const key = props.outlineTranslationKey ?? '';
+  if (key !== outlineTranslationKeyUsed) {
+    resetOutlineTranslations();
+    outlineTranslationKeyUsed = key;
+  }
+  if (outlineTranslationController) return;
+  const missing: string[] = [];
+  const queued = new Set<string>();
+  for (const item of outline.value) {
+    if (item.segmentIndex >= 0 || !item.source.trim() || attemptedOutlineTitles.has(item.source) || queued.has(item.source)) continue;
+    queued.add(item.source);
+    missing.push(item.source);
+  }
+  if (!missing.length) return;
+  for (const source of missing) attemptedOutlineTitles.add(source);
+  const controller = new AbortController();
+  outlineTranslationController = controller;
+  const runKey = outlineTranslationKeyUsed;
+  const runGeneration = outlineGeneration;
+  void Promise.resolve(props.translateOutlineTitles(missing, controller.signal)).then(results => {
+    if (closed || outlineTranslationController !== controller || runKey !== outlineTranslationKeyUsed || runGeneration !== outlineGeneration) return;
+    const next = new Map(fallbackOutlineTranslations.value);
+    let changed = false;
+    missing.forEach((source, index) => {
+      const translated = results[index]?.trim();
+      if (translated && hasDistinctTranslation(source, translated)) {
+        next.set(source, translated);
+        changed = true;
+      }
+    });
+    if (changed) fallbackOutlineTranslations.value = next;
+  }).catch(() => {
+    // 兜底目录翻译失败或取消时静默保留原书签标题，不干扰正文阅读。
+  }).finally(() => {
+    if (outlineTranslationController === controller) {
+      outlineTranslationController = undefined;
+      syncFallbackOutlineTranslations();
+    }
+  });
+}
+let outlineItemsCache: {
+  sourceList: readonly OutlineItem[];
+  language: 'source' | 'translated';
+  fallback: ReadonlyMap<string, string>;
+  signature: string;
+  items: Array<OutlineItem & {title: string}>;
+} | null = null;
+const outlineItems = computed(() => {
+  const baseList: readonly OutlineItem[] = outline.value.length
+    ? outline.value
+    : pages.value.map((page, pageIndex) => ({id: `pdf-page-${page.pageNumber}`, pageIndex, y: 0, level: 1, source: t('document.pdfReading.pageNumber', {page: page.pageNumber}), segmentIndex: -1}));
+  const language = outlineLanguage.value;
+  const fallback = fallbackOutlineTranslations.value;
+  let signature = '';
+  if (language === 'translated') {
+    for (let i = 0; i < baseList.length; i += 1) {
+      const segIdx = baseList[i].segmentIndex;
+      if (segIdx >= 0) signature += `${segIdx}:${props.translations[segIdx] ?? ''}\x1f`;
+    }
+  }
+  if (
+    outlineItemsCache
+    && outlineItemsCache.sourceList === baseList
+    && outlineItemsCache.language === language
+    && outlineItemsCache.fallback === fallback
+    && outlineItemsCache.signature === signature
+  ) {
+    return outlineItemsCache.items;
+  }
+  const items = baseList.map(item => {
+    if (language !== 'translated') return {...item, title: item.source};
+    if (item.segmentIndex >= 0) {
+      const segmentSource = props.document.segments[item.segmentIndex]?.source ?? item.source;
+      const translated = resolvePdfOutlineTranslation(item.source, segmentSource, props.translations[item.segmentIndex]);
+      return {...item, title: translated ?? item.source};
+    }
+    const fallbackTitle = fallback.get(item.source);
+    return {...item, title: hasDistinctTranslation(item.source, fallbackTitle) ? fallbackTitle! : item.source};
+  });
+  outlineItemsCache = {sourceList: baseList, language, fallback, signature, items};
+  return items;
+});
+const outlineByPosition = computed(() => outlineItems.value.map((item, order) => {
+  const layout = layouts.value[item.pageIndex];
+  return {id: item.id, order, position: layout ? layout.top + item.y * scale.value : Infinity};
+}).sort((left, right) => left.position - right.position || left.order - right.order));
+function findActiveOutlineId(line: number): string {
+  const list = outlineByPosition.value;
+  if (!list.length || list[0].position > line) return '';
+  let low = 0, high = list.length - 1;
+  while (low < high) {
+    const middle = Math.floor((low + high + 1) / 2);
+    if (list[middle].position <= line) low = middle;
+    else high = middle - 1;
+  }
+  return list[low].id;
+}
+function emitSourceEditForRegion(page: PdfDocumentPage, region: {x: number; y: number; width: number; height: number}): void {
+  let matched = page.blocks.find(block => block.segmentIndex >= 0
+    && region.x < block.x + block.width && region.x + region.width > block.x
+    && region.y < block.y + block.height && region.y + region.height > block.y);
+  if (!matched) {
+    const cx = region.x + region.width / 2, cy = region.y + region.height / 2;
+    let bestDistance = Infinity;
+    for (const block of page.blocks) {
+      if (block.segmentIndex < 0) continue;
+      const dx = Math.max(block.x - cx, 0, cx - (block.x + block.width));
+      const dy = Math.max(block.y - cy, 0, cy - (block.y + block.height));
+      const distance = dx * dx + dy * dy;
+      if (distance < bestDistance) {bestDistance = distance; matched = block;}
+    }
+  }
+  emit('source-edit', matched?.segmentIndex);
+}
 let measureContext: CanvasRenderingContext2D | null | undefined;
 function measureText(family: string): (text: string, fontSize: number, weight: number) => number {
   if (measureContext === undefined) {
@@ -300,92 +1096,448 @@ function measureText(family: string): (text: string, fontSize: number, weight: n
 }
 function isPending(segmentIndex: number): boolean {return !props.translations[segmentIndex]?.trim();}
 const px = (value: number) => `${Math.round(value * 100) / 100}px`;
+function entryBoxStyle(entry: OverlayEntry): Record<string, string> {
+  const background = blockColors.value.get(entry.id)?.background;
+  return background ? {...entry.boxStyle, '--pdf-block-background': background} : entry.boxStyle;
+}
+function entryTextStyle(entry: OverlayEntry): Record<string, string> {
+  const foreground = blockColors.value.get(entry.id)?.foreground;
+  return foreground ? {...entry.textStyle, color: foreground} : entry.textStyle;
+}
 const overlayPages = computed(() => {
   const result = new Map<number, OverlayEntry[]>();
   if (presentation.value !== 'layout' || props.mode === 'source') return result;
-  const s = scale.value;
+  const styleKey = `${textScale.value}|${textFont.value}`;
+  const translations = props.translations;
+  const segments = props.document.segments;
   for (const index of residentIndexes.value) {
     const page = pages.value[index];
     if (!page) continue;
     let blocks = overlayBlocks.get(page);
     if (!blocks) overlayBlocks.set(page, blocks = pdfOverlayBlocks(page));
-    result.set(page.pageNumber, blocks.map(({block, spaceBelow, spaceRight}) => {
-      const source = props.document.segments[block.segmentIndex]?.source ?? '';
-      const value = props.translations[block.segmentIndex] ?? '';
+    // 仅基于当前常驻页涉及的片段译文构造签名：后台翻译其他页面时直接复用本页缓存数组，零重算与分配。
+    let signature = '';
+    for (let i = 0; i < blocks.length; i += 1) {
+      const segIdx = blocks[i].block.segmentIndex;
+      signature += `${segIdx}:${translations[segIdx] ?? ''}\x1f`;
+    }
+    const cachedPage = overlayPageCache.get(page);
+    if (cachedPage && cachedPage.styleKey === styleKey && cachedPage.signature === signature) {
+      result.set(page.pageNumber, cachedPage.entries);
+      continue;
+    }
+    const entries = blocks.map(geometry => {
+      const {block, spaceBelow, spaceRight} = geometry;
+      const source = segments[block.segmentIndex]?.source ?? '';
+      const value = translations[block.segmentIndex] ?? '';
       const translated = hasDistinctTranslation(source, value);
       const id = `pdf-${page.pageNumber}-segment-${block.segmentIndex}`;
       const lines = block.lines?.length ? block.lines : [block];
       const last = lines[lines.length - 1];
-      const spinnerSize = Math.max(10, Math.min(16, block.fontSize * s));
+      const spinnerSize = Math.max(10, Math.min(16, block.fontSize));
       const entry: OverlayEntry = {
         id, segmentIndex: block.segmentIndex, source, role: block.kind ?? 'text', translated, pending: !value.trim(), overflow: false, lines: [],
         rect: {x: block.x, y: block.y, width: block.width, height: block.height},
-        boxStyle: {left: px(block.x * s), top: px(block.y * s), width: px(block.width * s), height: px(block.height * s)}, textStyle: {}, eraseStyles: [],
-        spinnerStyle: {left: px((last.x + last.width) * s + 2), top: px((last.y + last.height / 2) * s - 8), transform: `scale(${Math.round(spinnerSize / 16 * 100) / 100})`},
+        boxStyle: {left: px(block.x), top: px(block.y), width: px(block.width), height: px(block.height)}, textStyle: {}, eraseStyles: [],
+        spinnerStyle: {left: px(last.x + last.width + 2), top: px(last.y + last.height / 2 - 8), transform: `scale(${Math.round(spinnerSize / 16 * 100) / 100})`},
       };
       if (!translated) return entry;
       const singleLine = block.lineCount <= 1;
-      const width = (block.width + (singleLine ? spaceRight : 0)) * s;
+      const width = block.width + (singleLine ? spaceRight : 0);
+      const height = block.height + spaceBelow;
       const serif = textFont.value === 'auto' ? /serif|roman|times|song|ming/iu.test(block.fontFamily) && !/sans/iu.test(block.fontFamily) : textFont.value === 'serif';
-      const styleKey = `${textScale.value}|${textFont.value}`;
-      const cached = fitCache.get(block);
-      const measure = measureText(serif ? SERIF_FAMILY : SANS_FAMILY);
-      const fit = cached && cached.text === value && cached.scale === s && cached.style === styleKey ? cached.fit : fitPdfBlockText({
-        text: value, width: width * 0.985, height: (block.height + spaceBelow) * s, fontSize: block.fontSize * s * textScale.value, lineHeight: (singleLine ? block.fontSize : block.lineHeight) * s * textScale.value,
-        minFontSize: Math.max(6, block.fontSize * s * 0.5), weight: block.fontWeight,
-      }, measure);
-      fitCache.set(block, {text: value, scale: s, style: styleKey, fit});
-      const colors = blockColors.value.get(id);
-      // 只把接近满行的行拉齐到栏宽；被长引文提前折断的短行保持自然字距，段落末行不拉齐。
-      const justify = !singleLine && block.textAlign === 'left' && block.kind !== 'heading';
-      entry.lines = fit.lines.map((text, at) => ({text, justified: justify && at < fit.lines.length - 1 && Boolean(fit.lines[at + 1]) && measure(text, fit.fontSize, block.fontWeight) >= width * 0.88}));
+      const family = serif ? SERIF_FAMILY : SANS_FAMILY;
+      let cached = fitCache.get(geometry);
+      if (!cached || cached.text !== value || cached.style !== styleKey) {
+        const measure = measureText(family);
+        const fit = fitPdfBlockText({
+          text: value, width: width * 0.985, height, fontSize: block.fontSize * textScale.value, lineHeight: (singleLine ? block.fontSize : block.lineHeight) * textScale.value,
+          minFontSize: Math.max(6, block.fontSize * 0.5), weight: block.fontWeight,
+        }, measure);
+        // 提前折断的短行和段落末行保留自然字距；把测量结果和断行一起复用。
+        const justify = !singleLine && block.textAlign === 'left' && block.kind !== 'heading';
+        const fittedLines = fit.lines.map((text, at) => ({text, justified: justify && at < fit.lines.length - 1 && Boolean(fit.lines[at + 1]) && measure(text, fit.fontSize, block.fontWeight) >= width * 0.88}));
+        cached = {text: value, style: styleKey, fit, lines: fittedLines};
+        fitCache.set(geometry, cached);
+      }
+      const {fit} = cached;
+      entry.lines = cached.lines;
       entry.overflow = fit.overflow;
-      entry.boxStyle = {...entry.boxStyle, width: px(width), height: px((block.height + spaceBelow) * s), '--pdf-block-background': colors?.background ?? '#fff'};
-      entry.textStyle = {fontSize: px(fit.fontSize), lineHeight: px(fit.lineHeight), fontWeight: String(block.fontWeight), textAlign: block.textAlign, color: colors?.foreground ?? '#111827', fontFamily: serif ? SERIF_FAMILY : SANS_FAMILY};
-      entry.eraseStyles = lines.map(line => ({left: px((line.x - block.x - 1) * s), top: px((line.y - block.y - 1) * s), width: px((line.width + 2) * s), height: px((line.height + 3) * s)}));
+      entry.boxStyle = {...entry.boxStyle, width: px(width), height: px(height), '--pdf-block-background': '#fff'};
+      entry.textStyle = {fontSize: px(fit.fontSize), lineHeight: px(fit.lineHeight), fontWeight: String(block.fontWeight), textAlign: block.textAlign, color: '#111827', fontFamily: family};
+      entry.eraseStyles = lines.flatMap(line => {
+        // 擦除范围留在单元格或图文卡片内部，与导出画布一致。
+        const boundary = block.cellBounds ?? block.panelBounds;
+        const left = Math.max(line.x - 1, boundary ? boundary.x + 0.5 : -Infinity);
+        const top = Math.max(line.y - 1, boundary ? boundary.y + 0.5 : -Infinity);
+        const right = Math.min(line.x + line.width + 1, boundary ? boundary.x + boundary.width - 0.5 : Infinity);
+        const bottom = Math.min(line.y + line.height + 2, boundary ? boundary.y + boundary.height - 0.5 : Infinity);
+        return right > left && bottom > top ? [{left: px(left - block.x), top: px(top - block.y), width: px(right - left), height: px(bottom - top)}] : [];
+      });
       return entry;
-    }));
+    });
+    overlayPageCache.set(page, {styleKey, signature, entries});
+    result.set(page.pageNumber, entries);
   }
   return result;
 });
 /** 译文层使用未旋转的内容坐标；展示方向与 PDF.js 画布一致。 */
-function layerStyle(layout: PageLayout): Record<string, string> {
-  const rotation = layout.page.rotation ?? 0;
+function layerStyle(page: PdfDocumentPage): Record<string, string> {
+  const rotation = page.rotation ?? 0;
   const quarterTurn = rotation === 90 || rotation === 270;
-  const width = quarterTurn ? layout.height : layout.width, height = quarterTurn ? layout.width : layout.height;
-  const transform = rotation === 90 ? `translateX(${layout.width}px) rotate(90deg)` : rotation === 180 ? `translate(${layout.width}px, ${layout.height}px) rotate(180deg)`
-    : rotation === 270 ? `translateY(${layout.height}px) rotate(270deg)` : '';
-  return {width: px(width), height: px(height), ...(transform ? {transform} : {})};
+  const width = quarterTurn ? page.height : page.width, height = quarterTurn ? page.width : page.height;
+  const transform = rotation === 90 ? `translateX(${page.width}px) rotate(90deg)` : rotation === 180 ? `translate(${page.width}px, ${page.height}px) rotate(180deg)`
+    : rotation === 270 ? `translateY(${page.height}px) rotate(270deg)` : '';
+  return {width: `${width}px`, height: `${height}px`, ...(transform ? {transform} : {})};
+}
+function highlightStyle(rect: OverlayEntry['rect']): Record<string, string> {
+  return {left: px(rect.x - 3), top: px(rect.y - 3), width: px(rect.width + 6), height: px(rect.height + 6)};
 }
 function showHighlight(layout: PageLayout, entry: OverlayEntry): void {
-  if (!hoverHighlight.value || props.mode !== 'bilingual' || layout.page.rotation) {highlight.value = undefined; return;}
-  const s = scale.value;
-  highlight.value = {pageNumber: layout.page.pageNumber, style: {left: px(entry.rect.x * s - 3), top: px(entry.rect.y * s - 3), width: px(entry.rect.width * s + 6), height: px(entry.rect.height * s + 6)}};
+  if (!hoverHighlight.value || props.mode !== 'bilingual') {highlight.value = undefined; return;}
+  const rect = layout.page.rotation ? pdfReaderDisplayRect(entry.rect, layout.page) : entry.rect;
+  highlight.value = {pageNumber: layout.page.pageNumber, style: highlightStyle(rect)};
 }
-/** 从原页像素取段落的底色与字色，译文在彩色或灰底版面上也不突兀；每个段落只取一次。 */
+function showFigureHighlight(layout: PageLayout, target: PdfFigureImageTarget): void {
+  if (!hoverHighlight.value || props.mode !== 'bilingual' || layout.page.rotation) {highlight.value = undefined; return;}
+  highlight.value = {pageNumber: layout.page.pageNumber, style: highlightStyle(target.rect)};
+}
+
+/** PDF 内嵌光栅插图叠加、对照切换与高清放大查看器状态。 */
+const figureTargets = computed(() => collectPdfFigureImageTargets(props.document));
+const figureTargetsByPage = computed(() => {
+  const map = new Map<number, PdfFigureImageTarget[]>();
+  for (const target of figureTargets.value) {
+    const list = map.get(target.pageNumber);
+    if (list) list.push(target);
+    else map.set(target.pageNumber, [target]);
+  }
+  return map;
+});
+const showTranslatedFigures = ref(true);
+const originalFigureOverrides = ref<Set<string>>(new Set());
+const figureUrlCache = new Map<string, {bytes: Uint8Array; url: string}>();
+const figureUrlVersion = ref(0);
+
+function syncFigureBlobUrls(): void {
+  const current = props.figureImages ?? {};
+  let changed = false;
+  for (const [key, entry] of [...figureUrlCache.entries()]) {
+    const latest = current[key];
+    if (!latest || latest.unchanged || !latest.bytes.length || latest.bytes !== entry.bytes) {
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(entry.url);
+      figureUrlCache.delete(key);
+      changed = true;
+    }
+  }
+  for (const [key, fig] of Object.entries(current)) {
+    if (fig.unchanged || !fig.bytes.length || figureUrlCache.has(key)) continue;
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') continue;
+    const raw = fig.bytes.byteOffset || fig.bytes.byteLength !== fig.bytes.buffer.byteLength ? fig.bytes.slice() : fig.bytes;
+    const url = URL.createObjectURL(new Blob([raw.buffer as ArrayBuffer], {type: fig.format === 'jpeg' ? 'image/jpeg' : 'image/png'}));
+    figureUrlCache.set(key, {bytes: fig.bytes, url});
+    changed = true;
+  }
+  if (changed) figureUrlVersion.value += 1;
+}
+function clearFigureBlobUrls(): void {
+  for (const entry of figureUrlCache.values()) {
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(entry.url);
+  }
+  figureUrlCache.clear();
+}
+watch(() => props.figureImages, syncFigureBlobUrls, {immediate: true, deep: false});
+watch(() => props.document, () => {
+  originalFigureOverrides.value = new Set();
+  showTranslatedFigures.value = true;
+  figureLightboxDialog.value?.close();
+});
+
+const translatedFigureCount = computed(() => figureTargets.value.filter(target => hasTranslatedFigure(target.key)).length);
+function hasTranslatedFigure(key: string): boolean {
+  const fig = props.figureImages?.[key];
+  return Boolean(fig && !fig.unchanged && fig.bytes.length > 0);
+}
+function isFigurePending(key: string): boolean {
+  return Boolean(props.figurePendingKeys?.has(key));
+}
+function isFigureShowingTranslation(key: string): boolean {
+  return hasTranslatedFigure(key) && showTranslatedFigures.value && !originalFigureOverrides.value.has(key);
+}
+function figureUrl(key: string): string {
+  void figureUrlVersion.value;
+  return figureUrlCache.get(key)?.url ?? '';
+}
+function toggleFigureOriginal(key: string): void {
+  const next = new Set(originalFigureOverrides.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  originalFigureOverrides.value = next;
+}
+function handleToolbarFiguresAction(): void {
+  if (translatedFigureCount.value > 0) {
+    showTranslatedFigures.value = !showTranslatedFigures.value;
+    if (showTranslatedFigures.value) originalFigureOverrides.value = new Set();
+  } else if (props.canTranslateFigures) {
+    emit('translate-all-figures');
+  }
+}
+function regionFigureTargets(pageNumber: number, entry: PdfReadingRegionEntry): PdfFigureImageTarget[] {
+  if (entry.role !== 'figure') return [];
+  const targets = figureTargetsByPage.value.get(pageNumber);
+  if (!targets?.length) return [];
+  const r = entry.sourceRect;
+  return targets.filter(target => {
+    const ox = Math.min(r.x + r.width, target.rect.x + target.rect.width) - Math.max(r.x, target.rect.x);
+    const oy = Math.min(r.y + r.height, target.rect.y + target.rect.height) - Math.max(r.y, target.rect.y);
+    return ox >= target.rect.width * 0.7 && oy >= target.rect.height * 0.7;
+  });
+}
+function regionFigureTarget(pageNumber: number, entry: PdfReadingRegionEntry): PdfFigureImageTarget | undefined {
+  return regionFigureTargets(pageNumber, entry)[0];
+}
+function readingFigureSubRectStyle(regionRect: {x: number; y: number; width: number; height: number}, figRect: {x: number; y: number; width: number; height: number}): Record<string, string> {
+  const left = Math.max(0, (figRect.x - regionRect.x) / Math.max(1, regionRect.width)) * 100;
+  const top = Math.max(0, (figRect.y - regionRect.y) / Math.max(1, regionRect.height)) * 100;
+  const width = Math.min(100 - left, (figRect.width / Math.max(1, regionRect.width)) * 100);
+  const height = Math.min(100 - top, (figRect.height / Math.max(1, regionRect.height)) * 100);
+  return {left: `${left.toFixed(3)}%`, top: `${top.toFixed(3)}%`, width: `${width.toFixed(3)}%`, height: `${height.toFixed(3)}%`};
+}
+
+const figureLightboxDialog = ref<HTMLDialogElement>();
+const lightboxOriginalCanvas = ref<HTMLDivElement>();
+const lightboxTranslatedCanvas = ref<HTMLDivElement>();
+const lightboxTarget = ref<PdfFigureImageTarget>();
+const lightboxView = ref<'split' | 'translated' | 'original'>('split');
+const lightboxZoom = ref(1);
+const lightboxOriginalUrl = ref('');
+const lightboxPaneSize = ref<{width: number; height: number} | null>(null);
+const lightboxNaturalSize = ref<{width: number; height: number} | null>(null);
+const lightboxPanning = ref(false);
+const copiedLabelIndex = ref<number | null>(null);
+let lightboxAbort: AbortController | undefined;
+let copiedLabelTimer: ReturnType<typeof setTimeout> | undefined;
+let lightboxResizeObserver: ResizeObserver | undefined;
+let lightboxPanCleanup: (() => void) | undefined;
+let lightboxSyncGuardSide: 'original' | 'translated' | null = null;
+let lightboxSyncGuardTarget: {scrollLeft: number; scrollTop: number} | null = null;
+
+const lightboxFigure = computed(() => lightboxTarget.value ? props.figureImages?.[lightboxTarget.value.key] : undefined);
+const lightboxTranslatableLines = computed(() => (lightboxFigure.value?.lines ?? []).filter(line => !line.skipped));
+const lightboxEffectiveView = computed<'split' | 'translated' | 'original'>(() => {
+  if (!lightboxTarget.value || !hasTranslatedFigure(lightboxTarget.value.key)) return 'original';
+  return lightboxView.value;
+});
+const lightboxComputedSize = computed(() => {
+  const pane = lightboxPaneSize.value;
+  const natural = lightboxNaturalSize.value;
+  if (!pane || !natural) return null;
+  return computeFigureLightboxSize({
+    viewportWidth: pane.width,
+    viewportHeight: pane.height,
+    naturalWidth: natural.width,
+    naturalHeight: natural.height,
+    zoom: lightboxZoom.value,
+  });
+});
+const lightboxImageStyle = computed(() => {
+  const size = lightboxComputedSize.value;
+  if (size) return {width: `${size.width}px`, height: `${size.height}px`};
+  return lightboxZoom.value === 1 ? {} : {width: `${Math.round(lightboxZoom.value * 100)}%`, height: 'auto'};
+});
+const lightboxCanvasClasses = computed(() => {
+  const size = lightboxComputedSize.value;
+  const pannable = Boolean(size ? (size.overflowX || size.overflowY) : lightboxZoom.value > 1);
+  return {'is-pannable': pannable, 'is-panning': lightboxPanning.value};
+});
+
+function measureLightboxPane(): void {
+  const canvas = lightboxOriginalCanvas.value ?? lightboxTranslatedCanvas.value;
+  if (!canvas) {lightboxPaneSize.value = null; return;}
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (width > 0 && height > 0) lightboxPaneSize.value = {width, height};
+}
+function disconnectLightboxObserver(): void {
+  lightboxResizeObserver?.disconnect();
+  lightboxResizeObserver = undefined;
+}
+function observeLightboxPanes(): void {
+  disconnectLightboxObserver();
+  measureLightboxPane();
+  if (typeof ResizeObserver === 'undefined') return;
+  const targets = [lightboxOriginalCanvas.value, lightboxTranslatedCanvas.value].filter((el): el is HTMLDivElement => Boolean(el));
+  if (!targets.length) return;
+  lightboxResizeObserver = new ResizeObserver(() => measureLightboxPane());
+  for (const el of targets) lightboxResizeObserver.observe(el);
+}
+function handleLightboxImageLoad(event: Event): void {
+  const img = event.target as HTMLImageElement | null;
+  if (!img || !img.naturalWidth || !img.naturalHeight) return;
+  lightboxNaturalSize.value = {width: img.naturalWidth, height: img.naturalHeight};
+  measureLightboxPane();
+}
+function adjustLightboxZoom(deltaSteps: number): void {
+  lightboxZoom.value = stepFigureLightboxZoom(lightboxZoom.value, deltaSteps);
+}
+function resetLightboxZoom(): void {
+  lightboxZoom.value = 1;
+  for (const el of [lightboxOriginalCanvas.value, lightboxTranslatedCanvas.value]) {
+    if (el) {el.scrollLeft = 0; el.scrollTop = 0;}
+  }
+}
+function handleLightboxWheel(event: WheelEvent): void {
+  if (!event.ctrlKey && !event.metaKey) return;
+  event.preventDefault();
+  if (event.deltaY === 0) return;
+  adjustLightboxZoom(event.deltaY < 0 ? 1 : -1);
+}
+function syncLightboxScroll(sourceSide: 'original' | 'translated'): void {
+  if (lightboxEffectiveView.value !== 'split') return;
+  const sourceEl = sourceSide === 'original' ? lightboxOriginalCanvas.value : lightboxTranslatedCanvas.value;
+  const targetSide = sourceSide === 'original' ? 'translated' : 'original';
+  const targetEl = targetSide === 'original' ? lightboxOriginalCanvas.value : lightboxTranslatedCanvas.value;
+  if (!sourceEl || !targetEl) return;
+  if (
+    lightboxSyncGuardSide === sourceSide
+    && lightboxSyncGuardTarget
+    && Math.abs(sourceEl.scrollLeft - lightboxSyncGuardTarget.scrollLeft) <= 2
+    && Math.abs(sourceEl.scrollTop - lightboxSyncGuardTarget.scrollTop) <= 2
+  ) {
+    lightboxSyncGuardSide = null;
+    lightboxSyncGuardTarget = null;
+    return;
+  }
+  const mapped = computeSynchronizedScrollPosition(sourceEl, targetEl);
+  if (Math.abs(targetEl.scrollLeft - mapped.scrollLeft) <= 1 && Math.abs(targetEl.scrollTop - mapped.scrollTop) <= 1) return;
+  lightboxSyncGuardSide = targetSide;
+  lightboxSyncGuardTarget = mapped;
+  targetEl.scrollLeft = mapped.scrollLeft;
+  targetEl.scrollTop = mapped.scrollTop;
+}
+function stopLightboxPan(): void {
+  lightboxPanCleanup?.();
+  lightboxPanCleanup = undefined;
+  lightboxPanning.value = false;
+}
+function startLightboxPan(side: 'original' | 'translated', event: PointerEvent): void {
+  if (event.button !== 0 || !lightboxCanvasClasses.value['is-pannable']) return;
+  const container = side === 'original' ? lightboxOriginalCanvas.value : lightboxTranslatedCanvas.value;
+  if (!container) return;
+  stopLightboxPan();
+  const startX = event.clientX;
+  const startY = event.clientY;
+  const originLeft = container.scrollLeft;
+  const originTop = container.scrollTop;
+  lightboxPanning.value = true;
+  const onMove = (moveEvent: PointerEvent) => {
+    container.scrollLeft = originLeft - (moveEvent.clientX - startX);
+    container.scrollTop = originTop - (moveEvent.clientY - startY);
+    syncLightboxScroll(side);
+  };
+  const onUp = () => stopLightboxPan();
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+  lightboxPanCleanup = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+  };
+}
+watch(lightboxEffectiveView, async () => {
+  if (!lightboxTarget.value) return;
+  await nextTick();
+  if (!closed && lightboxTarget.value) observeLightboxPanes();
+});
+async function openFigureLightbox(target: PdfFigureImageTarget): Promise<void> {
+  lightboxAbort?.abort();
+  stopLightboxPan();
+  lightboxTarget.value = target;
+  lightboxView.value = hasTranslatedFigure(target.key) ? 'split' : 'original';
+  lightboxZoom.value = 1;
+  lightboxOriginalUrl.value = '';
+  lightboxNaturalSize.value = {width: Math.max(1, target.rect.width), height: Math.max(1, target.rect.height)};
+  copiedLabelIndex.value = null;
+  await nextTick();
+  if (closed || !lightboxTarget.value) return;
+  figureLightboxDialog.value?.showModal();
+  observeLightboxPanes();
+  if (props.document.binary?.kind !== 'pdf') return;
+  const controller = new AbortController();
+  lightboxAbort = controller;
+  try {
+    const cropped = await renderPdfFigureImage({
+      bytes: props.document.binary.bytes,
+      pageNumber: target.pageNumber,
+      rect: target.rect,
+      signal: controller.signal,
+    });
+    if (!closed && lightboxAbort === controller) {
+      lightboxOriginalUrl.value = cropped.image;
+      if (cropped.width > 0 && cropped.height > 0) {
+        lightboxNaturalSize.value = {width: cropped.width, height: cropped.height};
+      }
+    }
+  } catch { /* 原图加载取消或失败时保持空态 */ }
+}
+function closeFigureLightboxState(): void {
+  lightboxAbort?.abort();
+  lightboxAbort = undefined;
+  disconnectLightboxObserver();
+  stopLightboxPan();
+  lightboxSyncGuardSide = null;
+  lightboxSyncGuardTarget = null;
+  lightboxTarget.value = undefined;
+  lightboxOriginalUrl.value = '';
+  lightboxPaneSize.value = null;
+  lightboxNaturalSize.value = null;
+  copiedLabelIndex.value = null;
+  clearTimeout(copiedLabelTimer);
+  copiedLabelTimer = undefined;
+}
+async function copyFigureLabel(text: string, index: number): Promise<void> {
+  try {
+    await navigator.clipboard?.writeText(text);
+    copiedLabelIndex.value = index;
+    clearTimeout(copiedLabelTimer);
+    copiedLabelTimer = setTimeout(() => {copiedLabelIndex.value = null;}, 1800);
+  } catch { /* 剪贴板不可用时静默忽略 */ }
+}
+/** 从原页像素取段落的底色与字色；旋转页先映射至展示坐标，每段仅读回一次有界局部快照并按 LRU 上限淘汰旧页。 */
 function sampleBlockColors(): void {
   let next: Map<string, {background: string; foreground: string}> | undefined;
   for (const [pageNumber, entries] of overlayPages.value) {
     const state = states.value.get(pageNumber);
-    const page = pages.value.find(entry => entry.pageNumber === pageNumber);
+    const page = pageByNumber.value.get(pageNumber);
     const canvas = state?.status === 'ready' ? state.output.translatedCanvas : undefined;
-    if (!canvas || !page || page.rotation || !canvas.width) continue;
+    if (!canvas || !page || !canvas.width || !page.width || !page.height) continue;
+    const pageBlocks = blockByPageSegment.value.get(pageNumber);
+    const scaleX = canvas.width / page.width;
+    const scaleY = canvas.height / page.height;
     for (const entry of entries) {
       if (!entry.translated || blockColors.value.has(entry.id) || next?.has(entry.id)) continue;
       let colors = {background: '#fff', foreground: '#111827'};
       try {
         const context = canvas.getContext('2d');
-        const ratio = canvas.width / page.width;
         if (context) {
-          const line = page.blocks.find(block => block.segmentIndex === entry.segmentIndex)?.lines?.[0] ?? entry.rect;
-          const background = sampledBackgroundRgb(context, line.x * ratio, line.y * ratio, line.width * ratio, line.height * ratio);
-          colors = {background: `rgb(${background.join(', ')})`, foreground: sampledForegroundColor(context, line.x * ratio, line.y * ratio, line.width * ratio, line.height * ratio, background)};
+          const rawLine = pageBlocks?.get(entry.segmentIndex)?.lines?.[0] ?? entry.rect;
+          const line = page.rotation ? pdfReaderDisplayRect(rawLine, page) : rawLine;
+          const sampled = sampledPdfBlockColors(context, line.x * scaleX, line.y * scaleY, line.width * scaleX, line.height * scaleY);
+          colors = {background: `rgb(${sampled.background.join(', ')})`, foreground: sampled.foreground};
         }
       } catch { /* 读不到像素时使用白底深色字。 */ }
       (next ??= new Map(blockColors.value)).set(entry.id, colors);
     }
   }
-  if (next) blockColors.value = next;
+  if (next) {
+    while (next.size > MAX_BLOCK_COLOR_ENTRIES) {
+      const oldest = next.keys().next().value;
+      if (oldest === undefined) break;
+      next.delete(oldest);
+    }
+    blockColors.value = next;
+  }
 }
 
 const sourceHosts = new Map<number, HTMLElement>();
@@ -396,6 +1548,8 @@ let scheduler: PdfReaderScheduler | undefined;
 let observer: ResizeObserver | undefined;
 let animationFrame: number | undefined;
 let mounted = false;
+let viewportHidden = false;
+let materialRenderDocument = props.document;
 let closed = false;
 let nativePins: number[] = [];
 let cardPins: number[] = [];
@@ -449,9 +1603,9 @@ function measureReadingHeights(targets: Iterable<Element> = readingHosts.values(
 function indexesForRange(range?: Range | null): number[] {
   if (!range || !viewport.value?.contains(range.startContainer) || !viewport.value.contains(range.endContainer)) return [];
   const pageNumber = (node: Node) => {const layer = (node.nodeType === 1 ? node as Element : node.parentElement)?.closest('[data-fluentread-pdf-text], [data-pdf-reading-page]'); return Number(layer?.getAttribute('data-pdf-page-number') ?? layer?.getAttribute('data-pdf-reading-page'));};
-  const first = pages.value.findIndex(page => page.pageNumber === pageNumber(range.startContainer));
-  const last = pages.value.findIndex(page => page.pageNumber === pageNumber(range.endContainer));
-  if (first < 0 || last < 0) return [];
+  const first = pageIndexByNumber.value.get(pageNumber(range.startContainer));
+  const last = pageIndexByNumber.value.get(pageNumber(range.endContainer));
+  if (first === undefined || last === undefined) return [];
   const low = Math.min(first, last); const high = Math.max(first, last);
   return Array.from({length: Math.min(5, high - low + 1)}, (_, index) => low + index);
 }
@@ -463,6 +1617,22 @@ function indexesForRange(range?: Range | null): number[] {
 const TEXT_LAYER = '[data-fluentread-pdf-text]';
 let selectionPointerDown = false;
 let previousSelectionRange: Range | undefined;
+/** 长译文在拖选及原生选区保留期间保持展开；只更新附近页面的溢出段落，不改变文字节点或页面高度。 */
+const expandedSelectionBlocks = shallowRef<ReadonlySet<string>>(new Set());
+function retainTranslationSelection(selection: Selection | null): void {
+  const next = new Set<string>();
+  if (selection?.rangeCount && !selection.isCollapsed) {
+    const range = selection.getRangeAt(0);
+    const translated = (node: Node) => (node.nodeType === 1 ? node as Element : node.parentElement)?.closest('[data-fluentread-pdf-translation]');
+    if (translated(range.startContainer) && translated(range.endContainer)) {
+      for (const block of viewport.value?.querySelectorAll<HTMLElement>('.pdf-translation-block.overflowing') ?? []) {
+        if (range.intersectsNode(block)) next.add(block.getAttribute('data-pdf-source-id')!);
+      }
+    }
+  }
+  const previous = expandedSelectionBlocks.value;
+  if (next.size !== previous.size || [...next].some(id => !previous.has(id))) expandedSelectionBlocks.value = next;
+}
 function selectionGuard(layer: HTMLElement): HTMLElement {
   let guard = layer.querySelector<HTMLElement>('[data-fluentread-pdf-selection-guard]');
   if (!guard) {
@@ -506,8 +1676,11 @@ function guardSelection(selection: Selection | null): void {
 function handleSelectionChange(): void {
   const selection = window.getSelection();
   guardSelection(selection);
-  nativePins = indexesForRange(selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : undefined);
-  scheduleViewport();
+  retainTranslationSelection(selection);
+  const nextPins = indexesForRange(selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : undefined);
+  const pinsChanged = nextPins.length !== nativePins.length || nextPins.some((pin, index) => pin !== nativePins[index]);
+  nativePins = nextPins;
+  if (pinsChanged && !viewportHidden) scheduleViewport();
 }
 function handleCardRange(event: Event): void {cardPins = indexesForRange((event as CustomEvent<{range?: Range}>).detail?.range); scheduleViewport();}
 function handlePointerDown(event: PointerEvent): void {
@@ -515,14 +1688,21 @@ function handlePointerDown(event: PointerEvent): void {
   if (!viewport.value?.contains(target)) return;
   const layer = target.closest?.('[data-fluentread-pdf-text], [data-pdf-reading-page]');
   const page = Number(layer?.getAttribute('data-pdf-page-number') ?? layer?.getAttribute('data-pdf-reading-page'));
-  const index = pages.value.findIndex(entry => entry.pageNumber === page);
-  pointerPin = index >= 0 ? index : undefined;
+  pointerPin = pageIndexByNumber.value.get(page);
+  if (event.button === 0) {
+    const block = target.closest?.('.pdf-translation-block.overflowing');
+    const id = block?.getAttribute('data-pdf-source-id');
+    const previous = expandedSelectionBlocks.value;
+    if (id ? previous.size !== 1 || !previous.has(id) : previous.size > 0) expandedSelectionBlocks.value = new Set(id ? [id] : []);
+  }
   if (event.button === 0 && layer?.matches(TEXT_LAYER)) {selectionPointerDown = true; previousSelectionRange = undefined; selectionGuard(layer as HTMLElement); layer.classList.add('selecting');}
 }
 function handlePointerUp(): void {
+  const hadPointerPin = pointerPin !== undefined;
   pointerPin = undefined;
   if (selectionPointerDown) {selectionPointerDown = false; resetSelectionGuards();}
   handleSelectionChange();
+  if (hadPointerPin && !viewportHidden) scheduleViewport();
 }
 
 function pageIndexAt(offset: number, list = layouts.value): number {
@@ -549,7 +1729,13 @@ function mountPage(pageNumber: number): void {
   if (state?.status !== 'ready') return;
   const source = sourceHosts.get(pageNumber);
   const translated = translatedHosts.get(pageNumber);
-  if (source && state.output.sourceCanvas && source.firstChild !== state.output.sourceCanvas) source.replaceChildren(state.output.sourceCanvas, ...(state.output.sourceText ? [state.output.sourceText] : []));
+  const sourceText = state.output.sourceText?.element;
+  const model = pageByNumber.value.get(pageNumber);
+  if (sourceText && model) updatePdfOcrTextLayer(sourceText, model);
+  if (source && state.output.sourceCanvas && source.firstChild !== state.output.sourceCanvas) {
+    if (sourceText?.parentNode === source) source.insertBefore(state.output.sourceCanvas, sourceText);
+    else source.replaceChildren(state.output.sourceCanvas, ...(sourceText ? [sourceText] : []));
+  }
   if (translated && state.output.translatedCanvas && translated.firstChild !== state.output.translatedCanvas) translated.replaceChildren(state.output.translatedCanvas);
   for (const [id, canvas] of state.output.regions ?? []) {
     const host = regionHosts.get(id);
@@ -558,56 +1744,88 @@ function mountPage(pageNumber: number): void {
 }
 function setReadingHost(pageNumber: number, element: Element | ComponentPublicInstance | null): void {
   const previous = readingHosts.get(pageNumber);
-  if (previous && previous !== element) observer?.unobserve(previous);
+  if (previous === element) return;
+  if (previous) observer?.unobserve(previous);
   if (!element) {readingHosts.delete(pageNumber); return;}
   readingHosts.set(pageNumber, element as HTMLElement);
   observer?.observe(element as HTMLElement);
 }
 function setRegionHost(pageNumber: number, id: string, element: Element | ComponentPublicInstance | null): void {
   if (!element) {regionHosts.delete(id); return;}
+  if (regionHosts.get(id) === element) return;
   regionHosts.set(id, element as HTMLElement);
   mountPage(pageNumber);
 }
 function setPageHost(pageNumber: number, kind: 'source' | 'translated', element: Element | ComponentPublicInstance | null): void {
   const hosts = kind === 'source' ? sourceHosts : translatedHosts;
   if (!element) {hosts.delete(pageNumber); return;}
+  if (hosts.get(pageNumber) === element) return;
   hosts.set(pageNumber, element as HTMLElement);
   mountPage(pageNumber);
+}
+let scrollSettleTimer: ReturnType<typeof setTimeout> | undefined;
+let lastRenderedPageIndex = 0;
+let lastScrollEventAt = 0;
+let pendingFromScroll = false;
+
+function syncScheduler(visible: readonly number[], index: number, maxResident: number): void {
+  clearTimeout(scrollSettleTimer);
+  scrollSettleTimer = undefined;
+  lastRenderedPageIndex = index;
+  scheduler?.update(residentIndexes.value, pageIndex => {
+    const page = pages.value[pageIndex];
+    const renderPresentation = readable.value ? 'readable' : 'layout';
+    const regionEntries = readingPlans.value.get(page.pageNumber)?.entries.filter((entry): entry is PdfReadingRegionEntry => entry.kind === 'region');
+    return {scale: rasterScale.value, mode: props.mode, presentation: renderPresentation, regionEntries, refine: !readable.value && visible.includes(pageIndex),
+      key: pdfReaderPageKey(page, rasterScale.value, props.mode, renderPresentation, regionEntries)};
+  }, pages.value, maxResident);
 }
 function updateViewport(): void {
   if (animationFrame !== undefined) window.cancelAnimationFrame(animationFrame);
   animationFrame = undefined;
-  if (!mounted || closed || pages.value.length === 0) return;
+  const fromScroll = pendingFromScroll;
+  pendingFromScroll = false;
+  if (!mounted || closed || viewportHidden || pages.value.length === 0) return;
   const scroll = viewport.value;
   const top = scroll?.scrollTop ?? 0;
   const bottom = top + (scroll?.clientHeight || 720);
   const index = currentIndexAt(top);
   const lastIndex = pageIndexAt(bottom);
-  const visible = Array.from({length: Math.min(5, Math.max(1, lastIndex - index + 1))}, (_, at) => index + at);
-  const nextIndexes = [...new Set([...visible, ...(pointerPin === undefined ? [] : [pointerPin]), ...cardPins, ...nativePins, ...pdfReaderPageWindow(pages.value.length, index, visible)])].slice(0, 5);
+  const visibleCount = Math.max(1, lastIndex - index + 1);
+  const maxResident = Math.max(PDF_READER_MAX_RESIDENT_PAGES, Math.min(PDF_READER_MAX_DYNAMIC_RESIDENT_PAGES, visibleCount + 2));
+  const visible = Array.from({length: Math.min(maxResident, visibleCount)}, (_, at) => index + at);
+  const nextIndexes = [...new Set([...visible, ...(pointerPin === undefined ? [] : [pointerPin]), ...cardPins, ...nativePins, ...pdfReaderPageWindow(pages.value.length, index, visible, maxResident)])].slice(0, maxResident);
   if (nextIndexes.length !== residentIndexes.value.length || nextIndexes.some((entry, at) => entry !== residentIndexes.value[at])) residentIndexes.value = nextIndexes;
   if (currentPage.value !== index + 1) {currentPage.value = index + 1; emit('page-change', currentPage.value);}
   if (!pageInputEditing) pageInput.value = currentPage.value;
   if (outlineOpen.value || props.outlineTarget) {
-    // 阅读线之上最近的一个标题就是当前章节。
+    // 阅读线之上最近的一个标题就是当前章节；通过预排序数组二分查找定位。
     const line = top + Math.min(120, (scroll?.clientHeight || 720) / 4);
-    let active = '';
-    let best = -Infinity;
-    // 双栏页的目录按阅读顺序排列，右栏标题的纵坐标可能小于左栏；取阅读线之上最靠下的一个。
-    for (const item of outlineItems.value) {const layout = layouts.value[item.pageIndex]; const position = layout ? layout.top + item.y * scale.value : Infinity; if (position <= line && position >= best) {best = position; active = item.id;}}
-    activeOutlineId.value = active;
+    activeOutlineId.value = findActiveOutlineId(line);
   }
-  scheduler?.update(residentIndexes.value, pageIndex => ({
-    scale: scale.value, mode: props.mode, presentation: presentation.value,
-    key: pdfReaderPageKey(pages.value[pageIndex], scale.value, props.mode, presentation.value),
-  }));
-  lastReadingAnchor = captureReadingAnchor();
+  const now = Date.now();
+  if (fromScroll && Math.abs(index - lastRenderedPageIndex) > 2 && now - lastScrollEventAt < 160) {
+    clearTimeout(scrollSettleTimer);
+    scrollSettleTimer = setTimeout(() => {
+      scrollSettleTimer = undefined;
+      if (!closed && mounted) updateViewport();
+    }, SCROLL_SETTLE_DELAY_MS);
+  } else {
+    syncScheduler(visible, index, maxResident);
+  }
+  if (fromScroll) lastScrollEventAt = now;
+  emit('material-position-change');
 }
 function scheduleViewport(): void {
   if (animationFrame !== undefined || closed) return;
   animationFrame = window.requestAnimationFrame(updateViewport);
 }
-function jumpTo(page: number): void {
+function scheduleScrollViewport(): void {
+  pendingFromScroll = true;
+  scheduleViewport();
+}
+function jumpTo(page: number, restoringMaterial = false): void {
+  if (!restoringMaterial) materialNavigation.cancel();
   pendingReadingAnchor = lastReadingAnchor = undefined;
   readingUpdateGeneration += 1;
   const number = Math.max(1, Math.min(pages.value.length, Math.round(Number.isFinite(page) ? page : currentPage.value)));
@@ -616,24 +1834,251 @@ function jumpTo(page: number): void {
   updateViewport();
   pageInput.value = currentPage.value;
 }
-function jumpToPosition(pageIndex: number, y: number): void {
+let resumeRevision = 0;
+/** 等待首次 DOM 与页面高度提交，再淘汰此前排队的布局锚点；文档切换或后续请求取消旧恢复。 */
+async function resumePage(page: number, exactLocation = false): Promise<void> {
+  if (!exactLocation) materialNavigation.cancel();
+  const revision = ++resumeRevision; const document = props.document;
+  await nextTick();
+  if (closed || !mounted || revision !== resumeRevision || document !== props.document) return;
+  layoutUpdateGeneration += 1;
+  jumpTo(page, true);
+}
+/** 坐标属于当前已解析模型；每次落点都淘汰旧布局锚点，重排使用实际段落节点。 */
+function alignMaterialLocation(location: PdfMaterialLocation): {position: number; visible: boolean} | undefined {
+  const scroll = viewport.value;
+  const pageIndex = pageIndexByNumber.value.get(location.page.pageNumber);
+  const layout = pageIndex === undefined ? undefined : layouts.value[pageIndex];
+  if (!scroll || !layout) return;
+  layoutUpdateGeneration += 1; readingUpdateGeneration += 1;
+  pendingReadingAnchor = undefined; pendingZoomAnchor = undefined;
+  if (readable.value) {
+    const host = readingHosts.get(location.page.pageNumber);
+    const elements = host ? Array.from(host.querySelectorAll<HTMLElement>(`[data-pdf-segment-index="${location.segmentIndex}"]`)) : [];
+    if (elements.length !== 1 || elements[0].getAttribute('data-pdf-source-text') !== props.document.segments[location.segmentIndex]?.source) return;
+    const element = elements[0], bounds = scroll.getBoundingClientRect();
+    scroll.scrollTop = Math.max(0, scroll.scrollTop + element.getBoundingClientRect().top - bounds.top - PAGE_GUTTER * 2);
+    updateViewport();
+    const placed = element.getBoundingClientRect();
+    return {position: scroll.scrollTop, visible: placed.bottom > bounds.top && placed.top < bounds.top + scroll.clientHeight};
+  }
+  const rect = pdfReaderDisplayRect(location.block, location.page);
+  if (![rect.y, rect.height].every(Number.isFinite)) return;
+  scroll.scrollTop = Math.max(0, layout.top + rect.y * scale.value - PAGE_GUTTER * 2);
+  updateViewport();
+  const top = layout.top + rect.y * scale.value - scroll.scrollTop;
+  return {position: scroll.scrollTop, visible: top + rect.height * scale.value > 0 && top < scroll.clientHeight};
+}
+const materialNavigation = createPdfMaterialNavigation({
+  document: () => props.document,
+  active: () => mounted && !closed && materialRenderDocument === props.document,
+  mode: () => `${presentation.value}:${props.mode}`,
+  resumePage: page => resumePage(page, true), nextTick,
+  nextFrame: signal => waitPdfMaterialFrame(window, signal),
+  prepare: () => {if (readable.value) measureReadingHeights();},
+  align: alignMaterialLocation,
+  landed: location => {
+    if (!readable.value) return;
+    const element = readingHosts.get(location.page.pageNumber)?.querySelector<HTMLElement>(`[data-pdf-segment-index="${location.segmentIndex}"]`);
+    const id = element?.getAttribute('data-pdf-source-id');
+    if (id && element && viewport.value) lastReadingAnchor = {id, pageNumber: location.page.pageNumber, offset: element.getBoundingClientRect().top - viewport.value.getBoundingClientRect().top};
+  },
+});
+async function resumeLocation(segmentIndex: number): Promise<boolean> {return materialNavigation.resumeLocation(segmentIndex);}
+/** 可信用户阅读操作抢占自动恢复，同时淘汰此前排队的页码、布局与重排锚点。 */
+function cancelMaterialResume(): void {
+  resumeRevision += 1; materialNavigation.cancel();
+  layoutUpdateGeneration += 1; readingUpdateGeneration += 1;
+  pendingReadingAnchor = lastReadingAnchor = undefined; pendingZoomAnchor = undefined;
+}
+function resolveMaterialSelection(range: Range): number | undefined {
+  if (!mounted || closed || !viewport.value) return;
+  return resolvePdfMaterialSelection(range, {document: props.document, renderedDocument: materialRenderDocument, identity: documentIdentity.value, viewport: viewport.value, sourceHosts});
+}
+/** 与选区一样只返回当前模型索引；存储身份仍由文档组合根创建。 */
+function captureMaterialLocation(): number | undefined {
+  if (!mounted || closed || !viewport.value) return;
+  return captureVisiblePdfMaterialLocation({document: props.document, renderedDocument: materialRenderDocument, identity: documentIdentity.value,
+    viewport: viewport.value, sourceHosts, translatedHosts, readingHosts, mode: props.mode, readable: readable.value,
+    residentPages: residentLayouts.value.map(layout => layout.page),
+    readyPages: new Set(residentLayouts.value.filter(layout => states.value.get(layout.page.pageNumber)?.status === 'ready').map(layout => layout.page.pageNumber))});
+}
+function markSelection(range: Range, kind: 'highlight' | 'underline'): boolean {return annotationControls.value?.markSelection(range, kind) ?? false;}
+const hypothesisRequested = ref(false), hypothesisBusy = ref(false), hypothesisMessage = ref('');
+const hypothesisCanCancel = computed(() => hypothesisBusy.value && hypothesisRequested.value);
+const hypothesisUrl = computed(() => pdfHypothesisUrl(props.sourceUrl));
+const hypothesisStatus = computed(() => {
+  if (hypothesisMessage.value) return hypothesisMessage.value;
+  if (props.translating && hypothesisRequested.value) return 'document.pdfReading.hypothesisWaiting';
+  return hypothesisBusy.value && hypothesisRequested.value ? 'document.pdfReading.hypothesisConnecting' : '';
+});
+let hypothesisRevision = 0;
+let hypothesisClient: ReturnType<typeof createHypothesisClient> | undefined;
+function documentHypothesisClient() {
+  return hypothesisClient ??= createHypothesisClient({document: globalThis.document, window,
+    assetUrl: path => browser.runtime.getURL(`/${path}`),
+    inject: () => injectHypothesisDocumentScript(globalThis.document, browser.runtime.getURL('/hypothesis/build/scripts/annotator.bundle.js')),
+    prepare: async signal => {
+      const binary = props.document.binary;
+      if (binary?.kind !== 'pdf' || !viewport.value) throw new Error('PDF reader unavailable');
+      const reading = readable.value;
+      const text = reading ? pages.value.map(page => buildPdfReadingPlan(props.document, page, props.mode === 'source' ? [] : props.translations).entries.map(entry => entry.kind === 'text' ? `${props.mode === 'bilingual' && entry.translated ? entry.source : ''}${entry.text}` : '').join('')) : undefined;
+      return installPdfHypothesisAdapter({window, viewport: viewport.value, viewer: viewport.value.querySelector('.pdf-page-list')!,
+        container: viewport.value.closest('.pdf-layout-viewer')!, sourceUrl: props.sourceUrl, text,
+        acquire: () => acquirePdfDocument(binary.bytes), top: index => layouts.value[index]?.top ?? 0,
+        page: index => {
+          const number = index + 1;
+          if (reading) {const frame = readingHosts.get(number); return frame ? {frame, text: frame} : undefined;}
+          const host = sourceHosts.get(number), frame = host?.closest<HTMLElement>('.pdf-page-frame');
+          return frame ? {frame, text: states.value.get(number)?.status === 'ready' ? host!.querySelector<HTMLElement>('[data-fluentread-pdf-text]') ?? undefined : undefined} : undefined;
+        },
+      }, signal);
+    },
+  });
+}
+async function syncHypothesis(): Promise<boolean> {
+  const revision = ++hypothesisRevision;
+  hypothesisBusy.value = true; hypothesisMessage.value = '';
+  const client = documentHypothesisClient();
+  await client.setEnabled(false);
+  if (closed || revision !== hypothesisRevision) return false;
+  let result = {status: 'success', active: false};
+  if (hypothesisRequested.value && !props.translating) {
+    await nextTick();
+    if (closed || revision !== hypothesisRevision) return false;
+    result = await client.setEnabled(true);
+  }
+  if (closed || revision !== hypothesisRevision) return false;
+  hypothesisBusy.value = false;
+  if (result.status !== 'success') {
+    hypothesisRequested.value = false;
+    hypothesisMessage.value = result.status === 'external' ? 'document.pdfReading.hypothesisExternal' : 'document.pdfReading.hypothesisFailed';
+  }
+  return result.active;
+}
+async function toggleHypothesis(event: MouseEvent): Promise<void> {
+  if (hypothesisBusy.value && !hypothesisRequested.value) return;
+  const button = event.currentTarget as HTMLButtonElement | null;
+  if (props.translating && !hypothesisRequested.value) {
+    hypothesisMessage.value = 'document.pdfReading.hypothesisWaiting';
+    return;
+  }
+  if (!hypothesisRequested.value && (props.mode === 'translated' || pages.value.some(page => page.ocrRecognized)) && !readable.value) {
+    choosePresentation('readable');
+    await nextTick();
+  }
+  hypothesisRequested.value = !hypothesisRequested.value;
+  // 等待期间可能已打开备注编辑器，或收起后重新打开了面板。
+  if (await syncHypothesis() && button?.isConnected && openMenu.value === 'annotations') closeMenu(true);
+}
+watch([presentation, () => props.mode, () => props.translating, () => props.translations, () => props.document], () => {
+  if (!props.translating && hypothesisMessage.value === 'document.pdfReading.hypothesisWaiting') hypothesisMessage.value = '';
+  if (!hypothesisRequested.value) return;
+  if ((props.mode === 'translated' || pages.value.some(page => page.ocrRecognized)) && !readable.value) {hypothesisRequested.value = false;}
+  void syncHypothesis();
+}, {flush: 'post'});
+watch(() => props.document.binary?.bytes, () => {
+  hypothesisMessage.value = '';
+  if (hypothesisClient) {hypothesisRequested.value = false; void syncHypothesis();}
+}, {flush: 'sync'});
+defineExpose({resumePage, resumeLocation, cancelMaterialResume, resolveMaterialSelection, captureMaterialLocation, markSelection});
+function jumpToAnnotation(annotation: PdfAnnotation): void {
+  closeMenu(true);
+  const index = annotation.page - 1;
+  const page = pages.value[index];
+  if (readable.value || !page || !annotation.rects.length) {
+    jumpTo(annotation.page);
+    return;
+  }
+  jumpToPosition(index, Math.min(...annotation.rects.map(rect => rect.y)) * page.height);
+}
+function alignReadingParagraph(pageNumber: number, segmentIndex: number): boolean {
+  const scroll = viewport.value, host = readingHosts.get(pageNumber);
+  if (!scroll || !host || typeof scroll.getBoundingClientRect !== 'function') return false;
+  const element = host.querySelector<HTMLElement>(`[data-pdf-segment-index="${segmentIndex}"]`);
+  if (!element || typeof element.getBoundingClientRect !== 'function') return false;
+  const bounds = scroll.getBoundingClientRect();
+  const rect = element.getBoundingClientRect();
+  if (!bounds.height && !rect.top && !rect.height) return false;
+  scroll.scrollTop = Math.max(0, scroll.scrollTop + rect.top - bounds.top - PAGE_GUTTER * 2);
+  updateViewport();
+  return true;
+}
+function jumpToPosition(pageIndex: number, y: number, segmentIndex?: number): void {
+  materialNavigation.cancel();
   const layout = layouts.value[pageIndex];
   if (!layout || !viewport.value) return;
   pendingReadingAnchor = lastReadingAnchor = undefined;
-  readingUpdateGeneration += 1;
+  const generation = ++readingUpdateGeneration;
   pageInputEditing = false;
-  // 重排阅读的段落位置与原页坐标无关，只能定位到所在页的开头。
-  viewport.value.scrollTop = Math.max(0, layout.top + (readable.value && props.mode === 'translated' ? 0 : Math.min(layout.height, y * scale.value)) - PAGE_GUTTER * 2);
+  if (readable.value) {
+    viewport.value.scrollTop = Math.max(0, layout.top - PAGE_GUTTER * 2);
+    updateViewport();
+    if (segmentIndex !== undefined && segmentIndex >= 0) {
+      if (!alignReadingParagraph(layout.page.pageNumber, segmentIndex)) {
+        void nextTick(() => {
+          if (!closed && readable.value && generation === readingUpdateGeneration) alignReadingParagraph(layout.page.pageNumber, segmentIndex);
+        });
+      }
+    }
+    pageInput.value = currentPage.value;
+    return;
+  }
+  viewport.value.scrollTop = Math.max(0, layout.top + Math.min(layout.height, y * scale.value) - PAGE_GUTTER * 2);
   updateViewport();
   pageInput.value = currentPage.value;
 }
 function stepZoom(direction: 1 | -1): void {
   const current = scale.value;
   const next = direction > 0 ? ZOOM_STEPS.find(step => step > current + 0.01) : [...ZOOM_STEPS].reverse().find(step => step < current - 0.01);
-  if (next) zoom.value = String(next);
+  if (next) chooseZoom(String(next));
 }
 function editPageInput(): void {pageInputEditing = true;}
 function commitPageInput(): void {jumpTo(Number(pageInput.value));}
+const EDITABLE_SELECTOR = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+const ARROW_WIDGET_SELECTOR = '[role="slider"], [role="listbox"], [role="combobox"], [role="tab"], [role="tablist"], [role="radiogroup"]';
+function isEditableTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null;
+  if (!element) return false;
+  if (typeof element.closest === 'function') {
+    if (element.closest('input, textarea, select')) return true;
+    const ceHost = element.closest('[contenteditable]');
+    if (ceHost) return ceHost.getAttribute('contenteditable')?.toLowerCase() !== 'false';
+  }
+  if (typeof element.matches === 'function' && element.matches(EDITABLE_SELECTOR)) return true;
+  return Boolean(element.isContentEditable);
+}
+function handleGlobalShortcuts(event: KeyboardEvent): void {
+  if (event.defaultPrevented || closed || !mounted || viewportHidden || !viewport.value || viewport.value.clientWidth === 0 || fullPassage.value) return;
+  if (globalThis.document?.querySelector?.('dialog[open]')) return;
+  const targetElement = event.target as Element | null;
+  const inPdfSearch = Boolean(targetElement?.closest?.('.pdf-search'));
+  const isFind = (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f';
+  if (targetElement?.closest?.('dialog[open], [role="dialog"], [aria-modal="true"]')) {
+    if (!isFind || !inPdfSearch) return;
+  }
+  if (isFind) {
+    if (openMenu.value && openMenu.value !== 'search' && isEditableTarget(event.target)) return;
+    event.preventDefault();
+    openMenu.value = 'search';
+    void nextTick(() => {searchInput.value?.focus(); searchInput.value?.select?.();});
+    return;
+  }
+  if (event.key === 'Escape' && paperState.value.activeEntity) {
+    event.preventDefault();
+    paperWorkbench?.closePopover();
+    return;
+  }
+  if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === 'ArrowLeft' && paperState.value.returnTarget && !isEditableTarget(event.target)) {
+    event.preventDefault();
+    paperWorkbench?.returnBack();
+    return;
+  }
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || openMenu.value || isEditableTarget(event.target)) return;
+  if (targetElement?.closest?.(ARROW_WIDGET_SELECTOR)) return;
+  if (event.key === 'ArrowLeft') {event.preventDefault(); jumpTo(currentPage.value - 1);}
+  else if (event.key === 'ArrowRight') {event.preventDefault(); jumpTo(currentPage.value + 1);}
+}
 function handleViewportKey(event: KeyboardEvent): void {
   if (event.target !== viewport.value || event.altKey || event.ctrlKey || event.metaKey) return;
   if (event.key === 'PageDown') {event.preventDefault(); jumpTo(currentPage.value + 1);}
@@ -641,14 +2086,28 @@ function handleViewportKey(event: KeyboardEvent): void {
   else if (event.key === 'Home') {event.preventDefault(); jumpTo(1);}
   else if (event.key === 'End') {event.preventDefault(); jumpTo(pages.value.length);}
 }
-function errorFor(pageNumber: number): string {const state = states.value.get(pageNumber); return state?.status === 'error' ? state.message : '';}
+function errorFor(pageNumber: number): string | undefined {
+  const state = states.value.get(pageNumber);
+  return state?.status === 'error' ? state.message : state?.status === 'ready' ? state.refreshError : undefined;
+}
 function createScheduler(): void {
+  materialNavigation.cancel(); materialRenderDocument = props.document;
+  bindZoomGestures();
+  clearTimeout(rasterTimer); rasterTimer = undefined; rasterScale.value = scale.value;
+  clearTimeout(scrollSettleTimer); scrollSettleTimer = undefined; lastRenderedPageIndex = 0; lastScrollEventAt = 0; pendingFromScroll = false;
+  clearTimeout(searchDebounceTimer); searchDebounceTimer = undefined;
+  pendingZoomAnchor = undefined; zoomPoint = undefined;
   scheduler?.dispose();
+  releaseOutlineLease();
+  resetOutlineTranslations();
+  outlineGeneration += 1;
+  nativeOutline.value = [];
   states.value = new Map();
   sourceHosts.clear();
   translatedHosts.clear();
-  readingHosts.clear(); regionHosts.clear(); readingHeights.value = new Map(); blockColors.value = new Map(); highlight.value = undefined;
+  readingHosts.clear(); regionHosts.clear(); readingHeights.value = new Map(); blockColors.value = new Map(); translationLowerCache.clear(); highlight.value = undefined;
   nativePins = []; cardPins = []; pointerPin = undefined; pageInputEditing = false; selectionPointerDown = false; previousSelectionRange = undefined;
+  expandedSelectionBlocks.value = new Set();
   pendingReadingAnchor = lastReadingAnchor = undefined; readingUpdateGeneration += 1;
   documentIdentity.value = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   scheduler = new PdfReaderScheduler(pages.value, createPdfReaderRenderPort(props.document), (pageNumber, state) => {
@@ -658,38 +2117,75 @@ function createScheduler(): void {
     states.value = next;
     if (state?.status === 'ready') {mountPage(pageNumber); void nextTick(() => {if (!closed) mountPage(pageNumber);});}
   });
-  if (viewport.value) viewport.value.scrollTop = 0;
+  if (viewport.value) {viewport.value.scrollTop = 0; viewport.value.scrollLeft = 0;}
   currentPage.value = pageInput.value = 1;
   emit('page-change', 1);
   updateViewport();
+  void loadNativeOutline();
+  const workbench = ensurePaperWorkbench();
+  workbench.loadDocument(props.document, props.translations);
 }
-watch(() => props.document, () => {informationController?.setEnabled(false); informationWanted = false; if (mounted) {createScheduler(); syncInformationHighlight();}}, {flush: 'post'});
-watch([zoom, presentation, () => props.mode], () => informationController?.refresh(), {flush: 'pre'});
+watch(() => props.document, (document, previous) => {
+  fullPassageDialog.value?.close(); fullPassage.value = undefined;
+  informationController?.setEnabled(false); informationWanted = false;
+  if (!mounted) return;
+  if (document.binary?.kind === 'pdf' && previous.binary?.kind === 'pdf' && document.binary.bytes === previous.binary.bytes) {
+    // OCR 逐页补入文字时保持当前页、缩放和已有画布，不把读者拉回第一页。
+    materialNavigation.cancel(); materialRenderDocument = document;
+    updateViewport();
+    for (const pageNumber of sourceHosts.keys()) mountPage(pageNumber);
+  } else createScheduler();
+  syncInformationHighlight();
+}, {flush: 'post'});
+// 原版缩放保留文字节点与 Range；重排阅读或切换视图时再重新扫描正文。
+watch([() => readable.value ? zoom.value : undefined, presentation, () => props.mode], () => informationController?.refresh(), {flush: 'pre'});
+watch([readingTheme, textColor], () => informationController?.refreshTheme(), {flush: 'post'});
 watch([presentation, () => props.mode, outlineOpen], () => {highlight.value = undefined; if (mounted) scheduleViewport();}, {flush: 'post'});
+watch([residentLayouts, states], () => {
+  if (!mounted || closed || !paperWorkbench) return;
+  const readyPages = residentLayouts.value
+    .filter(layout => states.value.get(layout.page.pageNumber)?.status === 'ready')
+    .map(layout => layout.page.pageNumber);
+  paperWorkbench.syncResidentPages(readyPages);
+}, {flush: 'post'});
+watch(() => props.outlineTranslationKey, () => {
+  resetOutlineTranslations();
+  syncFallbackOutlineTranslations();
+}, {flush: 'post'});
+watch([outline, outlineLanguage, () => props.translating, hasTranslatedSegment, () => props.translateOutlineTitles], syncFallbackOutlineTranslations, {flush: 'post'});
 watch([overlayPages, states], sampleBlockColors, {flush: 'post'});
 // 在 DOM 更新前记录可见段落；新译文或换行只移动其前后的内容，不能把同页阅读点按比例移走。
-watch([readingPlans, zoom, presentation, viewportWidth, () => props.mode], () => {
+watch([readingPlans, zoom, presentation, viewportWidth, textScale, textFont, lineSpacing, paragraphSpacing, reflowBilingualLayout, () => props.mode], () => {
   if (!mounted || closed) return;
-  pendingReadingAnchor = readable.value ? captureReadingAnchor() ?? lastReadingAnchor : undefined;
+  const captured = readable.value ? captureReadingAnchor() : undefined;
+  if (captured) lastReadingAnchor = captured;
+  pendingReadingAnchor = readable.value ? captured ?? lastReadingAnchor : undefined;
   const generation = ++readingUpdateGeneration;
   void nextTick(() => {
     if (closed || generation !== readingUpdateGeneration) return;
     if (!measureReadingHeights()) {
-      if (pendingReadingAnchor) restoreReadingAnchor(pendingReadingAnchor);
+      if (pendingReadingAnchor && !pendingZoomAnchor) restoreReadingAnchor(pendingReadingAnchor);
       pendingReadingAnchor = undefined;
       scheduleViewport();
     }
   });
 }, {flush: 'pre'});
 // 必须在 DOM 改变总高度前读取旧页；否则切到较短的阅读模式时，浏览器已把 scrollTop 限制到新底部。
-watch(layouts, async (_next, previous) => {
+watch(layouts, async (next, previous) => {
   if (!mounted || closed) return;
+  if (next.length === previous.length && next.every((layout, index) => {
+    const old = previous[index];
+    return layout.page.pageNumber === old.page.pageNumber && layout.top === old.top && layout.rowHeight === old.rowHeight
+      && layout.width === old.width && layout.height === old.height;
+  })) {scheduleViewport(); return;}
   const generation = ++layoutUpdateGeneration, identity = documentIdentity.value;
   const anchor = readAnchor(previous);
+  const zoomAnchor = pendingZoomAnchor;
   const readingAnchor = readable.value ? pendingReadingAnchor ?? lastReadingAnchor : undefined;
   await nextTick();
   if (closed || generation !== layoutUpdateGeneration || identity !== documentIdentity.value) return;
-  if (!(readingAnchor && restoreReadingAnchor(readingAnchor)) && viewport.value) {const layout = layouts.value[anchor.index]; if (layout) viewport.value.scrollTop = layout.top + layout.rowHeight * anchor.fraction;}
+  if (!(zoomAnchor && restoreZoomAnchor(zoomAnchor)) && !(readingAnchor && restoreReadingAnchor(readingAnchor)) && viewport.value) {const layout = layouts.value[anchor.index]; if (layout) viewport.value.scrollTop = layout.top + layout.rowHeight * anchor.fraction;}
+  if (pendingZoomAnchor === zoomAnchor) pendingZoomAnchor = undefined;
   if (pendingReadingAnchor === readingAnchor) pendingReadingAnchor = undefined;
   updateViewport();
 }, {flush: 'pre'});
@@ -699,8 +2195,10 @@ onMounted(() => {
   viewportWidth.value = viewport.value?.clientWidth || 920;
   viewportHeight.value = viewport.value?.clientHeight || 720;
   createScheduler();
+  window.addEventListener('resize', fitToolbarMenus);
   globalThis.document.addEventListener('selectionchange', handleSelectionChange);
   globalThis.document.addEventListener('keydown', handleInformationHotkey, true);
+  globalThis.document.addEventListener('keydown', handleGlobalShortcuts);
   globalThis.document.addEventListener('pointerdown', handlePointerDown, true);
   globalThis.document.addEventListener('pointerdown', closeMenus, true);
   globalThis.document.addEventListener('keydown', closeMenus, true);
@@ -709,22 +2207,54 @@ onMounted(() => {
   globalThis.document.body.addEventListener('fluentread-pdf-selection-range-change', handleCardRange);
   if (typeof ResizeObserver !== 'undefined' && viewport.value) {
     observer = new ResizeObserver(entries => {
+      const scroll = viewport.value;
+      // 页签隐藏（v-show）时尺寸变为 0；标记隐藏并忽略零尺寸回调，避免重置视口宽度或把用户退回第一页。
+      if (!scroll || scroll.clientWidth === 0 || scroll.clientHeight === 0) {
+        viewportHidden = true;
+        return;
+      }
+      viewportHidden = false;
       if (!pendingReadingAnchor && readable.value) pendingReadingAnchor = lastReadingAnchor;
-      viewportWidth.value = viewport.value?.clientWidth || 920;
-      viewportHeight.value = viewport.value?.clientHeight || 720;
+      // 先完成全部只读几何测量（滚动状态与重排页高度），再统一写回 scrollTop，避免读写交错触发强制重排。
+      const nextWidth = scroll.clientWidth;
+      const nextHeight = scroll.clientHeight;
+      const currentTop = scroll.scrollTop;
+      const currentScrollHeight = scroll.scrollHeight;
+      const keepBottom = currentTop > 0 && currentTop + viewportHeight.value >= currentScrollHeight - 1;
       measureReadingHeights(entries.map(entry => entry.target));
+      viewportWidth.value = nextWidth;
+      viewportHeight.value = nextHeight;
+      if (keepBottom) scroll.scrollTop = Math.max(0, currentScrollHeight - nextHeight);
+      scheduleViewport();
+      void nextTick(fitToolbarMenus);
     });
     observer.observe(viewport.value);
     readingHosts.forEach(host => observer!.observe(host));
   }
 });
 onBeforeUnmount(() => {
+  hypothesisRequested.value = false; hypothesisRevision += 1; void hypothesisClient?.dispose();
+  materialNavigation.dispose();
   closed = true;
+  outlineGeneration += 1;
+  releaseOutlineLease();
+  resetOutlineTranslations();
+  fullPassageDialog.value?.close();
+  figureLightboxDialog.value?.close();
+  closeFigureLightboxState();
+  clearFigureBlobUrls();
+  disposeZoomGestures?.();
+  clearTimeout(rasterTimer); rasterTimer = undefined; pendingZoomAnchor = undefined;
+  clearTimeout(scrollSettleTimer); scrollSettleTimer = undefined;
+  clearTimeout(searchDebounceTimer); searchDebounceTimer = undefined;
+  window.removeEventListener('resize', fitToolbarMenus);
   informationController?.dispose(); informationController = undefined;
+  paperWorkbench?.dispose(); paperWorkbench = undefined;
   readingUpdateGeneration += 1;
   observer?.disconnect();
   globalThis.document.removeEventListener('selectionchange', handleSelectionChange);
   globalThis.document.removeEventListener('keydown', handleInformationHotkey, true);
+  globalThis.document.removeEventListener('keydown', handleGlobalShortcuts);
   globalThis.document.removeEventListener('pointerdown', handlePointerDown, true);
   globalThis.document.removeEventListener('pointerdown', closeMenus, true);
   globalThis.document.removeEventListener('keydown', closeMenus, true);
@@ -739,117 +2269,4 @@ onBeforeUnmount(() => {
 });
 </script>
 
-<style scoped>
-.pdf-layout-viewer {width: 100%; height: 100%; min-height: 0; flex: 1; min-width: 0; display: flex; flex-direction: column; color: var(--ink);}
-.pdf-viewer-toolbar {display: flex; align-items: center; gap: 14px; min-width: 0; font-size: 12px; color: var(--ink);}
-.pdf-viewer-toolbar.inline {padding: 8px 12px; flex-wrap: wrap; background: var(--surface); border-bottom: 1px solid var(--line);}
-.pdf-page-navigation, .pdf-page-navigation label, .pdf-zoom-control, .pdf-presentation-control {display: flex; align-items: center; gap: 6px; flex: none;}
-.pdf-viewer-toolbar button {width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: inherit; font-size: 17px; line-height: 1; cursor: pointer;}
-.pdf-viewer-toolbar button:hover:not(:disabled) {background: var(--surface-soft);}
-.pdf-viewer-toolbar button:disabled {opacity: .3; cursor: default;}
-.pdf-page-navigation input {width: 44px; height: 28px; padding: 0 4px; border: 1px solid var(--line); border-radius: 7px; text-align: center; color: inherit; background: transparent; font: inherit; appearance: textfield; -moz-appearance: textfield;}
-.pdf-page-navigation input::-webkit-outer-spin-button, .pdf-page-navigation input::-webkit-inner-spin-button {appearance: none; margin: 0;}
-.pdf-control-label {position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;}
-.pdf-page-total {color: var(--muted); white-space: nowrap;}
-.pdf-menu {position: relative; flex: none;}
-.pdf-viewer-toolbar .pdf-tool-button {display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--muted);}
-.pdf-tool-button svg {width: 17px; height: 17px;}
-.pdf-viewer-toolbar .pdf-tool-button.active {color: var(--brand-strong); background: var(--brand-soft);}
-.pdf-menu-panel {position: absolute; top: calc(100% + 8px); left: 0; white-space: nowrap; z-index: 30; display: flex; align-items: center; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); box-shadow: 0 12px 32px #10182826;}
-.pdf-search-panel input {width: 220px; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); color: var(--ink); font: inherit; font-size: 12.5px; outline: none;}
-.pdf-search-panel input:focus {border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft);}
-.pdf-search-count {min-width: 44px; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; text-align: center;}
-.pdf-style-panel {flex-direction: column; align-items: stretch; gap: 12px; width: max-content; min-width: 280px; padding: 14px;}
-.pdf-style-row {display: flex; align-items: center; justify-content: space-between; gap: 20px; color: var(--muted); font-size: 12px; white-space: nowrap;}
-.pdf-style-switch {cursor: pointer;}
-.pdf-style-switch input {appearance: none; position: relative; width: 34px; height: 20px; margin: 0; border-radius: 10px; background: var(--line); cursor: pointer; transition: background .15s;}
-.pdf-style-switch input::after {content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #10182833; transition: transform .15s;}
-.pdf-style-switch input:checked {background: var(--brand);}
-.pdf-style-switch input:checked::after {transform: translateX(14px);}
-.pdf-style-stepper {display: flex; align-items: center; gap: 4px; color: var(--ink);}
-.pdf-style-stepper output {min-width: 44px; text-align: center; font-variant-numeric: tabular-nums;}
-.pdf-style-fonts {display: flex; padding: 2px; border-radius: 8px; background: var(--surface-soft);}
-.pdf-viewer-toolbar .pdf-style-fonts button {width: auto; height: 26px; padding: 0 11px; white-space: nowrap; border-radius: 6px; color: var(--muted); font-size: 12px;}
-.pdf-viewer-toolbar .pdf-style-fonts button.selected {color: var(--brand-strong); background: var(--surface); box-shadow: 0 1px 4px rgba(35, 47, 82, .1); font-weight: 700;}
-.pdf-source-highlight.search {background: color-mix(in srgb, #ffcf33, transparent 72%); outline: 2px solid #f0a800;}
-.pdf-viewer-toolbar .pdf-menu-button {display: inline-flex; align-items: center; gap: 6px; width: auto; height: 28px; padding: 0 8px 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; font: inherit; font-size: 12px; white-space: nowrap;}
-.pdf-viewer-toolbar .pdf-menu-button:hover, .pdf-menu.open .pdf-menu-button {border-color: var(--brand); background: var(--surface);}
-.pdf-menu.open .pdf-menu-button {box-shadow: 0 0 0 3px var(--brand-soft);}
-.pdf-menu-button i {width: 6px; height: 6px; margin: -3px 2px 0; border: solid var(--muted); border-width: 0 1.4px 1.4px 0; transform: rotate(45deg); transition: transform .15s;}
-.pdf-menu.open .pdf-menu-button i {margin-top: 3px; transform: rotate(225deg);}
-.pdf-menu-list {position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; min-width: 100%; margin: 0; padding: 5px; list-style: none; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); box-shadow: 0 12px 32px #10182826;}
-.pdf-menu-list li {padding: 7px 12px; border-radius: 7px; color: var(--ink); font-size: 12px; white-space: nowrap; cursor: pointer;}
-.pdf-menu-list li:hover {background: var(--surface-soft);}
-.pdf-menu-list li.selected {color: var(--brand-strong); background: var(--brand-soft); font-weight: 650;}
-.pdf-reader-body {display: flex; flex: 1; min-height: 0; min-width: 0;}
-.pdf-outline-toggle svg {display: block; width: 17px; height: 17px; margin: auto;}
-.pdf-viewer-toolbar .pdf-outline-toggle.active {color: var(--brand-strong); background: var(--brand-soft);}
-.pdf-reader-outline {flex: none; width: min(260px, 40%); overflow-y: auto; padding: 8px 6px; border-right: 1px solid var(--line); background: var(--surface); scrollbar-width: thin;}
-.pdf-reader-outline.hosted {width: 100%; padding: 0; border: 0; background: none; overflow: visible;}
-.pdf-outline-language {display: flex; margin: 0 4px 8px; padding: 2px; border-radius: 8px; background: var(--surface-soft);}
-.pdf-outline-language button {flex: 1; height: 26px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer;}
-.pdf-outline-language button.selected {color: var(--brand-strong); background: var(--surface); box-shadow: 0 1px 4px rgba(35, 47, 82, .1); font-weight: 700;}
-.pdf-outline-item {display: flex; align-items: baseline; gap: 8px; width: 100%; padding: 6px 10px 6px 12px; border: 0; border-radius: 7px; background: transparent; color: var(--ink); font: inherit; font-size: 12.5px; line-height: 1.45; text-align: left; cursor: pointer;}
-.pdf-outline-item span {flex: 1; min-width: 0; overflow-wrap: anywhere;}
-.pdf-outline-item small {flex: none; color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums;}
-.pdf-outline-item:hover {background: var(--surface-soft);}
-.pdf-outline-item.current {color: var(--brand-strong); background: var(--brand-soft); font-weight: 600;}
-.pdf-page-scroll {flex: 1; height: auto; min-width: 0; min-height: 0; overflow: auto; background: var(--reader-canvas, var(--surface-soft)); overscroll-behavior: contain; scrollbar-gutter: stable; overflow-anchor: none; outline: none;}
-.pdf-viewer-toolbar .pdf-information-highlight, .pdf-viewer-toolbar .pdf-information-status button {width: auto; height: 28px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font: inherit; font-size: 12px; white-space: nowrap;}
-.pdf-viewer-toolbar .pdf-information-highlight[aria-pressed="true"] {border-color: var(--brand); color: var(--brand-strong); background: var(--brand-soft);}
-.pdf-information-highlight:focus-visible, .pdf-information-status button:focus-visible {outline: 2px solid var(--brand); outline-offset: 2px;}
-.pdf-information-status {color: var(--muted); white-space: nowrap;}
-.pdf-page-list {position: relative; min-width: 100%;}
-.pdf-page-row {position: absolute; left: 0; width: 100%; padding: 0 12px; box-sizing: border-box;}
-.pdf-page-stage {display: flex; gap: 12px; width: max-content; min-width: 100%; justify-content: center; align-items: flex-start;}
-.pdf-page-stage.stacked:not(.single) {flex-direction: column; align-items: center;}
-.pdf-page-column {margin: 0; width: var(--pdf-page-width); flex: none;}
-.pdf-page-frame {position: relative; width: var(--pdf-page-width); height: var(--pdf-page-height); background: #fff; box-shadow: 0 1px 3px #1018281f, 0 0 0 1px #1018280a;}
-.pdf-canvas-host {position: absolute; inset: 0; overflow: hidden;}
-.pdf-canvas-host :deep(canvas) {display: block; max-width: none;}
-.pdf-page-loading {position: absolute; inset: 0; display: flex; justify-content: center; align-items: center; color: #788196; font-size: 12px; pointer-events: none;}
-.pdf-page-error {position: absolute; inset: 50px 20px auto; max-width: 520px; margin: auto; padding: 16px; background: #fff7f5; color: #1d2535; border: 1px solid #efc9c1; border-radius: 8px; display: flex; flex-direction: column; gap: 12px; font-size: 12px; z-index: 4;}
-.pdf-page-error button {align-self: center; padding: 6px 12px; border-radius: 6px; border: 1px solid #e2e6f0; background: #fff; color: #1d2535; cursor: pointer;}
-.pdf-source-highlight {position: absolute; z-index: 2; border-radius: 3px; background: color-mix(in srgb, var(--brand), transparent 88%); outline: 1.5px solid color-mix(in srgb, var(--brand), transparent 45%); pointer-events: none;}
-/* 译文层：段落按原文坐标绝对定位，底色遮住原文字形，文字可选择可复制。 */
-.pdf-translation-layer {position: absolute; top: 0; left: 0; transform-origin: 0 0; z-index: 1; pointer-events: none;}
-.pdf-translation-block {position: absolute; pointer-events: auto; user-select: text; cursor: text;}
-.pdf-translation-erase {position: absolute; background: var(--pdf-block-background, #fff);}
-.pdf-translation-text {position: relative; margin: 0; max-height: 100%; overflow: hidden; white-space: pre; font-synthesis: weight; font-kerning: normal; text-rendering: geometricPrecision;}
-.pdf-translation-text span {display: block;}
-.pdf-translation-text span.justified {text-align-last: justify;}
-.pdf-translation-block.overflowing .pdf-translation-text::after {content: ""; position: absolute; inset: auto 0 0; height: 1.2em; background: linear-gradient(transparent, var(--pdf-block-background, #fff)); pointer-events: none;}
-.pdf-translation-block.overflowing:hover {z-index: 3;}
-.pdf-translation-block.overflowing:hover .pdf-translation-text {max-height: none; overflow: visible; background: var(--pdf-block-background, #fff); box-shadow: 0 0 0 4px var(--pdf-block-background, #fff), 0 6px 18px 4px #10182833;}
-.pdf-translation-block.overflowing:hover .pdf-translation-text::after {display: none;}
-.pdf-translation-block ::selection, .pdf-reading-sheet ::selection {background: color-mix(in srgb, var(--brand), transparent 65%);}
-/* 等待中的段落使用设置里选定的翻译加载样式，按原文字号缩放并跟在段落末行之后。 */
-.pdf-translation-spinner {position: absolute; display: inline-flex; width: 16px; height: 16px; transform-origin: 0 50%; pointer-events: none;}
-.pdf-translation-spinner.inline {position: static; margin-left: .3em; vertical-align: -.15em;}
-.pdf-reading-sheet {padding: 32px; box-sizing: border-box; width: 100%; background: var(--surface); color: var(--ink); box-shadow: 0 1px 3px #1018281f; font-family: "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; font-size: var(--pdf-reading-font-size); line-height: 1.7; user-select: text; overflow-wrap: anywhere;}
-.pdf-reading-paragraph {margin: 0 0 1.2em; white-space: pre-wrap; text-align: start; font-weight: 400;}
-.pdf-reading-paragraph:last-child {margin-bottom: 0;}
-.pdf-reading-heading {font-size: 1.35em; font-weight: 650; line-height: 1.45; margin-top: 1.25em;}
-.pdf-reading-heading:first-child {margin-top: 0;}
-.pdf-reading-caption {font-size: .9em; line-height: 1.65;}
-.pdf-reading-metadata, .pdf-reading-footer {font-size: .8125em; line-height: 1.55; margin-bottom: .45em;}
-.pdf-reading-untranslated {color: var(--muted);}
-.pdf-reading-region {margin: 0 0 1.2em; width: 100%;}
-.pdf-region-canvas {max-width: 100%; margin-inline: auto; background: #fff;}
-.pdf-region-canvas :deep(canvas) {display: block; width: 100%; height: auto;}
-/* 锁定 PDF.js 4.10.38 TextLayer 的必需几何规则，限定在阅读器内，避免导入整个 viewer 的全局样式。 */
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer) {position: absolute; text-align: initial; inset: 0; overflow: clip; line-height: 1; text-size-adjust: none; forced-color-adjust: none; transform-origin: 0 0; caret-color: transparent; z-index: 1; user-select: text;}
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer :is(span, br)) {color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0 0;}
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer > :not(.markedContent)), .pdf-canvas-host :deep(.fluentread-pdf-text-layer .markedContent span:not(.markedContent)) {z-index: 1;}
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer span.markedContent) {top: 0; height: 0;}
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer span[role='img']) {user-select: none; cursor: default;}
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer[data-main-rotation='90']) {transform: rotate(90deg) translateY(-100%);}
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer[data-main-rotation='180']) {transform: rotate(180deg) translate(-100%, -100%);}
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer[data-main-rotation='270']) {transform: rotate(270deg) translateX(-100%);}
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer ::selection) {background: color-mix(in srgb, var(--brand), transparent 65%);}
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer br::selection) {background: transparent;}
-/* 选区垫片平时收在层底之外；拖选时铺满文字层并位于字块之下，接住划过空白的指针。 */
-.pdf-canvas-host :deep(.fluentread-pdf-selection-guard) {display: block; position: absolute; inset: 100% 0 0; z-index: 0 !important; cursor: default; user-select: none;}
-.pdf-canvas-host :deep(.fluentread-pdf-text-layer.selecting .fluentread-pdf-selection-guard) {top: 0;}
-@media (max-width: 600px) {.pdf-viewer-toolbar {gap: 8px;} .pdf-reading-sheet {padding: 24px 20px;} .pdf-page-row {padding: 0 6px;} }
-</style>
+<style scoped src="./pdf-reader.css"></style>

@@ -1,45 +1,56 @@
 ---
 title: 设计系统与组件预览
-description: 查看 FluentRead 的颜色、字体与真实 Vue 组件，在不同主题、皮肤和屏幕尺寸下体验交互。
+description: 查看流畅阅读的颜色、字体与真实 Vue 组件，比较不同主题、皮肤与视口下的交互。
 ---
 
 # 设计系统与组件预览
 
-FluentRead 的组件展示站使用 Storybook，把界面中的视觉规范和可复用组件集中在一起。你可以查看配色与字体、操作下拉选择和开关，并比较浅色、深色与不同皮肤的表现。
+在静态 Storybook 展示站查看流畅阅读的颜色、字体与真实 Vue 控件，测试浅色、深色与 16 套界面皮肤（4 系列）。展示站纯本地运行，不会读取你的扩展配置。
 
 <a class="bv-button bv-primary" href="/storybook/?path=/docs/foundations-colors--docs" target="_blank" rel="noopener noreferrer">打开组件展示站 →</a>
 
-## 可以查看什么
+::: tip 与真实扩展共用组件与设计令牌
+扩展中的**设置 → 基础配置 → 外观与界面**与 Storybook 展示站直接复用 `src/ui/components/` 和 `src/ui/styles/tokens.css` 中的同一套 Vue 组件与样式变量。
+:::
+
+## 使用展示站
+
+1. 在左侧目录选择分区或组件，打开文档页或交互示例。
+2. 在顶部工具栏切换浅色/深色主题、皮肤或组件语言（说明与示例文案保持原语言）。
+3. 在 **Controls** 面板调整禁用状态、图标尺寸或进度值等参数。
+4. 切换 Popup、Mobile 与 Desktop 视口，检查窄屏换行、键盘焦点与真实交互。
 
 | 分区 | 内容 |
 | --- | --- |
-| Overview | 展示站介绍与使用方式 |
-| Foundations | 当前主题的颜色、文字对比度、字号与字体栈、圆角与阴影 |
-| UI | 下拉选择、功能开关卡、下载进度、服务图标、界面图标、翻译加载指示器，以及基础控件与弹窗 |
-| Examples | 由真实组件组成的设置片段，展示长文案与窄屏表现 |
+| **Overview** | 组件展示站整体介绍 |
+| **Foundations** | 主题颜色、文字对比度、字体、圆角与阴影令牌 |
+| **UI** | 下拉框、开关、折叠卡片、进度条、图标、按钮与弹窗 |
+| **Examples** | 真实设置卡片组合示例，覆盖长文案与窄屏验证 |
 
-颜色取自 FluentRead 正在使用的 CSS 变量，组件直接引用扩展的 Vue 实现。组件代码或共享样式更新后，展示站会随文档一起重新构建。
-
-## 如何使用
-
-1. 在左侧选择一个分区或组件，打开说明页或单个示例。
-2. 在顶部工具栏切换浅色 / 深色、界面皮肤或组件内置文案的语言。示例说明和传入的演示文案保留原语言。
-3. 在单个示例的 **Controls** 面板修改组件参数，例如禁用状态、图标尺寸或进度数据。
-4. 使用视口工具切换到 Popup、Mobile 或 Desktop，查看文字换行与控件布局。
-5. 直接点击、搜索或用键盘操作示例，检查交互与焦点。
-
-预览中的数据只用于演示，不读取或修改你的扩展设置，不调用翻译服务，也不下载模型或字体。字体页展示可选字体栈；未安装的字体会使用系统回退字体。这里展示的是组件与组合片段，完整功能请在扩展中体验。
+> 提示：展示站不会读取或修改扩展设置，也不会下载模型或字体；未安装字体会自动回退至系统字体。
 
 ## 参与界面开发
 
-在 FluentRead 仓库根目录安装依赖后启动展示站：
+在仓库根目录安装依赖后即可本地启动 Storybook（默认监听 `http://127.0.0.1:6006`）：
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm storybook
 ```
 
-打开终端显示的本地地址，默认是 `http://127.0.0.1:6006`。示例位于 `storybook/`，展示站配置位于 `.storybook/`。新增示例时直接复用 `src/ui/components/` 的组件与 `src/ui/styles/` 的样式，覆盖正常、禁用、长文案和窄屏等相关状态。
+示例与配置位于 `docs/development/storybook/`，直接复用 `src/ui/components/` 与 `src/ui/styles/` 中的真实组件和样式。
+
+### 卡片与层级规范
+
+- 设置页直接呈现页内导航或内容，页面标题由侧栏、窄屏分类与无障碍标题承担。
+- 设置卡片复用 `src/features/settings/ui/components/` 中的 `SettingsGroup`、`SettingsItem` 与 `SettingsDisclosure`，颜色与间距统一读取 `src/ui/styles/tokens.css`。
+- 常用设置保持默认展开，次要设置可折叠并在摘要保留待配置或失败状态；折叠时保留草稿，请求与保存由调用方负责。
+- 标题与说明放在同一区域，每个操作区只留一个主按钮，技术细节放入帮助入口。
+- 任务弹窗与确认框共用 `src/ui/styles/dialogs.css`：正文内部滚动、底部操作常驻，取消按钮只执行取消。
+- 独立控件使用 `settings-controls.css` 与 `fr-settings-controls` 容器，统一开关尺寸、触控热区与键盘焦点。
+- 提交前务必检查深色主题、窄屏换行、长文案、键盘焦点，以及展开再收起后的草稿保留状态。
+
+### 本地构建与校验
 
 ```sh
 pnpm storybook:typecheck
@@ -49,10 +60,17 @@ pnpm docs:check
 pnpm docs:preview
 ```
 
-`docs:build:site` 会先构建文档，再把展示站构建到文档产物的 `storybook/` 子目录。预览完整站点时，从本地文档中的入口打开即可。GitHub Pages 使用同一份产物发布，无需另外配置子域名。
+`docs:build:site` 会将展示站打包到文档产物的 `storybook/` 子目录，与 GitHub Pages 发布产物一致。
 
 ## 参考与来源
 
-展示方式参考了 [Read Frog 的 Storybook](https://storybook.readfrog.app/?path=/docs/foundations-colors--docs)：先查看基础规范，再查看组件及其交互状态。FluentRead 的示例、样式接入与文档均使用自身的 Vue、Element Plus 和 Vite 架构实现。
+组件与样式全部基于流畅阅读自身的 Vue、Element Plus 与 Vite 独立实现。工具说明见 [Storybook Vue 与 Vite 文档](https://storybook.js.org/docs/8/get-started/frameworks/vue3-vite)。
 
-关于工具本身，可阅读 [Storybook 的 Vue 与 Vite 文档](https://storybook.js.org/docs/8/get-started/frameworks/vue3-vite)。
+<div class="doc-next">
+  <p class="doc-next-label">继续阅读</p>
+  <div class="doc-next-links">
+    <a href="/config/appearance">译文外观与阅读辅助 →</a>
+    <a href="/config/">设置中心概览 →</a>
+    <a href="/guide/support">赞助与支持 →</a>
+  </div>
+</div>

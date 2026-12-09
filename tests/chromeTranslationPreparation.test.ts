@@ -1,13 +1,33 @@
 import {describe, expect, it, vi} from 'vitest';
+import {detectChineseScript} from '@/src/core/language/detect';
 import {
     CHROME_TRANSLATION_PREPARATION_LANGUAGES,
     ChromeTranslationPreparationError,
     getChromeTranslationPreparationLanguageLabel,
     prepareChromeTranslationInPage,
+    readChromeLanguagePackAvailability,
     resolveChromeTranslationPreparationPair,
     type ChromeTranslationPreparationEnvironment,
     type ChromeTranslationPreparationStatus,
 } from '@/src/features/settings/model/chromeTranslationPreparation';
+
+it('checks language-pack readiness without creating either model', async () => {
+    const pair = {sourceLanguage: 'fr', targetLanguage: 'zh'};
+    const translator = {create: vi.fn(), availability: vi.fn()};
+    const detector = {create: vi.fn()};
+    const environment = {Translator: translator, LanguageDetector: detector};
+    for (const status of ['available', 'downloadable', 'downloading', 'unavailable']) {
+        translator.availability.mockResolvedValueOnce(status);
+        await expect(readChromeLanguagePackAvailability(pair, environment)).resolves.toBe(status);
+    }
+    translator.availability.mockRejectedValueOnce(new Error('probe failed')).mockResolvedValueOnce('unknown');
+    await expect(readChromeLanguagePackAvailability(pair, environment)).resolves.toBeUndefined();
+    await expect(readChromeLanguagePackAvailability(pair, environment)).resolves.toBeUndefined();
+    await expect(readChromeLanguagePackAvailability(pair, {})).resolves.toBeUndefined();
+    expect(translator.availability).toHaveBeenLastCalledWith(pair);
+    expect(translator.create).not.toHaveBeenCalled();
+    expect(detector.create).not.toHaveBeenCalled();
+});
 
 function deferred<T>() {
     let resolve!: (value: T | PromiseLike<T>) => void;
@@ -20,6 +40,15 @@ function namedError(name: string, message = name): Error {
     error.name = name;
     return error;
 }
+
+it('检测模型较晚就绪时复用已经创建的翻译模型完成自检',async()=>{
+    const environment=readyEnvironment(),detector=await environment.LanguageDetector!.create(),ready=deferred<typeof detector>();
+    environment.LanguageDetector!.create=vi.fn(()=>ready.promise);const statuses:ChromeTranslationPreparationStatus[]=[];
+    const work=prepareChromeTranslationInPage({from:'fr',to:'en',onStatus:value=>statuses.push(value)},environment);
+    await Promise.resolve();await Promise.resolve();ready.resolve(detector);
+    await expect(work).resolves.toMatchObject({sourceLanguage:'fr',targetLanguage:'en'});
+    expect(environment.Translator!.create).toHaveBeenCalledOnce();expect(statuses.at(-1)?.phase).toBe('verifying');
+});
 
 function readyEnvironment(
     detectedLanguage = 'fr',
@@ -341,7 +370,7 @@ describe('Chrome 设置页本地模型准备', () => {
             await expect(prepareChromeTranslationInPage(
                 {from: 'auto', to: 'en'},
                 environment,
-            )).rejects.toThrow('不支持 Chrome 现代 LanguageDetector/Translator API');
+            )).rejects.toThrow('未开放语言检测或翻译接口');
         }
         expect(createDetector).not.toHaveBeenCalled();
         expect(createTranslator).not.toHaveBeenCalled();
@@ -434,7 +463,7 @@ describe('Chrome 设置页本地模型准备', () => {
         await expect(preparation).rejects.toMatchObject({
             code: 'user-activation-required',
             params: {sourceLanguage: 'fr', targetLanguage: 'en'},
-            message: expect.stringContaining('再次点击“准备 Chrome 本地翻译”继续准备 fr → en'),
+            message: expect.stringContaining('再次点击「准备语言包」继续准备 fr → en'),
         });
         expect(translatorCreate).toHaveBeenCalledOnce();
         translatorReady.resolve({translate: vi.fn(async () => 'Ready'), destroy: destroyTranslator});
@@ -473,7 +502,7 @@ describe('Chrome 设置页本地模型准备', () => {
         })).rejects.toMatchObject({
             code: 'model-unavailable',
             params: {sourceLanguage: 'en', targetLanguage: 'zh', detail: 'Unable to create translator for the given source and target language.'},
-            message: expect.stringContaining('当前 Chrome 无法创建本地翻译模型'),
+            message: expect.stringContaining('浏览器无法创建翻译模型'),
         });
         expect(destroyDetector).toHaveBeenCalledOnce();
     });
@@ -565,7 +594,7 @@ describe('Chrome 设置页本地模型准备', () => {
             Translator: {
                 create: vi.fn(async () => { throw 0; }),
             },
-        })).rejects.toThrow('Chrome 本地翻译准备失败');
+        })).rejects.toThrow('语言包准备失败');
         await expect(prepareChromeTranslationInPage({from: 'auto', to: 'en'}, {
             LanguageDetector: {
                 create: vi.fn(async () => ({detect: vi.fn(async () => [{detectedLanguage: 'fr', confidence: 0.99}])})),
@@ -585,5 +614,73 @@ describe('Chrome 简繁体准备对', () => {
         const environment = readyEnvironment('zh');
         await expect(prepareChromeTranslationInPage({from, to}, environment)).resolves.toMatchObject({sourceLanguage, targetLanguage, detectedLanguage});
         expect(environment.Translator!.create).toHaveBeenCalledWith(expect.objectContaining({sourceLanguage, targetLanguage}));
+    });
+});
+
+describe('Chrome 固定校验样例的语言合约', () => {
+    it.each(CHROME_TRANSLATION_PREPARATION_LANGUAGES)('$value 的泛中文结果与真实样例检测一致', async ({value: from}) => {
+        const to = from === 'en' ? 'fr' : 'en';
+        const pair = resolveChromeTranslationPreparationPair(from, to);
+        const script = detectChineseScript(pair.sampleText);
+        for (const nativeCode of ['zh', 'ZH']) {
+            const destroyDetector = vi.fn(), destroyTranslator = vi.fn();
+            const environment = readyEnvironment(nativeCode, 'Ready', destroyDetector, destroyTranslator);
+            const preparation = prepareChromeTranslationInPage({from, to}, environment);
+            if (script) {
+                await expect(preparation).resolves.toMatchObject({
+                    ...pair,
+                    detectedLanguage: `zh-${script}`,
+                });
+            } else {
+                await expect(preparation).rejects.toMatchObject({
+                    code: 'detection-mismatch',
+                    params: {expectedLanguage: pair.sourceLanguage, detectedLanguage: nativeCode},
+                });
+            }
+            expect(destroyDetector).toHaveBeenCalledOnce();
+            expect(destroyTranslator).toHaveBeenCalledOnce();
+        }
+    });
+
+    it.each([
+        'zh-CN', 'zh-SG', 'zh-Hans', 'zh-TW', 'zh-HK', 'zh-MO',
+        'zh-Hans-HK', 'zh-Hant-CN', 'zh-Latn', 'zh-foo',
+    ])('%s 的泛中文结果依据公开解析取得的固定样例', async from => {
+        const pair = resolveChromeTranslationPreparationPair(from, 'en');
+        const script = detectChineseScript(pair.sampleText);
+        expect(script).toBeDefined();
+        await expect(prepareChromeTranslationInPage({from, to: 'en'}, readyEnvironment('zh')))
+            .resolves.toMatchObject({...pair, detectedLanguage: `zh-${script}`});
+    });
+
+    it.each([
+        ['zh-Hans-HK', 'zh-Hant'],
+        ['zh-Hant-CN', 'zh-Hans'],
+    ])('%s 不接受明确相反的检测脚本 %s', async (from, detectedLanguage) => {
+        const pair = resolveChromeTranslationPreparationPair(from, 'en');
+        const destroyDetector = vi.fn(), destroyTranslator = vi.fn();
+        const environment = readyEnvironment(detectedLanguage, 'Ready', destroyDetector, destroyTranslator);
+        await expect(prepareChromeTranslationInPage({from, to: 'en'}, environment)).rejects.toMatchObject({
+            code: 'detection-mismatch',
+            params: {expectedLanguage: pair.sourceLanguage, detectedLanguage},
+        });
+        expect(destroyDetector).toHaveBeenCalledOnce();
+        expect(destroyTranslator).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+        [0.399, false], [0.4, true], [1, true], [1.01, false],
+    ])('固定样例置信度 %s 的接受结果保持为 %s', async (confidence, accepted) => {
+        const destroyDetector = vi.fn(), destroyTranslator = vi.fn();
+        const environment = readyEnvironment('fr', 'Ready', destroyDetector, destroyTranslator);
+        vi.mocked(environment.LanguageDetector!.create).mockResolvedValue({
+            detect: vi.fn(async () => [{detectedLanguage: 'fr', confidence}]),
+            destroy: destroyDetector,
+        });
+        const preparation = prepareChromeTranslationInPage({from: 'fr', to: 'en'}, environment);
+        if (accepted) await expect(preparation).resolves.toMatchObject({detectedLanguage: 'fr'});
+        else await expect(preparation).rejects.toMatchObject({code: 'invalid-detection'});
+        expect(destroyDetector).toHaveBeenCalledOnce();
+        expect(destroyTranslator).toHaveBeenCalledOnce();
     });
 });

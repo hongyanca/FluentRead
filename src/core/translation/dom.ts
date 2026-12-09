@@ -1,10 +1,12 @@
 /**
  * @file src/core/translation/dom.ts
  *
- * 文件职责：封装翻译候选发现使用的 composed tree 遍历与不可覆盖安全守卫，识别扩展 DOM、其他翻译器已接管的段落、脚本、表单、图标字体、代码及禁止翻译区域。
- * 主要内容：提供抗表单命名属性遮蔽的标签读取、Shadow DOM 父级与祖先遍历、硬裁剪标签、按钮型 input 的可译标签属性判定、受保护文本元素（含 time 与 timer）、text/plain 顶层 pre、独立 tooltip 边界、隐藏/可编辑/no-translate 判断，并限制祖先深度以避免异常页面结构拖垮扫描；语言预检可单独读取行内 code 上下文，仍遵守其他保护及代码块祖先边界，默认翻译槽继续排除代码。 可核对的公开符号包括 maxComposedAncestorDepth、getComposedParent、isDocumentSurface、isExtensionElementSelf、getTranslatableControlValueAttribute、isHardPruneTag、isProtectedTextElement、isPlainTextDocumentPre、hasNoTranslateMarker、isDocumentSurfaceNoTranslateShell、isTopLevelApplicationShell。
+ * 文件职责：封装翻译候选发现使用的 composed tree 遍历与不可覆盖安全守卫，识别扩展 DOM、其他翻译器已接管的段落、脚本、表单、图标字体、代码、话题标签及禁止翻译区域；仅为对象身份登记的 man 手册 PRE 放开正文遍历。
+ * 主要内容：支持由规则显式覆盖元素自身的禁译标记，并保留其他硬守卫；提供抗表单命名属性遮蔽的标签读取、Shadow DOM 父级与祖先遍历、仅限同步只读批次的样式与边界缓存、硬裁剪标签、按钮型 input 的可译标签属性判定、受保护文本元素（含 time 与 timer）、text/plain 顶层 pre、独立 tooltip 边界、隐藏/可编辑/no-translate 判断，并限制祖先深度以避免异常页面结构拖垮扫描；语言预检可单独读取行内 code 上下文，仍遵守其他保护及代码块祖先边界，默认翻译槽继续排除代码。 可核对的公开符号包括 maxComposedAncestorDepth、getComposedParent、isDocumentSurface、isExtensionElementSelf、getTranslatableControlValueAttribute、isHardPruneTag、isProtectedTextElement、isPlainTextDocumentPre、hasNoTranslateMarker、isDocumentSurfaceNoTranslateShell、isTopLevelApplicationShell、createSynchronousDomReadCache、withSynchronousDomReadCache、getCachedComputedStyle。
  * 模块边界：本文件属于可独立测试的 core 候选领域；可以读取传入 DOM 以计算结果，但不访问配置存储、不调用 provider、不注册页面监听器，也不负责译文渲染或 feature 生命周期。
  */
+import {isPreparedManpagePre} from './manpage';
+import {isTagMetadataElement} from './tagMetadata';
 
 /** 表单命名控件可遮蔽 tagName；沿原型读取原生 getter，不能把输入节点当作字符串。 */
 export function getElementTagName(element: Element): string {
@@ -19,18 +21,90 @@ export function getElementTagName(element: Element): string {
     return '';
 }
 
-const extensionSelector = [
-    '#fluent-read-floating-ball-container',
-    '#fluent-read-selection-translator-container',
-    '#fluent-read-translation-status-container',
-    '[data-fluent-read-ui]',
-    '.fluent-read-video-ui',
-    '.fluent-read-loading',
-    '.fluent-read-retry-wrapper',
-    '.fluent-read-bilingual-content',
-    '[data-fr-translation-segment="true"]',
-    '[data-fr-translation-owned="true"]',
-].join(',');
+/** 仅在无 DOM 写入的同步只读阶段内复用元素计算样式、展示判定与局部边界结果，不得跨让出或写入保留。 */
+export interface SynchronousDomReadCache {
+    styles: WeakMap<Element, CSSStyleDeclaration | null>;
+    presentations: WeakMap<Element, 'hidden' | 'icon-font' | null>;
+    foreignBoundaries: WeakMap<Element, boolean>;
+    documentHasForeignWrappers: WeakMap<Document, boolean>;
+    blockBoundaries: WeakMap<Element, boolean>;
+    controlOwners: WeakMap<Element, Element | null>;
+    nestedControls: WeakMap<Element, boolean>;
+    structuralContainers: WeakMap<Element, boolean>;
+    sidebarStructuralContainers: WeakMap<Element, boolean>;
+    allScopeKinds: WeakMap<Element, 'content' | 'control'>;
+}
+
+let activeDomReadCache: SynchronousDomReadCache | null = null;
+
+export function createSynchronousDomReadCache(): SynchronousDomReadCache {
+    return {
+        styles: new WeakMap(),
+        presentations: new WeakMap(),
+        foreignBoundaries: new WeakMap(),
+        documentHasForeignWrappers: new WeakMap(),
+        blockBoundaries: new WeakMap(),
+        controlOwners: new WeakMap(),
+        nestedControls: new WeakMap(),
+        structuralContainers: new WeakMap(),
+        sidebarStructuralContainers: new WeakMap(),
+        allScopeKinds: new WeakMap(),
+    };
+}
+
+export function getActiveDomReadCache(): SynchronousDomReadCache | null {
+    return activeDomReadCache;
+}
+
+export function setActiveDomReadCache(cache: SynchronousDomReadCache | null): void {
+    activeDomReadCache = cache;
+}
+
+export function withSynchronousDomReadCache<T>(
+    cache: SynchronousDomReadCache,
+    callback: () => T,
+): T {
+    const previous = activeDomReadCache;
+    activeDomReadCache = cache;
+    try {
+        return callback();
+    } finally {
+        activeDomReadCache = previous;
+    }
+}
+
+/** 在活动同步只读批次内复用单次 getComputedStyle 结果；批次外实时读取。 */
+export function getCachedComputedStyle(element: Element): CSSStyleDeclaration | null {
+    const cache = activeDomReadCache;
+    if (cache) {
+        const cached = cache.styles.get(element);
+        if (cached !== undefined) return cached;
+    }
+    let style: CSSStyleDeclaration | null = null;
+    const view = element.ownerDocument?.defaultView;
+    if (typeof view?.getComputedStyle === 'function') {
+        try {
+            style = view.getComputedStyle(element) ?? null;
+        } catch {
+            style = null;
+        }
+    }
+    cache?.styles.set(element, style);
+    return style;
+}
+
+const extensionIds = new Set([
+    'fluent-read-floating-ball-container',
+    'fluent-read-selection-translator-container',
+    'fluent-read-translation-status-container',
+    'fluent-read-whole-page-bar-container',
+]);
+const extensionClasses = [
+    'fluent-read-video-ui',
+    'fluent-read-loading',
+    'fluent-read-retry-wrapper',
+    'fluent-read-bilingual-content',
+] as const;
 
 const foreignTranslationWrapperClass = 'immersive-translate-target-wrapper';
 // 只缓存选择器能力，不缓存 DOM 结论；旧 WebView 每个文档最多触发一次语法异常。
@@ -73,32 +147,65 @@ export function isDocumentSurface(element: Element): boolean {
 }
 
 export function isExtensionElementSelf(element: Element): boolean {
-    return element.matches(extensionSelector);
+    const id = element.getAttribute('id');
+    if (id && extensionIds.has(id)) return true;
+    if (element.hasAttribute('data-fluent-read-ui') ||
+        element.getAttribute('data-fr-translation-segment') === 'true' ||
+        element.getAttribute('data-fr-translation-owned') === 'true') return true;
+    const classList = element.classList;
+    if (classList.length === 0) return false;
+    for (const className of extensionClasses) {
+        if (classList.contains(className)) return true;
+    }
+    return false;
 }
 
 /**
  * 外部译文可能插在原文的直属 font wrapper 中。该父节点才是已被接管的
  * 最小原文单元，不能沿 querySelector 把整篇文章或整个页面都视为已翻译。
  * 不把它标为 FluentRead owned：只停止本插件在这里写入，清理时绝不删除对方 DOM。
- * 原生 :has(> ...) 只匹配直属子节点；不能用 querySelector(':scope > ...') 或文档级
- * class 集合替代：大型 diff 页面上前者仍会搜索子树，后者会因无关 DOM 写入失效。
- * 旧 WebView 回退实时 class 集合再核对直属父级；Shadow DOM 和离线树同样实时生效。
+ * 原生 :has(> ...) 只匹配直属子节点；无元素子节点直接返回 false，同步只读批次内先检查
+ * 文档级是否存在外部译文包装以避免全页 :has() 风暴；旧 WebView 回退实时 class 集合再核对直属父级。
  */
 export function isForeignTranslationBoundary(element: Element): boolean {
     if (element.classList.contains(foreignTranslationWrapperClass)) return true;
-    if (isDocumentSurface(element)) return false;
+    if (isDocumentSurface(element) || !element.firstElementChild) return false;
+    const cache = activeDomReadCache;
+    if (cache) {
+        const cached = cache.foreignBoundaries.get(element);
+        if (cached !== undefined) return cached;
+        const ownerDocument = element.ownerDocument;
+        if (element.isConnected && element.getRootNode() === ownerDocument) {
+            let hasWrappers = cache.documentHasForeignWrappers.get(ownerDocument);
+            if (hasWrappers === undefined) {
+                hasWrappers = ownerDocument.getElementsByClassName(foreignTranslationWrapperClass).length > 0;
+                cache.documentHasForeignWrappers.set(ownerDocument, hasWrappers);
+            }
+            if (!hasWrappers) {
+                cache.foreignBoundaries.set(element, false);
+                return false;
+            }
+        }
+    }
+    let result = false;
     if (directChildHasSupport.get(element.ownerDocument) !== false) {
         try {
-            return element.matches(`:has(> .${foreignTranslationWrapperClass})`);
+            result = element.matches(`:has(> .${foreignTranslationWrapperClass})`);
+            cache?.foreignBoundaries.set(element, result);
+            return result;
         } catch {
             directChildHasSupport.set(element.ownerDocument, false);
         }
     }
     const wrappers = element.getElementsByClassName(foreignTranslationWrapperClass);
     for (let index = 0; index < wrappers.length; index += 1) {
-        if (wrappers[index]!.parentElement === element) return true;
+        if (wrappers[index]!.parentElement === element) {
+            result = true;
+            break;
+        }
     }
-    return false;
+    cache?.foreignBoundaries.set(element, result);
+    return result;
 }
 
 const valueControlInputTypes = new Set(['button', 'reset', 'submit']);
@@ -127,20 +234,25 @@ export function isHardPruneTag(element: Element): boolean {
     return hardPruneTags.has(getElementTagName(element));
 }
 
-/** 纯文本文档由浏览器包装为顶层 pre；其内容是正文，不是 HTML 页面中的代码块。 */
+/** 纯文本文档由浏览器包装为顶层 pre；Thunderbird 纯文本邮件则包装在 .moz-text-plain / .moz-text-flowed 内，均属于正文而非代码块。 */
 export function isPlainTextDocumentPre(element: Element): boolean {
     if (getElementTagName(element) !== 'pre') return false;
+    const parent = element.parentElement;
+    if (parent?.classList.contains('moz-text-plain') || parent?.classList.contains('moz-text-flowed')) return true;
     const document = element.ownerDocument;
     const contentType = document?.contentType?.split(';', 1)[0]?.trim().toLowerCase();
-    return contentType === 'text/plain' && element.parentElement === document?.body;
+    return contentType === 'text/plain' && parent === document?.body;
 }
 
 export function isProtectedTextElement(element: Element): boolean {
-    // Scribble/Racket 文档使用 table.RktBlk 展示代码，而不是 pre/code。只保护
-    // 明确的代码表格；普通表格或正文上同名的 class 不能扩大成不翻译区域。
+    // Scribble/Racket 文档使用 table.RktBlk 展示代码，而不是 pre/code；
+    // Thunderbird 邮件签名（.moz-signature/.moz-txt-sig）与引用前缀（.moz-cite-prefix）属于邮件固定头尾结构。
     return element.getAttribute('role') === 'timer' ||
+        element.classList.contains('moz-signature') ||
+        element.classList.contains('moz-txt-sig') ||
+        element.classList.contains('moz-cite-prefix') ||
         (getElementTagName(element) === 'table' && element.classList.contains('RktBlk')) ||
-        (protectedTextTags.has(getElementTagName(element)) && !isPlainTextDocumentPre(element));
+        (protectedTextTags.has(getElementTagName(element)) && !isPlainTextDocumentPre(element) && !isPreparedManpagePre(element));
 }
 
 export function hasNoTranslateMarker(element: Element): boolean {
@@ -175,6 +287,10 @@ export function isTopLevelApplicationShell(element: Element): boolean {
 }
 
 export interface TranslationTextProtectionOptions {
+    /** 仅由当前网站规则覆盖元素自身的禁译标记，其他硬守卫始终保留。 */
+    allowNoTranslate?: (element: Element) => boolean;
+    /** 用户显式设置的不翻译标签或 CSS 选择器；在发现、悬浮和文本槽提取时统一跳过。 */
+    isExcludedElement?: (element: Element) => boolean;
     /** 只供候选语言预检读取无汉字的行内代码上下文；不得传入翻译槽、请求或渲染快照。 */
     includeInlineCodeForLanguage?: boolean;
     /** 已有翻译的精确来源槽；只穿过真实 host 的扩展标记和自有 translate=no，其他保护仍生效。 */
@@ -185,41 +301,63 @@ export interface TranslationTextProtectionOptions {
     protectedElement?: Element;
 }
 
-/** 同一次样式读取同时识别不可见节点和以连字作为字形索引的图标，避免候选热路径重复查询样式。 */
-function getPresentationProtection(element: Element): 'hidden' | 'icon-font' | undefined {
+const ICON_FONT_FAMILY_PATTERN = /^(?:google symbols|fontawesome|(?:material (?:icons|symbols)|font awesome)(?: .+)?)$/;
+let lastCheckedFontFamily: string | undefined;
+let lastCheckedIsIconFont = false;
+
+function isIconFontFamily(fontFamily: string): boolean {
+    if (!fontFamily) return false;
+    if (fontFamily === lastCheckedFontFamily) return lastCheckedIsIconFont;
+    const comma = fontFamily.indexOf(',');
+    const primaryFamily = (comma === -1 ? fontFamily : fontFamily.slice(0, comma))
+        .trim()
+        .replace(/^(['"])(.*)\1$/, '$2')
+        .toLowerCase();
+    lastCheckedFontFamily = fontFamily;
+    lastCheckedIsIconFont = ICON_FONT_FAMILY_PATTERN.test(primaryFamily);
+    return lastCheckedIsIconFont;
+}
+
+function computePresentationProtection(element: Element): 'hidden' | 'icon-font' | undefined {
     const htmlElement = element as HTMLElement;
     if (htmlElement.hidden || htmlElement.inert || element.hasAttribute('inert')) return 'hidden';
     if (element.getAttribute('aria-hidden') === 'true') return 'hidden';
     if (element.classList.contains('sr-only') || element.classList.contains('visually-hidden')) return 'hidden';
 
-    try {
-        const style = element.ownerDocument?.defaultView?.getComputedStyle(element);
-        if (!style) return undefined;
-        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return 'hidden';
-        // 无障碍辅助文本常没有固定类名，而是绝对定位到 1px 裁剪盒。单独的 overflow
-        // 或 clip 不能代表隐藏（正文卡片也会截断）；只识别同时满足全部条件的辅助盒。
-        if ((style.position === 'absolute' || style.position === 'fixed') &&
-            (style.overflow === 'hidden' || style.overflow === 'clip' ||
-                (style.overflowX === 'hidden' && style.overflowY === 'hidden'))) {
-            const clip = style.clip?.replace(/[\s,]+/gu, ' ').trim();
-            const collapsedRect = /^rect\((0(?:px)?|1px) \1 \1 \1\)$/u.test(clip ?? '');
-            // width/height 是解析后的几何值，读取会强制布局。先排除没有辅助文本裁剪的
-            // 普通 absolute/fixed 容器，避免每次收集来源槽都重排整张大型页面。
-            if ((collapsedRect || style.clipPath?.replace(/\s+/gu, '') === 'inset(50%)') &&
-                /^(?:0(?:\.\d+)?|1(?:\.0+)?)px$/u.test(style.width) &&
-                /^(?:0(?:\.\d+)?|1(?:\.0+)?)px$/u.test(style.height)) return 'hidden';
-        }
-        // 只检查首选字体；正文把图标字体列为 fallback 时仍需翻译。字体家族而非文本内容
-        // 决定 settings 等词是字形索引，不能按单词或宽泛的 class 名裁剪正文。
-        const primaryFamily = (style.fontFamily || '').split(',')[0]!.trim()
-            .replace(/^(['"])(.*)\1$/, '$2').toLowerCase();
-        if (/^(?:google symbols|fontawesome|(?:material (?:icons|symbols)|font awesome)(?: .+)?)$/.test(primaryFamily)) {
-            return 'icon-font';
-        }
-        return undefined;
-    } catch {
-        return undefined;
+    const style = getCachedComputedStyle(element);
+    if (!style) return undefined;
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return 'hidden';
+    // 无障碍辅助文本常没有固定类名，而是绝对定位到 1px 裁剪盒。单独的 overflow
+    // 或 clip 不能代表隐藏（正文卡片也会截断）；只识别同时满足全部条件的辅助盒。
+    if ((style.position === 'absolute' || style.position === 'fixed') &&
+        (style.overflow === 'hidden' || style.overflow === 'clip' ||
+            (style.overflowX === 'hidden' && style.overflowY === 'hidden'))) {
+        const clip = style.clip?.replace(/[\s,]+/gu, ' ').trim();
+        const collapsedRect = /^rect\((0(?:px)?|1px) \1 \1 \1\)$/u.test(clip ?? '');
+        // width/height 是解析后的几何值，读取会强制布局。先排除没有辅助文本裁剪的
+        // 普通 absolute/fixed 容器，避免每次收集来源槽都重排整张大型页面。
+        if ((collapsedRect || style.clipPath?.replace(/\s+/gu, '') === 'inset(50%)') &&
+            /^(?:0(?:\.\d+)?|1(?:\.0+)?)px$/u.test(style.width) &&
+            /^(?:0(?:\.\d+)?|1(?:\.0+)?)px$/u.test(style.height)) return 'hidden';
     }
+    // 只检查首选字体；正文把图标字体列为 fallback 时仍需翻译。字体家族而非文本内容
+    // 决定 settings 等词是字形索引，不能按单词或宽泛的 class 名裁剪正文。
+    if (isIconFontFamily(style.fontFamily || '')) {
+        return 'icon-font';
+    }
+    return undefined;
+}
+
+/** 同一次样式读取同时识别不可见节点和以连字作为字形索引的图标，避免候选热路径重复查询样式。 */
+function getPresentationProtection(element: Element): 'hidden' | 'icon-font' | undefined {
+    const cache = activeDomReadCache;
+    if (cache) {
+        const cached = cache.presentations.get(element);
+        if (cached !== undefined) return cached ?? undefined;
+    }
+    const result = computePresentationProtection(element);
+    cache?.presentations.set(element, result ?? null);
+    return result;
 }
 
 /** 图标连字属于宿主展示结构；译文骨架不能在丢失字体样式后将其当作普通文字显示。 */
@@ -267,11 +405,14 @@ export function isProtectedDescendantElement(
         !element.classList.contains('notranslate') && element.getAttribute('data-notranslate') !== 'true';
     return (!ignoreExtensionSelf && !ownSourceSlot && isExtensionElementSelf(element)) ||
         isForeignTranslationBoundary(element) ||
+        isTagMetadataElement(element) ||
+        options?.isExcludedElement?.(element) === true ||
         (isProtectedTextElement(element) && !(options?.includeInlineCodeForLanguage === true
             && getElementTagName(element) === 'code' && element.getAttribute('role') !== 'timer'
             && !/\p{Script=Han}/u.test(element.textContent!))) ||
         isMathRendererElement(element) ||
         (hasNoTranslateMarker(element) && !ownNoTranslateMarker &&
+            !options?.allowNoTranslate?.(element) &&
             !isDocumentSurfaceNoTranslateShell(element) &&
             !(options?.allowTopLevelApplicationShell === true &&
                 element !== options.protectedElement &&
@@ -285,12 +426,15 @@ export interface HardGuardResult {
     reason?: string;
 }
 
-export function evaluateElementHardGuard(element: Element): HardGuardResult {
+export function evaluateElementHardGuard(element: Element, options?: TranslationTextProtectionOptions): HardGuardResult {
     if (isExtensionElementSelf(element)) return {prune: true, reason: 'fluentread-owned'};
     if (isForeignTranslationBoundary(element)) return {prune: true, reason: 'foreign-translation'};
+    if (isTagMetadataElement(element)) return {prune: true, reason: 'topic-tag'};
+    if (options?.isExcludedElement?.(element)) return {prune: true, reason: 'excluded-tag'};
     if (isHardPruneTag(element)) return {prune: true, reason: `protected-tag:${getElementTagName(element)}`};
     if (isMathRendererElement(element)) return {prune: true, reason: 'math-renderer'};
-    if (hasNoTranslateMarker(element) && !isDocumentSurfaceNoTranslateShell(element)) {
+    if (hasNoTranslateMarker(element) && !isDocumentSurfaceNoTranslateShell(element) &&
+        !options?.allowNoTranslate?.(element)) {
         return {prune: true, reason: 'inherited-no-translate'};
     }
     if (hasContentEditableMarker(element)) return {prune: true, reason: 'contenteditable'};
@@ -301,16 +445,16 @@ export function evaluateElementHardGuard(element: Element): HardGuardResult {
 
 /**
  * 初次发现、悬浮解析、DOM 变更和开放 Shadow DOM 共用同一组硬守卫；
- * 站点适配器不能覆盖这些安全边界。
+ * 站点规则只能显式覆盖指定元素的禁译标记，其他安全边界始终保留。
  */
-export function evaluateHardGuard(element: Element): HardGuardResult {
+export function evaluateHardGuard(element: Element, options?: TranslationTextProtectionOptions): HardGuardResult {
     let depth = 0;
     for (const current of composedAncestors(element)) {
         depth += 1;
         if (depth > maxComposedAncestorDepth) {
             return {prune: true, reason: 'ancestor-depth-limit'};
         }
-        const guard = evaluateElementHardGuard(current);
+        const guard = evaluateElementHardGuard(current, options);
         if (guard.prune) return guard;
     }
     return {prune: false};
@@ -410,9 +554,12 @@ export function findNodeAtPoint(root: Document | ShadowRoot, x: number, y: numbe
 
 /** tooltip 是独立临时阅读面；不能参与外层按钮的来源或几何所有权。 */
 export function isTranslationTooltip(element: Element): boolean {
-    return element.getAttribute('role') === 'tooltip' ||
-        (element.classList.contains('tooltip') && Array.from(element.children)
-            .some(child => child.classList.contains('tooltip-inner')));
+    if (element.getAttribute('role') === 'tooltip') return true;
+    if (!element.classList.contains('tooltip')) return false;
+    for (let child = element.firstElementChild; child; child = child.nextElementSibling) {
+        if (child.classList.contains('tooltip-inner')) return true;
+    }
+    return false;
 }
 
 /** 相对于本次候选，排除嵌套 tooltip 的文本，仍允许 tooltip 自身独立翻译。 */

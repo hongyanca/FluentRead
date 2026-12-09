@@ -1,16 +1,75 @@
 import {describe, expect, it, vi} from 'vitest';
-import {createWritingReference, type WritingReferenceSnapshot, type WritingReferenceState} from '@/src/features/writing-assistant/reference';
+import {buildWritingReferenceRequest, createWritingReference, type WritingReferenceSnapshot, type WritingReferenceState} from '@/src/features/writing-assistant/reference';
 import type {WritingProgress, WritingResponse} from '@/src/features/writing-assistant/types';
 const base: WritingReferenceSnapshot = {session: 1, source: 'An English reply.', sourceLanguage: 'en', language: 'zh-Hans', owner: 1, active: true};
 function setup() {
-  const calls: Array<{source: string; language: string; handlers: {progress(value: WritingProgress): void; result(value: WritingResponse): void}; cancel: ReturnType<typeof vi.fn>}> = [];
+  const calls: Array<{source: string; language: string; options?: {purpose: 'reference'}; handlers: {progress(value: WritingProgress): void; result(value: WritingResponse): void}; cancel: ReturnType<typeof vi.fn>}> = [];
   let state: WritingReferenceState = {status: 'idle', text: ''};
-  const stream = vi.fn((source, language, handlers) => { const cancel = vi.fn(); calls.push({source, language, handlers, cancel}); return cancel; });
+  const stream = vi.fn((source, language, handlers, options) => { const cancel = vi.fn(); calls.push({source, language, options, handlers, cancel}); return cancel; });
   const controller = createWritingReference({stream, changed: value => { state = value; }});
   const finish = (index: number, text = '中文对照。') => calls[index].handlers.result({success: true, text, service: 'openai', model: 'actual'});
   return {controller, calls, stream, finish, state: () => state};
 }
 describe('Writing reading translation ownership', () => {
+  it('builds a dedicated reference request with purpose: reference and supports on-demand toggling', () => {
+    expect(buildWritingReferenceRequest('ref-1', 'Hello', 'zh-Hans')).toEqual({
+      type: 'fluentReadWriting',
+      action: 'run',
+      requestId: 'ref-1',
+      purpose: 'reference',
+      intent: 'translate',
+      instruction: '',
+      draft: 'Hello',
+      context: '',
+      language: 'zh-Hans',
+      tone: 'auto',
+      length: 'auto',
+    });
+    const m = setup();
+    m.controller.update({...base, active: false});
+    expect(m.calls).toHaveLength(0);
+    expect(m.state()).toEqual({status: 'idle', text: ''});
+    m.controller.update(base);
+    expect(m.calls).toHaveLength(1);
+    expect(m.calls[0].options).toEqual({purpose: 'reference'});
+    m.finish(0, '已按需翻译');
+    expect(m.state()).toEqual({status: 'success', text: '已按需翻译'});
+    m.controller.update({...base, active: false});
+    expect(m.state()).toEqual({status: 'idle', text: ''});
+    m.controller.update(base);
+    expect(m.calls).toHaveLength(1);
+    expect(m.state()).toEqual({status: 'success', text: '已按需翻译'});
+  });
+  it('私有模型配置变化导致取消后只自动重试一次，重复变化保留手动恢复', async () => {
+    const m=setup();m.controller.update(base);
+    const changed={success:false,error:'已停止生成',cancelled:true,reason:'configuration-changed'} as WritingResponse;
+    m.calls[0].handlers.result(changed);await new Promise(resolve=>setTimeout(resolve,0));expect(m.calls).toHaveLength(2);
+    m.calls[1].handlers.result(changed);await new Promise(resolve=>setTimeout(resolve,0));expect(m.calls).toHaveLength(2);expect(m.state().status).toBe('error');
+    m.controller.retry();expect(m.calls).toHaveLength(3);m.finish(2,'新对照');expect(m.state().text).toBe('新对照');
+  });
+  it('自动恢复前若页面切换或被关闭，迟到回执不再发送请求', async () => {
+    const changed={success:false,error:'已停止生成',cancelled:true,reason:'configuration-changed'} as WritingResponse;
+    for (const change of [{active:false},{session:2},{source:'new reply'},{language:'es'}]) {
+      const m=setup();m.controller.update(base);m.calls[0].handlers.result(changed);
+      m.controller.update({...base,...change});const count=m.calls.length;await new Promise(resolve=>setTimeout(resolve,0));expect(m.calls).toHaveLength(count);
+      m.controller.dispose();
+    }
+    const m=setup();m.controller.update(base);m.calls[0].handlers.result(changed);m.controller.dispose();await new Promise(resolve=>setTimeout(resolve,0));expect(m.calls).toHaveLength(1);
+  });
+  it('手动重试取代排队中的自动恢复，普通断连不会自动重试', async () => {
+    const m=setup();m.controller.update(base);
+    m.calls[0].handlers.result({success:false,error:'已停止生成',cancelled:true,reason:'configuration-changed'});
+    m.controller.retry();await new Promise(resolve=>setTimeout(resolve,0));expect(m.calls).toHaveLength(2);
+    m.calls[1].handlers.result({success:false,error:'连接中断'});await new Promise(resolve=>setTimeout(resolve,0));
+    expect(m.calls).toHaveLength(2);expect(m.state().status).toBe('error');
+  });
+  it('调用方不能确认当前页面归属时不自动恢复', async () => {
+    let handlers!: {progress(value:WritingProgress):void;result(value:WritingResponse):void};
+    const stream=vi.fn((_source,_language,next)=>{handlers=next;return ()=>{};});
+    const controller=createWritingReference({stream,changed:()=>{},canRecover:()=>false});controller.update(base);
+    handlers.result({success:false,error:'已停止生成',cancelled:true,reason:'configuration-changed'});
+    await new Promise(resolve=>setTimeout(resolve,0));expect(stream).toHaveBeenCalledOnce();controller.dispose();
+  });
   it('streams a frozen reply into a separate state, deduplicates and caches complete translations', () => {
     const m = setup(); const snapshot = {...base}; m.controller.update(snapshot); snapshot.source = 'changed externally';
     expect(m.calls[0]).toMatchObject({source: base.source, language: 'zh-Hans'}); expect(m.state()).toEqual({status: 'loading', text: ''});

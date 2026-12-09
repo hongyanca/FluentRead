@@ -145,4 +145,94 @@ describe('配置 AES-GCM 加密', () => {
             if (descriptor) Object.defineProperty(globalThis, 'crypto', descriptor);
         }
     });
+
+    it('按密钥材料与密文内容缓存派生密钥与解密结果，并支持上限淘汰与失败清理', async () => {
+        let decryptCalls = 0;
+        let failFirstDigest = true;
+        const runtime = {
+            crypto: {
+                getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+                subtle: {
+                    digest: async (algo: AlgorithmIdentifier, data: BufferSource) => {
+                        if (failFirstDigest) {
+                            failFirstDigest = false;
+                            throw new Error('transient digest failure');
+                        }
+                        return globalThis.crypto.subtle.digest(algo, data);
+                    },
+                    importKey: globalThis.crypto.subtle.importKey.bind(globalThis.crypto.subtle),
+                    encrypt: globalThis.crypto.subtle.encrypt.bind(globalThis.crypto.subtle),
+                    decrypt: async (algo: AlgorithmIdentifier, key: CryptoKey, data: BufferSource) => {
+                        decryptCalls += 1;
+                        return globalThis.crypto.subtle.decrypt(algo, key, data);
+                    },
+                },
+            },
+            encoder: new TextEncoder(),
+            decoder: new TextDecoder(),
+        } as unknown as Parameters<typeof encryptConfigValue>[1];
+
+        // 首次派生失败应自动驱逐缓存，后续使用同一密钥材料能够恢复成功。
+        await expect(encryptConfigValue(undefined)).rejects.toThrow('可序列化 JSON');
+        await expect(encryptConfigValue({ok: true}, runtime, 'recover-key')).rejects.toThrow('transient digest failure');
+        const encrypted = await encryptConfigValue({nested: {flag: true}}, runtime, 'recover-key');
+        const first = await decryptConfigValue(encrypted, runtime, 'recover-key') as {nested: {flag: boolean}};
+        first.nested.flag = false;
+        const second = await decryptConfigValue(encrypted, runtime, 'recover-key') as {nested: {flag: boolean}};
+        expect(second).toEqual({nested: {flag: true}});
+        expect(decryptCalls).toBe(1);
+
+        // 超过明文缓存上限与派生密钥缓存上限时按 FIFO 淘汰且保持正确解密。
+        for (let i = 0; i < 18; i += 1) {
+            const payload = await encryptConfigValue({index: i}, runtime, `key-${i}`);
+            await expect(decryptConfigValue(payload, runtime, `key-${i}`)).resolves.toEqual({index: i});
+        }
+    });
+
+    it('陈旧失败的密钥派生 Promise 不会误删后来同键的新有效缓存条目', async () => {
+        let rejectSlow!: (error: Error) => void;
+        let slowStarted = false;
+        let raceKeyDigestCalls = 0;
+        const raceRuntime = {
+            crypto: {
+                getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+                subtle: {
+                    digest: async (algo: AlgorithmIdentifier, data: BufferSource) => {
+                        const text = new TextDecoder().decode(data as ArrayBufferView);
+                        if (text === 'race-key') {
+                            raceKeyDigestCalls += 1;
+                            if (!slowStarted) {
+                                slowStarted = true;
+                                return new Promise<ArrayBuffer>((_resolve, reject) => {
+                                    rejectSlow = reject;
+                                });
+                            }
+                        }
+                        return globalThis.crypto.subtle.digest(algo, data);
+                    },
+                    importKey: globalThis.crypto.subtle.importKey.bind(globalThis.crypto.subtle),
+                    encrypt: globalThis.crypto.subtle.encrypt.bind(globalThis.crypto.subtle),
+                    decrypt: globalThis.crypto.subtle.decrypt.bind(globalThis.crypto.subtle),
+                },
+            },
+            encoder: new TextEncoder(),
+            decoder: new TextDecoder(),
+        } as unknown as Parameters<typeof encryptConfigValue>[1];
+
+        const slowFailure = encryptConfigValue({step: 'stale'}, raceRuntime, 'race-key');
+        // 写入 16 个不同密钥淘汰仍在途的旧条目，使同键新请求建立独立的新缓存项。
+        for (let i = 0; i < 16; i += 1) {
+            await encryptConfigValue({pad: i}, raceRuntime, `pad-key-${i}`);
+        }
+        const freshPayload = await encryptConfigValue({step: 'fresh'}, raceRuntime, 'race-key');
+        expect(raceKeyDigestCalls).toBe(2);
+
+        rejectSlow(new Error('stale digest rejected'));
+        await expect(slowFailure).rejects.toThrow('stale digest rejected');
+
+        // 旧 Promise 拒绝后不得删除 fresh 缓存；再次使用同键应直接命中缓存（digest 次数保持为 2）。
+        await expect(encryptConfigValue({step: 'reuse'}, raceRuntime, 'race-key')).resolves.toBeTruthy();
+        expect(raceKeyDigestCalls).toBe(2);
+        await expect(decryptConfigValue(freshPayload, raceRuntime, 'race-key')).resolves.toEqual({step: 'fresh'});
+    });
 });

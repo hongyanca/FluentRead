@@ -1,82 +1,51 @@
-# Use a script manager
+# Userscript
 
-If you use Tampermonkey, Violentmonkey, Via, or Safari Userscripts, you can install the FluentRead userscript for core webpage translation. Support depends on your browser and script manager version.
+Run FluentRead's core bilingual webpage and selection translation via Tampermonkey, Violentmonkey, Via, or Safari Userscripts.
 
-<GuideVisual kind="userscript" en />
+Refresh any regular webpage after installation and tap the floating ball to start.
 
-## Install
+## Quick install
 
-Open the [FluentRead Greasy Fork page](https://greasyfork.org/en/scripts/482986), follow your script manager’s installation prompts, then open a regular webpage. Confirm that the script is enabled.
+1. Install and enable a compatible userscript manager such as Tampermonkey, Violentmonkey, ScriptCat, or Safari Userscripts.
+2. Open the stable direct-install link **[Install latest Userscript (`fluent-read.user.js`)](https://github.com/FluentRead/FluentRead/releases/latest/download/fluent-read.user.js)**, or pick a versioned `fluent-read-*-userscript.user.js` file from the [latest GitHub Releases](https://github.com/FluentRead/FluentRead/releases/latest). The script declares `@updateURL` (pointing to lightweight `fluent-read.meta.js`) and `@downloadURL` so your manager checks and applies updates automatically.
+3. Keep only **one** FluentRead script enabled. Refresh any regular HTTP(S) page and click the floating ball to translate, open the Quick Panel, or open the full Settings Center.
 
-The Greasy Fork release may lag behind the GitHub source. Check the version on the installation page and in script settings when reporting a problem. Runtime checks cover Chrome with Violentmonkey and Via 7.3.3 in an Android emulator; Safari Userscripts and Via on a physical device still need testing.
+::: tip Chromium user-script permission
+Tampermonkey on Chromium browsers (including Android Edge) may require turning on "Allow User Scripts"—see [Tampermonkey FAQ Q209](https://www.tampermonkey.net/faq.php?q=Q209).
+:::
 
-### Build the standalone script from source
+## Via browser {#via-setup-and-troubleshooting}
 
-To try fixes that have not reached Greasy Fork, install the repository dependencies, run `pnpm test:userscript:standalone`, and import `.output/userscript-standalone/fluent-read.user.js` through your manager's file installation option. **Use this standalone build with Via**: in the Via 7.3.3 emulator test, the slim build's `@require` libraries did not load, so the floating button never started. The standalone build includes Vue, the UI libraries, and the gzip fallback needed by older browsers. It needs no `@require` downloads at installation; translation services and first use of other UI languages still need a network connection. Install either the standalone or slim build to avoid running both.
+1. Download the `.user.js` release asset from GitHub Releases or build the unified standalone script locally (`pnpm test:userscript`), which bundles all dependencies, the Quick Panel, and the full Settings Center into `.output/userscript/fluent-read.user.js`.
+2. In Via, open **Settings → Scripts → + → Import script**, select `.output/userscript/fluent-read.user.js`, enable it, and disable any older copies.
+3. Open a regular HTTP(S) webpage. If the floating ball does not appear, check the script switch, URL scheme, and installed version.
 
-`pnpm test:userscript` also produces a smaller `.output/userscript/fluent-read.user.js`. Its pinned `@require` dependencies must download during installation. Violentmonkey has sometimes run that build before its dependencies were ready when installed from a file; the standalone build passed an immediate first-page test in an isolated real manager. Neither build is the version currently published on Greasy Fork.
+## Safari Userscripts {#safari-userscripts-setup-and-troubleshooting}
 
-The repository also has a slim build intended for Greasy Fork's source rules. Run `pnpm build:userscript:greasyfork` to produce `.output/userscript-greasyfork/fluent-read.user.js`. Its readable source keeps the translation logic, while third-party libraries, UI text, site rules, and CSS load through `@require` URLs pinned to one Git commit. Installation requires network access, and this build uses the compact settings panel. The source is below Greasy Fork's 2 MB limit; acceptance still requires an actual submission review, and building it does not update the listing. To refresh the resources, run `node scripts/build-userscript-greasyfork.mjs --prepare-resources`, commit the two generated files, then run the normal build to pin both URLs to that commit.
+1. Install **Userscripts** from the App Store, enable it in system Safari Extensions settings, and grant website permissions.
+2. Place the `.user.js` file from GitHub Releases or your local build into the Userscripts folder and refresh the file list from the extension popup.
+3. Confirm **Enable Injection** is on, refresh your page, and open FluentRead settings from the floating ball (Safari Userscripts does not expose script menu commands).
+4. Grant both webpage-access and translation-provider host permissions when prompted. See [Userscripts docs](https://github.com/quoid/userscripts/tree/release/4.x.x).
 
-The repository’s **standalone build** opens the same full Options center used by the browser extension. Use the floating button or the script manager menu. Desktop managers with a dedicated active-tab API open it in a new tab at the current site’s URL; Android (including Via) and managers without that API open an isolated overlay on the current page without changing the site’s URL. Language, service, and appearance preferences are kept in the script manager’s private storage. Image translation, area translation, video subtitles, writing assistance, translation statistics, and model usage sections show an unavailable message in the userscript. The right-click menu and extension popup layout controls show an explanation too, so they cannot save settings that have no effect. The **slim build** keeps its compact settings panel. Check the installed version before expecting these changes from the Greasy Fork listing.
+## Scope & storage
 
-The standalone build exceeds [Greasy Fork’s direct publication size and code rules](https://greasyfork.org/en/help/code-rules). For now, install a locally built file through your script manager; a successful repository build does not mean it has been published on Greasy Fork.
+- **Included:** Bilingual webpage translation and restore, selection and hover translation, plus input translation, paragraph copy, and online read-aloud where supported, with free, cloud, AI, or custom providers.
+- **Not included:** Image/manga OCR, area translation, built-in browser translation, video captions, document reader, writing assistant, statistics/AI usage, and extension context-menu/popup layout controls.
+- **Storage & locales:** Settings stay in your script manager's private storage. Chinese and English UI ship inside the script; JA/KO/FR/RU/ES fetch once from jsDelivr or GitHub and cache locally with no page text or keys sent.
 
-<details class="guide-details">
-<summary>Via setup and troubleshooting</summary>
+## Build from source
 
-## Via setup and troubleshooting
+Install dependencies in the repository root and run the unified standalone build:
 
-Build the standalone script above, then in Via go to Settings → Scripts → + → Import script and select the generated `.user.js` file. Confirm that it is enabled and reopen a regular HTTP(S) page. **Disable any Greasy Fork or slim copy** to avoid duplicate injection. If the floating button is still missing, report the Via, Android, and script versions and the affected URL.
+| Command | Output file | Notes |
+| --- | --- | --- |
+| `pnpm test:userscript` | `.output/userscript/fluent-read.user.js` & `.output/userscript/fluent-read.meta.js` | **Unified standalone build (all managers):** zero external `@require` dependencies, with Quick Panel, full Settings Center, and lightweight auto-update metadata |
 
-In an isolated Android 13 emulator running Via 7.3.3, the imported standalone build translated English paragraphs after tapping the floating button, restored the originals, and translated them again. The selected settings theme also survived a refresh. This used a controlled test page and translation response; it is not a physical-device test or proof that public translation services will keep working.
-
-</details>
-
-<details class="guide-details">
-<summary>Safari Userscripts setup and troubleshooting</summary>
-
-## Safari Userscripts setup and troubleshooting
-
-1. Install Userscripts from the App Store and enable its Safari extension. On iPhone/iPad, go to Settings → Safari → Extensions → Userscripts, allow access to all websites, and choose Always Allow in Safari. On macOS, grant the extension access to the sites you visit.
-2. Confirm the scripts directory in the Userscripts app. Recent iPhone/iPad versions normally create a default directory, and macOS can use its default directory too. For the Greasy Fork release, open the installation page above in Safari and use the Userscripts toolbar prompt to save and enable it. To try the standalone build from source, put its `.user.js` file in that scripts directory, then open the Userscripts popup to refresh the file list. Stay online during installation of the slim build while the manager downloads its `@require` UI libraries.
-3. In the Userscripts popup, confirm Enable Injection is on and FluentRead is matched and enabled for the current site. Reload a regular HTTP(S) page. Open FluentRead settings from its page floating button; Safari Userscripts does not provide script menu commands.
-4. If you added or edited the script directly in its directory, open the Userscripts popup at least once to refresh its file list. If the floating button is still missing, check the script version, site permission, URL match, and whether the required libraries downloaded. Include Safari, system, and Userscripts versions and the affected URL in a report.
-
-These steps follow the [official Userscripts installation and metadata documentation](https://github.com/quoid/userscripts/tree/release/4.x.x). Runtime behavior on Safari still needs device verification.
-
-</details>
-
-<details class="guide-details">
-<summary>What it can do</summary>
-
-## What it can do
-
-Translate pages and restore originals; translate selected or hovered text; use supported gestures, input translation, copying, and read-aloud; choose free, cloud, AI, or custom services. Preferences are saved in the script’s own settings; the repository’s standalone build has the full Options center.
-
-For the slim build, the script manager downloads fixed versions of UI libraries from jsDelivr at installation; the standalone build includes them. Chinese and English UI text ships with both. On first use, Japanese, Korean, French, Russian, and Spanish UI text is downloaded from jsDelivr or GitHub and cached in the script manager’s private storage. These resource requests contain no page text or API keys. If you are offline before a language is cached, the UI temporarily falls back to Chinese.
-
-</details>
-
-<details class="guide-details">
-<summary>How it differs from the extension</summary>
-
-## How it differs from the extension
-
-The script manager and webpage permissions limit available features. Image recognition, area capture, Chrome’s built-in translation, background features, and video subtitles may not be available. Behavior can vary between script managers.
-
-</details>
-
-<details class="guide-details">
-<summary>Data</summary>
-
-## Data
-
-Configuration stays in the script manager’s private storage. Translation text goes to the service you select. UI libraries and language files come from jsDelivr or GitHub as described above. Keep credentials out of shared screenshots and public feedback; see [Data & privacy](/en/guide/privacy).
-
-</details>
-
-## Related guides
-
-- [All guides](/en/docs/)
-- [Troubleshooting](/en/guide/faq)
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/mobile-safari">Mobile & Safari →</a>
+    <a href="/en/config/translation-engines">Translation services →</a>
+    <a href="/en/guide/privacy">Privacy policy →</a>
+  </div>
+</div>

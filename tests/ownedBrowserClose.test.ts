@@ -96,14 +96,22 @@ function browserPort(pid: unknown, close: () => unknown = async () => {}) {
     const cdp = {send: vi.fn(async (_method: string): Promise<any> => ({processInfo: [
         {type: 'renderer', id: process.pid}, {type: 'browser', id: pid},
     ]})), detach: vi.fn(async () => {})};
-    const browser = {newBrowserCDPSession: vi.fn(async (): Promise<any> => cdp)};
+    let announceDetach!: () => void;
+    const detachedStarted = new Promise<void>(resolve => {announceDetach = resolve;});
+    const cdpPort = {send: cdp.send, detach(...args: unknown[]) {
+        // 只观察外部端口调用开始；原 mock 的拒绝、挂起与 this 都按原样转发。
+        announceDetach();
+        return Reflect.apply(cdp.detach, cdp, args);
+    }};
+    const browser = {newBrowserCDPSession: vi.fn(async (): Promise<any> => cdpPort)};
     const session = {context: {browser: vi.fn((): any => browser)}, close: vi.fn(close), marker: 'original session'};
-    return {session, browser, cdp, nativeClose: session.close};
+    return {session, browser, cdp, nativeClose: session.close, detachedStarted};
 }
 
 async function captured(port: ReturnType<typeof browserPort>) {
     // Observe only the external CDP detach, not private guard state.
-    await vi.waitFor(() => expect(port.cdp.detach).toHaveBeenCalledTimes(1));
+    await port.detachedStarted;
+    expect(port.cdp.detach).toHaveBeenCalledTimes(1);
 }
 
 async function rejected(closing: unknown): Promise<any> {
@@ -150,10 +158,13 @@ afterEach(async () => {
 });
 
 describe('guardBrowserClose public API: actual owned process receipts', () => {
-    it.each(['/private/tmp', '/tmp'] as const)('accepts the exact literal %s owned profile and observes real process exit', async temporaryRoot => {
-        // Main executes on macOS, where both standard roots exist. Deliberately
-        // keep the launch spelling (including /tmp alias) rather than realpath
-        // normalizing it: ownership must match the actual argv spelling.
+    const literalTemporaryRoots = [...new Set([
+        tmpdir(), '/tmp', ...(process.platform === 'darwin' ? ['/private/tmp'] : []),
+    ])].filter(root => existsSync(root));
+    it.each(literalTemporaryRoots)('accepts the exact literal %s owned profile and observes real process exit', async temporaryRoot => {
+        // 验证当前平台实际存在的原生临时目录；macOS 同时保留 /tmp 与 /private/tmp。
+        // 保留启动参数的字面路径，不能用 realpath 掩盖进程 argv 的所有权差异。
+
         const directory = mkdtempSync(join(temporaryRoot, 'fluentread-owned-close-'));
         roots.push(directory);
         const owner = await actor(directory), port = browserPort(owner.pid, () => nativeExit(owner));
@@ -668,6 +679,76 @@ describe('guardBrowserClose public API: bounded operations and platform start id
         expect(existsSync(owner.profile)).toBe(true);
     });
 
+    it('confirms Linux exit when the owned actor disappears between ps and its kernel stat read', async () => {
+        const owner = await actor(), port = browserPort(owner.pid);
+        Object.defineProperty(process, 'platform', {configurable: true, value: 'linux'});
+        const originalRead = fsPort.readFileSync;
+        let statReads = 0;
+        vi.spyOn(fsPort, 'readFileSync').mockImplementation((file: string, ...args: any[]) => {
+            if (file !== `/proc/${owner.pid}/stat`) return originalRead(file, ...args);
+            if (++statReads === 1) return `${owner.pid} (owned actor) S ${Array(18).fill('0').join(' ')} 123456 0\n`;
+            throw Object.assign(Error('actor was reaped before reading its kernel stat'), {code: 'ENOENT'});
+        });
+        guardBrowserClose(port.session, owner.profile);
+        await captured(port);
+        const originalExec = cp.execFile;
+        let observations = 0;
+        vi.spyOn(cp, 'execFile').mockImplementation((file: string, args: string[], options: any, callback: Function) => {
+            if (file !== '/bin/ps' || !args.includes(String(owner.pid))) return originalExec(file, args, options, callback);
+            observations++;
+            if (observations !== 1) return originalExec(file, args, options, callback);
+            // ps really observed this actor. Hold only delivery of that result
+            // until the exact ChildProcess exits, reproducing the Linux race.
+            return originalExec(file, args, options, (error: Error | null, stdout: string, stderr: string) => {
+                if (error) return callback(error, stdout, stderr);
+                void nativeExit(owner).then(() => callback(null, stdout, stderr));
+            });
+        });
+        const kill = vi.spyOn(process, 'kill');
+        await port.session.close();
+        expect(observations).toBe(2);
+        expect(statReads).toBe(2);
+        expect(kill).not.toHaveBeenCalled();
+        expect(port.nativeClose).toHaveBeenCalledOnce();
+        expect(await owner.exited).toEqual({code: 0, signal: null});
+        expect(existsSync(owner.profile)).toBe(true);
+    });
+
+    it.each(['live', 'reused-pid', 'empty-success', 'ps-permission', 'stat-permission'] as const)(
+        'does not turn a Linux kernel stat failure into a gone receipt for %s evidence', async mode => {
+            const owner = await actor(), port = browserPort(owner.pid);
+            Object.defineProperty(process, 'platform', {configurable: true, value: 'linux'});
+            const originalRead = fsPort.readFileSync;
+            const statError = Object.assign(Error('kernel stat is unavailable'), {code: mode === 'stat-permission' ? 'EACCES' : 'ENOENT'});
+            let statReads = 0;
+            vi.spyOn(fsPort, 'readFileSync').mockImplementation((file: string, ...args: any[]) => {
+                if (file !== `/proc/${owner.pid}/stat`) return originalRead(file, ...args);
+                if (++statReads === 1) return `${owner.pid} (owned actor) S ${Array(18).fill('0').join(' ')} 123456 0\n`;
+                throw statError;
+            });
+            guardBrowserClose(port.session, owner.profile);
+            await captured(port);
+            const row = await psRow(owner.pid);
+            const psError = Object.assign(Error('ps denied observation'), {code: 'EACCES'});
+            let observations = 0;
+            psFault(owner.pid, callback => {
+                observations++;
+                if (observations === 1 || mode === 'live' || mode === 'stat-permission') callback(null, row, '');
+                else if (mode === 'reused-pid') callback(null, row.replace('--user-data-dir=', '--foreign-profile='), '');
+                else if (mode === 'empty-success') callback(null, '', '');
+                else callback(psError, '', '');
+            });
+            const kill = vi.spyOn(process, 'kill');
+            expect(await rejected(port.session.close())).toBe(mode === 'ps-permission' ? psError : statError);
+            expect(observations).toBe(mode === 'stat-permission' ? 1 : 2);
+            expect(statReads).toBe(2);
+            expect(kill).not.toHaveBeenCalled();
+            expect(owner.child.exitCode).toBeNull();
+            expect(events(owner).map(event => event.kind)).toEqual(['ready']);
+            expect(existsSync(owner.profile)).toBe(true);
+        },
+    );
+
     it.each(['unsupported', 'linux-invalid-stat', 'linux-wrong-stat-pid', 'linux-bad-ticks', 'linux-ticks-changed', 'darwin'] as const)('uses the %s process identity port conservatively', async mode => {
         const owner = await actor();
         const port = browserPort(owner.pid, mode === 'darwin' ? () => nativeExit(owner) : async () => {});
@@ -703,12 +784,12 @@ describe('guardBrowserClose public API: bounded operations and platform start id
 
 
 describe('guardBrowserClose transport-only native boundary', () => {
-    it('routes background close and signals through the guard without invoking the old OS fallback', async () => {
+    it.each(['macos-background-cdp', 'macos-foreground-cdp'])('routes %s close and signals through the guard without invoking the old OS fallback', async launchMode => {
         const owner = await actor();
         const port = browserPort(owner.pid, () => {throw Error('unsafe old native fallback reached');});
         const connectionClose = vi.fn(() => nativeExit(owner));
         const route = vi.fn();
-        const session = Object.assign(port.session, {launchMode: 'macos-background-cdp',
+        const session = Object.assign(port.session, {launchMode,
             closeBrowserConnection: connectionClose, useGuardedClose: route});
         guardBrowserClose(session, owner.profile);
         expect(route).toHaveBeenCalledWith(session.close);
@@ -722,10 +803,10 @@ describe('guardBrowserClose transport-only native boundary', () => {
         expect(existsSync(owner.profile)).toBe(true);
     });
 
-    it('rejects a legacy background close receipt and never calls its unsafe fallback', async () => {
+    it.each(['macos-background-cdp', 'macos-foreground-cdp'])('rejects a legacy %s close receipt and never calls its unsafe fallback', async launchMode => {
         const owner = await actor();
         const port = browserPort(owner.pid, () => {throw Error('unsafe old fallback reached');});
-        const session = Object.assign(port.session, {launchMode: 'macos-background-cdp'});
+        const session = Object.assign(port.session, {launchMode});
         guardBrowserClose(session, owner.profile);
         expect(await rejected(session.close())).toMatchObject({code: 'HELPER_UNSUPPORTED'});
         expect(port.nativeClose).not.toHaveBeenCalled();
@@ -734,12 +815,12 @@ describe('guardBrowserClose transport-only native boundary', () => {
         expect(existsSync(owner.profile)).toBe(true);
     });
 
-    it('closes only the transport when CDP points at a foreign profile, without calling either OS fallback or process signal', async () => {
+    it.each(['macos-background-cdp', 'macos-foreground-cdp'])('closes only %s transport for a foreign profile, without calling either OS fallback or process signal', async launchMode => {
         const foreign = await actor();
         const ownedProfile = profile();
         const port = browserPort(foreign.pid, () => {throw Error('unsafe fallback reached');});
         const transport = vi.fn(async () => {});
-        const session = Object.assign(port.session, {launchMode: 'macos-background-cdp',
+        const session = Object.assign(port.session, {launchMode,
             closeBrowserConnection: transport, useGuardedClose: vi.fn()});
         const kill = vi.spyOn(process, 'kill');
         guardBrowserClose(session, ownedProfile);
@@ -767,12 +848,12 @@ describe('guardBrowserClose transport-only native boundary', () => {
         expect(await owner.exited).toEqual({code: 0, signal: null});
     });
 
-    it('preserves signal-routing failures as rejected receipts while still closing the known owned process', async () => {
+    it.each(['macos-background-cdp', 'macos-foreground-cdp'])('preserves %s signal-routing failures while still closing the known owned process', async launchMode => {
         const owner = await actor();
         const port = browserPort(owner.pid, () => {throw Error('unsafe fallback reached');});
         const failure = new Error('signal routing refused');
         const transport = vi.fn(() => nativeExit(owner));
-        const session = Object.assign(port.session, {launchMode: 'macos-background-cdp',
+        const session = Object.assign(port.session, {launchMode,
             closeBrowserConnection: transport, useGuardedClose() {throw failure;}});
         guardBrowserClose(session, owner.profile);
         expect(await rejected(session.close())).toBe(failure);
@@ -781,6 +862,44 @@ describe('guardBrowserClose transport-only native boundary', () => {
         expect(await owner.exited).toEqual({code: 0, signal: null});
         expect(existsSync(owner.profile)).toBe(true);
     });
+
+    it('retains an unknown foreground transport rejection after exact owned termination', async () => {
+        const owner = await actor();
+        const port = browserPort(owner.pid, () => {throw Error('persistent native close must not be reached');});
+        const failure = Object.assign(Error('unknown CDP transport failure'), {code: 'CONTROLLED_TRANSPORT_FAILURE'});
+        const connectionClose = vi.fn(async () => {throw failure;});
+        const session = Object.assign(port.session, {launchMode: 'macos-foreground-cdp',
+            closeBrowserConnection: connectionClose, useGuardedClose: vi.fn()});
+        guardBrowserClose(session, owner.profile);
+        const closing = session.close();
+        expect(session.close()).toBe(closing);
+        expect(await rejected(closing)).toBe(failure);
+        expect(await owner.exited).toEqual({code: 0, signal: null});
+        expect(connectionClose).toHaveBeenCalledOnce();
+        expect(port.nativeClose).not.toHaveBeenCalled();
+        expect(events(owner)).toEqual(expect.arrayContaining([expect.objectContaining({kind: 'TERM'})]));
+        expect(existsSync(owner.profile)).toBe(true);
+    });
+
+    it('foreground transport pending keeps the original 5000 ms failure after cleanup and late fulfillment', async () => {
+        const owner = await actor();
+        const port = browserPort(owner.pid, () => {throw Error('persistent native close must not be reached');});
+        let completeTransport!: () => void;
+        const connectionClose = vi.fn(() => new Promise<void>(resolve => {completeTransport = resolve;}));
+        const session = Object.assign(port.session, {launchMode: 'macos-foreground-cdp',
+            closeBrowserConnection: connectionClose, useGuardedClose: vi.fn()});
+        guardBrowserClose(session, owner.profile);
+        const closing = session.close();
+        const failure = await rejected(closing);
+        expect(failure).toMatchObject({code: 'NATIVE_CLOSE_TIMEOUT'});
+        expect(await owner.exited).toEqual({code: 0, signal: null});
+        completeTransport();
+        expect(session.close()).toBe(closing);
+        expect(await rejected(session.close())).toBe(failure);
+        expect(connectionClose).toHaveBeenCalledOnce();
+        expect(port.nativeClose).not.toHaveBeenCalled();
+        expect(existsSync(owner.profile)).toBe(true);
+    }, 10000);
 });
 
 

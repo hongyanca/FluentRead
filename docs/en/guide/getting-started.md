@@ -1,77 +1,63 @@
 # Quick start
 
-Learn how to install FluentRead and use its basic translation features.
+Install FluentRead and start reading foreign webpages side by side in 3 minutes. Use the **toolbar popup** for the current tab, and **Settings** for global providers and rules.
 
-## Install
+## Install extension {#install}
 
-Install FluentRead from your browser’s official extension store.
+Choose your browser to install from the official store:
 
 <BrowserInstall en />
 
-If the Chrome Web Store does not open, download the latest stable package from the [official GitHub release page](https://github.com/FluentRead/FluentRead/releases/latest) and follow the [offline installation instructions](/en/guide/offline-install). You can also try [CRXSOso](https://www.crxsoso.com/webstore/detail/djnlaiohfaaifbibleebjggkghlmcpcj), a third-party distribution website whose version may differ from the official store.
+- **Store unreachable?** Follow [Offline install](/en/guide/offline-install) to load the official ZIP package.
+- **Mobile or other apps?** See [Mobile & Safari](/en/guide/mobile-safari), [Userscript](/en/guide/userscript), [Thunderbird](/en/guide/thunderbird), or [Zotero](/en/guide/zotero).
 
-The walkthrough below uses Chrome. Click **Add to Chrome**, review the requested permissions, then choose **Add extension**.
+::: tip Refresh existing tabs
+Reload pages opened before installing so the extension can attach. Browser internal pages (`chrome://`) and extension stores cannot be translated.
+:::
 
-<GuideVisual kind="install" en />
+## Pin the icon
 
-<details class="guide-details">
-<summary>Mobile, userscripts & Thunderbird</summary>
+Click the puzzle-shaped **Extensions** icon beside your address bar, find **FluentRead**, and pin it to the toolbar:
 
-On **Edge for Android** versions that support extensions, find FluentRead through the extension menu. After installation, open FluentRead from the extensions list and translate the page. Use the menu or floating ball on mobile. Check your browser for extension availability on iPhone and iPad.
+<LiveDemo kind="pin-toolbar" en />
 
-Other installation options: [Userscript](/en/guide/userscript) · [Thunderbird email translation](/en/guide/thunderbird).
+## Translate first page
 
-</details>
+1. Open any foreign webpage and click **FluentRead** in your toolbar. The top bar also opens **Sidebar translation**, **Sponsor**, and **Settings**.
+2. Confirm your **target language**. Keep source language on **Auto-detect**—the default **Free translation combo** includes 22 free providers out of the box.
+3. Click **Translate**, or press <kbd>Alt</kbd> + <kbd>T</kbd> (<kbd>Option</kbd> + <kbd>T</kbd> on Mac). Press again anytime to restore the original text.
 
-## Pin the extension
+<LiveDemo kind="popup-live" en />
 
-Keep FluentRead in your toolbar so you can open it easily.
+The popup also puts everyday controls within reach:
 
-In Chrome:
+- **Section & site pills**: Click **Section** to translate one block only, or toggle **Always translate this website** / **Disable extension on this website**.
+- **Display toggles**: Switch between **Bilingual** and **Translation only** from the card footer, or click **Aa** for a cleaner reading font.
+- **Quick cards**: Toggle **Hover translation** (<kbd>Control</kbd>), **Selection translation** (off by default), **Image translation** (with <kbd>Shift</kbd> + <kbd>Z</kbd> area crop), and **Document translation**.
 
-1. Click the puzzle-shaped **Extensions** icon beside the address bar.
-2. Find **FluentRead** and click its pin icon.
-3. Click the FluentRead icon that now appears in the toolbar to open its menu.
+Translations appear below each paragraph as you scroll while preserving the original layout:
 
-Other browsers may use different toolbar menu names. Refresh any webpages that were open before you installed the extension.
+<LiveDemo kind="webpage-live" en />
 
-<GuideVisual kind="pin" en />
+::: info Interface vs. target language
+**Interface language** controls menus and settings; **target language** sets the language webpages are translated into.
+:::
 
-## Translate a webpage
-
-1. Open an article in another language, such as a news story or blog post. Browser settings and extension stores cannot be translated.
-2. Click FluentRead in the toolbar. On first use, choose **Set interface language**, select your language, and click **Confirm**.
-3. Check the target language in the main menu. You can keep the source on **Automatic detection** and use the default **Free translation service**.
-4. Click **Translate this page**. Translations appear below the original paragraphs. Scroll down to keep reading.
-
-The free translation service works without configuration. Your interface language controls the buttons and settings labels; your target language controls the translated content. Choose them separately.
-
-<GuideVisual kind="first-translation" en />
-
-To return to the original, open FluentRead and choose **Restore this page**. Restore first if you want to translate again with another language or provider.
-
-## Translate selected text
-
-Open the **Selection translation** card in the extension menu and enable its switch. Select a word or sentence. Click the FluentRead icon beside your selection to see the translation.
-
-<GuideVisual kind="selection" en />
-
-See [Selection translation](/en/guide/deepseek-harness) for dictionary lookup, read-aloud controls, and sentence explanations.
-
-## Translate a paragraph
-
-Open the **Hover translation** card and check that the default hover shortcut is enabled. Move your pointer over a paragraph and press **Control**. Its translation appears underneath. Press **Control** again to restore the original paragraph.
-
-<GuideVisual kind="hover" en />
-
-You can change the shortcut and trigger behavior. See [Hover translation](/en/guide/hover-translation).
+<span id="translate-selected-text"></span>
+<span id="translate-a-paragraph"></span>
+<span id="troubleshooting"></span>
 
 ## Troubleshooting
 
-If translation does not start, make sure the extension is enabled and refresh a normal webpage. If the free service is busy, try again later or [switch providers](/en/config/translation-engines). See [Troubleshooting](/en/guide/faq) for other issues.
+- **Nothing happens on click**: Refresh a regular `http(s)://` webpage. Internal browser pages and web stores block extensions.
+- **Provider busy or timed out**: Retry in a moment, or switch engines under [Providers & models](/en/config/translation-engines).
+- **Changes did not apply**: Click **Restore** first, then click **Translate** again.
 
-## Related guides
-
-- [Webpage translation](/en/guide/webpage-translation)
-- [Appearance & reading aids](/en/config/appearance)
-- [Translation providers](/en/config/translation-engines)
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/webpage-translation">Page &amp; section translation →</a>
+    <a href="/en/guide/deepseek-harness">Selection translation →</a>
+    <a href="/en/config/">Settings overview →</a>
+  </div>
+</div>

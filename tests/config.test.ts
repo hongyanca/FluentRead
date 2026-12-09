@@ -3,17 +3,179 @@ import { reactive } from 'vue';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import * as ts from 'typescript';
-import { Config, normalizeConfig } from '@/src/core/config/model';
+import {Config, normalizeConfig} from '@/src/core/config/model';
+import {configPatchValuesEqual, createConfigPatch} from '@/src/core/config/mutations';
+import {defaultOption, defaultModelIds, LEGACY_DEFAULT_USER_ROLES, options} from '@/src/core/config/catalog';
+import {GLOSSARY_LIMITS} from '@/src/core/glossary';
+describe('工具栏点击行为配置', () => {
+    it('旧配置保持打开面板，显式翻译偏好可导入导出且不影响悬浮球', () => {
+        expect(new Config().toolbarClickAction).toBe('popup');
+        for (const value of [undefined, null, '', 'unknown', true, 1, {}, []]) {
+            expect(normalizeConfig({toolbarClickAction: value}).toolbarClickAction).toBe('popup');
+        }
+        for (const toolbarClickAction of ['popup', 'translate'] as const) {
+            const original = {toolbarClickAction, floatingBallClickAction: 'settings'};
+            const normalized = normalizeConfig(original);
+            expect(normalized.toolbarClickAction).toBe(toolbarClickAction);
+            expect(normalizeConfig(JSON.parse(JSON.stringify(normalized))).toolbarClickAction).toBe(toolbarClickAction);
+            expect(normalized.floatingBallClickAction).toBe('settings');
+            expect(original).toEqual({toolbarClickAction, floatingBallClickAction: 'settings'});
+        }
+    });
+});
+describe('翻译服务启用状态配置', () => {
+    it('全部内置关闭时依次使用已启用自定义或组合，全部关闭的备份仍保留一个默认服务', () => {
+        const disabledTranslationServices = options.services.filter(item => !item.disabled).map(item => item.value);
+        const custom = {id: 'custom:available', name: 'Available', endpoint: 'https://fixture.invalid/v1', models: ['fixture']};
+        const composite = {id: 'composite:available', name: 'Group', strategy: 'sequential', services: ['google', 'microsoft'], timeoutMs: 12000};
+        expect(normalizeConfig({service: 'openai', disabledTranslationServices, customOpenAIProviders: [custom]}).service).toBe(custom.id);
+        expect(normalizeConfig({service: 'openai', disabledTranslationServices, compositeTranslationProviders: [composite]}).service).toBe(composite.id);
+        const allClosed = normalizeConfig({service: 'openai', disabledTranslationServices});
+        expect(allClosed.service).toBe('openai'); expect(allClosed.disabledTranslationServices).not.toContain('openai');
+    });
+    it('新配置默认移除指定 AI 平台，旧配置只迁移一次并保留已经配置的服务', () => {
+        const removedPlatforms = ['runcrate', 'cloudgpu', 'cheaperinference', 'cheapaimodel', 'standardcompute'];
+        expect(new Config().disabledTranslationServices).toEqual(removedPlatforms);
+        expect(normalizeConfig({disabledTranslationServices: []}).disabledTranslationServices).toEqual(removedPlatforms);
+        const oldConfig = normalizeConfig({service: 'runcrate', token: {cloudgpu: 'fixture-key'}});
+        expect(oldConfig.disabledTranslationServices).toEqual(['cheaperinference', 'cheapaimodel', 'standardcompute']);
+        expect(oldConfig.service).toBe('runcrate');
+        expect(oldConfig.aiPlatformDefaultRemovalMigrated).toBe(true);
+        const restored = normalizeConfig({...oldConfig, disabledTranslationServices: []});
+        expect(restored.disabledTranslationServices).toEqual([]);
+        const legacyPrompt = normalizeConfig({disabledTranslationServices: [], user_role: {runcrate: LEGACY_DEFAULT_USER_ROLES[0]}});
+        expect(legacyPrompt.disabledTranslationServices).toEqual(removedPlatforms);
+        const customPrompt = normalizeConfig({disabledTranslationServices: [], user_role: {runcrate: 'fixture custom prompt'}});
+        expect(customPrompt.disabledTranslationServices).not.toContain('runcrate');
+    });
+    it('尊重迁移后的显式可用状态；导入时去重并约束标识，关闭默认服务时选择一个启用项', () => {
+        expect(normalizeConfig({...new Config(), disabledTranslationServices: []}).disabledTranslationServices).toEqual([]);
+        const normalized = normalizeConfig({service: 'openai', aiPlatformDefaultRemovalMigrated: true, disabledTranslationServices: ['openai', ' openai ', 'deeplx', '', null, 12, 'x'.repeat(129)]} as never);
+        expect(normalized.disabledTranslationServices).toEqual(['openai', 'deeplx']);
+        expect(normalized.service).not.toBe('openai');
+        expect(normalized.disabledTranslationServices).not.toContain(normalized.service);
+        expect(normalizeConfig(JSON.parse(JSON.stringify(normalized))).disabledTranslationServices).toEqual(normalized.disabledTranslationServices);
+    });
+    it('旧配置中的服务引用与平台设置保留对应服务', () => {
+        const service = 'runcrate';
+        const selectedFields = [
+            'service', 'hoverTranslationService', 'selectionTranslationService', 'imageTranslationService',
+            'documentService', 'videoService', 'areaTranslationService', 'inputBoxTranslationService',
+        ];
+        const references: Record<string, unknown>[] = [
+            ...selectedFields.map(field => ({[field]: service})),
+            {harness: {service}},
+            {writing: {service}},
+            {favoriteServices: [service]},
+            {translationCenterServices: [service]},
+            {quickTranslationProfiles: [{service}]},
+            {compositeTranslationProviders: [{id: 'composite:fixture', name: 'fixture', services: [service, 'google'], strategy: 'sequential', timeoutMs: 12000}]},
+        ];
+        const platformSettings: Record<string, unknown>[] = [
+            {secret: {[service]: 'fixture-secret'}},
+            {proxy: {[service]: 'https://proxy.example/v1'}},
+            {customModel: {[service]: 'fixture-model'}},
+            {customBody: {[service]: '{"fixture":true}'}},
+            {customHeaders: {[service]: '{"X-Fixture":"yes"}'}},
+            {serviceRegion: {[service]: 'fixture-region'}},
+            {apiKeys: {[service]: ['fixture-key']}},
+            {customModels: {[service]: ['fixture-model']}},
+            {model: {[service]: 'fixture-model'}},
+            {modelThinking: {[service]: {fixture: true}}},
+            {serviceRequestLimits: {[service]: {fixture: 1}}},
+            {modelRequestLimits: {[service]: {fixture: 1}}},
+            {modelVision: {[service]: {fixture: true}}},
+            {apiKeyRotationEnabled: {[service]: true}},
+            {system_role: {[service]: 'fixture system prompt'}},
+            {user_role: {[service]: 'fixture user prompt'}},
+        ];
+        for (const settings of [...references, ...platformSettings]) {
+            expect(normalizeConfig({disabledTranslationServices: [], ...settings}).disabledTranslationServices).not.toContain(service);
+        }
+    });
+    it('旧默认值、空值和其他服务的设置不会误判为目标服务配置', () => {
+        const service = 'runcrate';
+        const unconfigured: Record<string, unknown>[] = [
+            {harness: 'invalid'}, {writing: []}, {writing: {service: 'google'}},
+            {favoriteServices: ['google']}, {translationCenterServices: ['google']},
+            {quickTranslationProfiles: [null, [], {service: 'google'}]},
+            {compositeTranslationProviders: [null, {}, {services: ['google']}]},
+            {token: {[service]: '  '}}, {secret: {[service]: ''}}, {proxy: {[service]: ''}},
+            {customModel: {[service]: ''}}, {customBody: {[service]: ''}}, {customHeaders: {[service]: ''}},
+            {serviceRegion: {[service]: ''}}, {apiKeys: {[service]: ['', '  ']}},
+            {customModels: {[service]: []}}, {model: {[service]: defaultModelIds[service as keyof typeof defaultModelIds]}},
+            {modelThinking: {[service]: {}}}, {serviceRequestLimits: {[service]: {}}},
+            {modelRequestLimits: {[service]: {}}}, {modelVision: {[service]: {}}},
+            {apiKeyRotationEnabled: {[service]: false}}, {system_role: {[service]: defaultOption.system_role}},
+            {user_role: {[service]: defaultOption.user_role}},
+        ];
+        for (const settings of unconfigured) {
+            expect(normalizeConfig({disabledTranslationServices: [], ...settings}).disabledTranslationServices).toContain(service);
+        }
+    });
+});
+
+describe('配置补丁中的迁移标记保护', () => {
+    it('忽略对后台迁移标记的补丁，并比较重复引用的对象图', () => {
+        const current = new Config();
+        const patch = createConfigPatch({service: 'google', aiPlatformDefaultRemovalMigrated: false}, current, false, new Set(Object.keys(current)));
+        expect(patch).toEqual({service: 'google'});
+        const shared = {};
+        expect(configPatchValuesEqual({first: shared, second: shared}, {first: {}, second: {}})).toBe(true);
+    });
+});
+
+describe('浏览器默认译文字体配置', () => {
+    it('浏览器默认译文字体默认关闭，仅严格布尔 true 开启，导入导出保留选择且不改原有外观', () => {
+        expect(new Config().browserDefaultTranslationFont).toBe(false);
+        expect(new Config().matchSourceFont).toBe(true);
+        expect(normalizeConfig(undefined).matchSourceFont).toBe(true);
+        expect(normalizeConfig({}).matchSourceFont).toBe(true);
+        for (const matchSourceFont of [undefined, null, '', 'true', 'false', 0, 1, {}, []]) {
+            expect(normalizeConfig({matchSourceFont} as never).matchSourceFont).toBe(true);
+        }
+        expect(normalizeConfig({matchSourceFont: false}).matchSourceFont).toBe(false);
+        expect(normalizeConfig(JSON.parse(JSON.stringify(normalizeConfig({matchSourceFont: false})))).matchSourceFont).toBe(false);
+        expect(normalizeConfig(undefined).browserDefaultTranslationFont).toBe(false);
+        expect(normalizeConfig({}).browserDefaultTranslationFont).toBe(false);
+        for (const browserDefaultTranslationFont of [undefined, null, '', 'true', 'false', 0, 1, {}, []]) {
+            expect(normalizeConfig({browserDefaultTranslationFont}).browserDefaultTranslationFont).toBe(false);
+        }
+        for (const browserDefaultTranslationFont of [true, false]) {
+            const source = {browserDefaultTranslationFont, translationAppearance: {fontFamily: 'mono', fontScale: 112}};
+            const normalized = normalizeConfig(source);
+            expect(normalized.browserDefaultTranslationFont).toBe(browserDefaultTranslationFont);
+            expect(normalized.translationAppearance).toMatchObject(source.translationAppearance);
+            const imported = normalizeConfig(JSON.parse(JSON.stringify(normalized)));
+            expect(imported.browserDefaultTranslationFont).toBe(browserDefaultTranslationFont);
+            expect(imported.translationAppearance).toEqual(normalized.translationAppearance);
+            expect(source).toEqual({browserDefaultTranslationFont, translationAppearance: {fontFamily: 'mono', fontScale: 112}});
+        }
+    });
+});
 describe('单图本地识别方式配置', () => {
-    it('新配置、缺失和非法值默认 PaddleOCR，显式引擎选择可往返且不改变漫画开关', () => {
+    it('新配置、缺失、历史 tesseract 与非法值统一归一为 PaddleOCR 且不改变漫画开关', () => {
         expect(new Config().imageTranslationOcrEngine).toBe('paddle');
         expect(normalizeConfig({} as never).imageTranslationOcrEngine).toBe('paddle');
-        for(const value of [undefined,null,'unknown',{},true])expect(normalizeConfig({imageTranslationOcrEngine:value} as never).imageTranslationOcrEngine).toBe('paddle');
+        for(const value of [undefined,null,'unknown','tesseract',{},true])expect(normalizeConfig({imageTranslationOcrEngine:value} as never).imageTranslationOcrEngine).toBe('paddle');
         for (const engine of ['paddle', 'tesseract'] as const) {
             const original={imageTranslationOcrEngine:engine,imageTranslationMangaEnabled:false};
-            const value=normalizeConfig(original);expect(value.imageTranslationOcrEngine).toBe(engine);
-            expect(normalizeConfig(JSON.parse(JSON.stringify(value))).imageTranslationOcrEngine).toBe(engine);
+            const value=normalizeConfig(original);expect(value.imageTranslationOcrEngine).toBe('paddle');
+            expect(normalizeConfig(JSON.parse(JSON.stringify(value))).imageTranslationOcrEngine).toBe('paddle');
             expect(value.imageTranslationMangaEnabled).toBe(false);expect(original).toEqual({imageTranslationOcrEngine:engine,imageTranslationMangaEnabled:false});
+        }
+    });
+});
+describe('图片本地处理后端配置兼容', () => {
+    it('旧配置与非法值使用自动，CPU 选择在序列化和归一后保留', () => {
+        expect(new Config().imageTranslationInferenceBackend).toBe('auto');
+        for (const value of [undefined, null, 'webgpu', true, {}, 1]) {
+            expect(normalizeConfig({imageTranslationInferenceBackend: value}).imageTranslationInferenceBackend).toBe('auto');
+        }
+        for (const backend of ['cpu', 'auto'] as const) {
+            const config = normalizeConfig({imageTranslationInferenceBackend: backend});
+            expect(config.imageTranslationInferenceBackend).toBe(backend);
+            expect(normalizeConfig(JSON.parse(JSON.stringify(config))).imageTranslationInferenceBackend).toBe(backend);
         }
     });
 });
@@ -148,6 +310,23 @@ async function loadConfigModule(value: unknown = null, options: LoadConfigOption
         return () => storageWatchers.delete(key);
     });
     return import('@/src/services/config/store');
+}
+
+function createMaximumGlossaryLibraries() {
+    return Array.from({length: GLOSSARY_LIMITS.totalEntries / GLOSSARY_LIMITS.entriesPerLibrary}, (_, library) => ({
+        id: `patch-library-${library}`,
+        name: `Patch library ${library}`,
+        enabled: true,
+        sourceLanguage: 'en',
+        targetLanguage: 'zh-Hans',
+        domains: ['example.com'],
+        entries: Array.from({length: GLOSSARY_LIMITS.entriesPerLibrary}, (_, entry) => ({
+            id: `entry-${entry}`,
+            source: `source-${library}-${entry}`,
+            target: `target-${library}-${entry}`,
+            caseSensitive: false,
+        })),
+    }));
 }
 
 describe('统一配置存储', () => {
@@ -759,6 +938,50 @@ describe('统一配置存储', () => {
         );
         expect(configStore.config.user_role.openai).toBe(editedUserRole);
         expect(storageOperations).toContain('set:local:config');
+    });
+
+    it.each(['canonical-success', 'newer-external-failure'] as const)('配置编辑会话在真实 store 的 %s 结束后释放遮挡且保留可重试修改', async outcome => {
+        const canonical = sanitizeConfigCredentials(normalizeConfig({...storedConfig, to: 'en'}));
+        const store = await loadConfigModule({...canonical, __fluentConfigRevision: 4}, {writeOwner: false});
+        await store.configReady;
+        const {createConfigEditor} = await import('@/src/services/config/editor');
+        const draft = reactive(normalizeConfig(store.config));
+        let acknowledge!: () => void;
+        const ack = new Promise<void>(resolve => {acknowledge = resolve;});
+        let calls = 0;
+        const sender = vi.fn<NonNullable<Parameters<typeof store.requestConfigPatch>[1]>>(async message => {
+            calls += 1;
+            const value = calls === 1
+                ? {...store.config, to: 'de', theme: 'dark'}
+                : {...store.config, ...message.config};
+            const revision = calls === 1 ? outcome === 'canonical-success' ? 5 : 6 : 7;
+            const record = {...sanitizeConfigCredentials(normalizeConfig(value)), __fluentConfigRevision: revision};
+            storageState.set('local:config', record);
+            storageWatchers.get('local:config')?.(record);
+            if (calls === 1) await ack;
+            return {success: true, revision: calls === 1 ? 5 : 7};
+        });
+        const onSaved = vi.fn(), onSaveError = vi.fn();
+        const editor = createConfigEditor({copySnapshot: normalizeConfig, readDraft: () => draft,
+            writeDraft: snapshot => Object.assign(draft, snapshot),
+            saveDraft: snapshot => store.requestConfigPatch(snapshot, sender),
+            onEdited: vi.fn(), onSaved, onSaveError});
+        editor.initialize(store.config);
+        const unsubscribe = store.subscribeConfig(editor.hydrate);
+        draft.to = 'fr'; const saving = editor.save();
+        await vi.waitFor(() => expect(calls).toBe(1));
+        // 更高 revision 在响应之前被 store 暂存，当前提交仍拥有其乐观界面。
+        expect(draft.to).toBe('fr'); expect(store.config.to).toBe('fr');
+        acknowledge(); await saving;
+        expect(store.config.to).toBe('de'); expect(draft.theme).toBe('dark');
+        if (outcome === 'canonical-success') {
+            expect(draft.to).toBe('de'); expect(onSaved).toHaveBeenCalledOnce(); expect(onSaveError).not.toHaveBeenCalled();
+            await editor.save(); expect(calls).toBe(1);
+        } else {
+            expect(draft.to).toBe('fr'); expect(onSaveError).toHaveBeenCalledOnce(); expect(onSaved).not.toHaveBeenCalled();
+            await editor.save(); expect(store.config.to).toBe('fr'); expect(draft.to).toBe('fr'); expect(calls).toBe(2);
+        }
+        unsubscribe(); editor.dispose();
     });
 
     it.each([
@@ -1815,6 +2038,85 @@ describe('统一配置存储', () => {
         expect(extensionPrepared.videoServiceDefaultMigrated).toBe(true);
     });
 
+    it('公共单字段补丁复用大型术语基线，保留公共归一化与结果嵌套隔离', async () => {
+        const configStore = await loadConfigModule(storedConfig);
+        await configStore.configReady;
+        const model = await import('@/src/core/config/model');
+        const current = model.normalizeConfig({glossaryLibraries: createMaximumGlossaryLibraries()});
+        const normalize = vi.spyOn(model, 'normalizeConfig');
+        try {
+            const trusted = configStore.prepareConfigPatchRequest({theme: 'dark'}, {theme: current.theme}, current, true);
+            // current、候选 patch 与最终独立副本各扫描一次；非路由字段补丁直接跳过目的地重算与 token 候选。
+            expect(normalize).toHaveBeenCalledTimes(3);
+            normalize.mockClear();
+            const untrusted = configStore.prepareConfigPatchRequest({theme: 'dark'}, {theme: current.theme}, current, false);
+            expect(normalize).toHaveBeenCalledTimes(3);
+            expect(trusted.glossaryLibraries.reduce((count, library) => count + library.entries.length, 0)).toBe(GLOSSARY_LIMITS.totalEntries);
+            expect(trusted.glossaryLibraries).toEqual(current.glossaryLibraries);
+            expect(untrusted.glossaryLibraries).toEqual(current.glossaryLibraries);
+            trusted.glossaryLibraries[0].entries[0].target = 'edited-result';
+            trusted.glossaryLibraries[0].domains.push('result.example');
+            expect(current.glossaryLibraries[0].entries[0].target).toBe('target-0-0');
+            expect(current.glossaryLibraries[0].domains).toEqual(['example.com']);
+            expect(untrusted.glossaryLibraries[0].entries[0].target).toBe('target-0-0');
+            current.glossaryLibraries[1].entries[0].target = 'edited-source';
+            expect(trusted.glossaryLibraries[1].entries[0].target).toBe('target-1-0');
+            const malformedCurrent = {...current, videoSubtitleVisible: 'invalid-boolean'};
+            const normalizedPublicInput = configStore.prepareConfigPatchRequest({videoSubtitleVisible: false}, {videoSubtitleVisible: true}, malformedCurrent, false);
+            expect(normalizedPublicInput.videoSubtitleVisible).toBe(false);
+            expect(malformedCurrent.videoSubtitleVisible).toBe('invalid-boolean');
+        } finally {
+            normalize.mockRestore();
+        }
+    });
+
+    it('客户端单字段补丁同步阶段只扫描四次大型术语配置，仍先乐观更新并在失败后回滚', async () => {
+        const canonical = sanitizeConfigCredentials(normalizeConfig({
+            ...storedConfig,
+            glossaryLibraries: createMaximumGlossaryLibraries(),
+        }));
+        const configStore = await loadConfigModule({...canonical, __fluentConfigRevision: 4}, {writeOwner: false});
+        await configStore.configReady;
+        const model = await import('@/src/core/config/model');
+        const normalize = vi.spyOn(model, 'normalizeConfig');
+        let request!: Promise<void>;
+        try {
+            request = configStore.requestConfigPatch({theme: 'dark'}, async () => ({success: false, error: 'fixture-patch-rejected'}));
+            expect(normalize).toHaveBeenCalledTimes(4);
+            expect(configStore.config.theme).toBe('dark');
+            expect(configStore.config.glossaryLibraries.reduce((count, library) => count + library.entries.length, 0)).toBe(GLOSSARY_LIMITS.totalEntries);
+            (canonical.glossaryLibraries as Config['glossaryLibraries'])[0].entries[0].target = 'edited-storage-input';
+            expect(configStore.config.glossaryLibraries[0].entries[0].target).toBe('target-0-0');
+        } finally {
+            normalize.mockRestore();
+            await expect(request).rejects.toThrow('fixture-patch-rejected');
+        }
+        expect(configStore.config.theme).toBe('auto');
+        expect(configStore.getConfigRevision()).toBe(4);
+    });
+
+    it('旧 token 候选复用只跳过未派生变更，轮换清空和多 Key 仍遵循显式字段 CAS', async () => {
+        const configStore = await loadConfigModule(storedConfig);
+        await configStore.configReady;
+        const current = normalizeConfig({apiKeys: {openai: ['fixture-first', 'fixture-second']}});
+        const rotated = configStore.prepareConfigPatchRequest(
+            {token: {openai: 'fixture-rotated'}},
+            {token: current.token},
+            current,
+            true,
+        );
+        expect(rotated).toMatchObject({token: {openai: 'fixture-rotated'}, apiKeys: {openai: ['fixture-rotated']}});
+        const cleared = configStore.prepareConfigPatchRequest({token: {}}, {token: current.token}, current, true);
+        expect(cleared).toMatchObject({token: {}, apiKeys: {}});
+        const explicitMultiKey = {token: {...current.token}, apiKeys: {openai: ['fixture-first', 'fixture-second']}};
+        const retained = configStore.prepareConfigPatchRequest(explicitMultiKey, {token: current.token, apiKeys: current.apiKeys}, current, true);
+        expect(retained.apiKeys.openai).toEqual(['fixture-first', 'fixture-second']);
+        expect(retained.apiKeys).not.toBe(explicitMultiKey.apiKeys);
+        expect(() => configStore.prepareConfigPatchRequest({token: {}}, {token: {}}, current, true)).toThrow('token');
+        expect(() => configStore.prepareConfigPatchRequest(explicitMultiKey, {token: current.token}, current, true)).toThrow('apiKeys');
+        expect(current.apiKeys.openai).toEqual(['fixture-first', 'fixture-second']);
+    });
+
     it('字段补丁只接受已知目标字段，并保留最新配置、统计、迁移状态与 content 凭据边界', async () => {
         const configStore = await loadConfigModule(storedConfig);
         await configStore.configReady;
@@ -2648,19 +2950,20 @@ describe('统一配置存储', () => {
         const exit = parsed.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === 'persistOnPageExit');
         expect(exit).toBeDefined();
         const exitBody = ts.transpileModule(exit!.getText(parsed), {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
-        const autosave = parsed.statements.find(statement => ts.isExpressionStatement(statement)
-            && ts.isCallExpression(statement.expression) && statement.expression.expression.getText(parsed) === 'watch'
-            && statement.expression.arguments[0].getText(parsed).includes('JSON.stringify(config.value)')) as ts.ExpressionStatement;
-        const callback = (autosave.expression as ts.CallExpression).arguments[1].getText(parsed);
-        const autosaveBody = ts.transpileModule(`const onDraftChange = ${callback};`, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
+        const {createConfigEditor} = await import('@/src/services/config/editor');
         const warnings = {warn: vi.fn()};
         const createExit = (hydrated: boolean) => new Function(
-            'handoffPendingConfigPatches', 'sendConfigMessage', 'persistConfigPatch', 'persistConfigReplace', 'config', 'console', 'normalizeConfig',
-            `let hydrated = ${hydrated}; let disposed = false; let pageExitSaveStarted = false; let applyingExternalConfig = false; let lastSerialized = JSON.stringify(config.value); ${exitBody}; ${autosaveBody}; return Object.assign(persistOnPageExit, {onDraftChange, dispose: () => {disposed = true;}});`,
+            'createConfigEditor', 'handoffPendingConfigPatches', 'sendConfigMessage', 'persistConfigPatch', 'config', 'console', 'normalizeConfig',
+            `let hydrated = ${hydrated}; let pageExitSaveStarted = false;
+            const editor = createConfigEditor({copySnapshot: normalizeConfig, readDraft: () => config.value,
+                writeDraft: snapshot => Object.assign(config.value, snapshot),
+                saveDraft: snapshot => persistConfigPatch(snapshot), onEdited: () => {pageExitSaveStarted = false;},
+                onSaved: () => {}, onSaveError: error => console.warn(error)});
+            if (hydrated) editor.initialize(config.value);
+            ${exitBody}; return Object.assign(persistOnPageExit, {onDraftChange: () => editor.save(), dispose: () => editor.dispose()});`,
         )(
-            configStore.handoffPendingConfigPatches, sender,
-            (value: unknown) => configStore.requestConfigPatch(value, sender),
-            (value: unknown) => configStore.requestConfigSave(value, sender), draft, warnings, normalizeConfig,
+            createConfigEditor, configStore.handoffPendingConfigPatches, sender,
+            (value: unknown) => configStore.requestConfigPatch(value, sender), draft, warnings, normalizeConfig,
         ) as (() => void) & {onDraftChange(serialized: string): void; dispose(): void};
         createExit(false)();
         expect(sender).not.toHaveBeenCalled();
@@ -3563,5 +3866,147 @@ describe('排除语言持久化配置', () => {
         expect(normalized.excludedLanguages).toEqual(['zh-Hant', 'en']);
         expect(normalizeConfig(JSON.parse(JSON.stringify(normalized))).excludedLanguages).toEqual(['zh-Hant', 'en']);
         expect(input.excludedLanguages).toEqual(['zh_TW', 'en', 'en', 'auto']);
+    });
+});
+
+
+/** 只记录 store 直接 new 的真实 Config；归一化及其词典/迁移规则继续 call-through。 */
+async function loadConfigSingletonOwner(synchronousWatch?: Record<string, unknown>) {
+    const directConstructions: Config[] = [];
+    let actualModel!: typeof import('@/src/core/config/model');
+    let store: typeof import('@/src/services/config/store') | undefined;
+    let restoreWatch: ((key: string, callback: (value: unknown) => void) => () => void) | undefined;
+    const previousLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    let release!: () => void;
+    const configReadBarrier = new Promise<void>(resolve => { release = resolve; });
+    const close = async () => {
+        release();
+        try {
+            if (store) {
+                await store.configReady;
+                await store.waitForConfigPersistenceQueue();
+            }
+        } finally {
+            if (restoreWatch) storageMock.watch.mockImplementation(restoreWatch);
+            storageWatchers.clear();
+            vi.doUnmock('@/src/core/config/model');
+            vi.resetModules();
+            if (previousLocation) Object.defineProperty(globalThis, 'location', previousLocation);
+            else Reflect.deleteProperty(globalThis, 'location');
+        }
+    };
+    vi.doMock('@/src/core/config/model', async () => {
+        actualModel = await vi.importActual<typeof import('@/src/core/config/model')>('@/src/core/config/model');
+        // 复用 loadConfigModule 安装的外部 watch 端口，只让注册本身同步发出一条实际数据。
+        if (synchronousWatch) {
+            const register = storageMock.watch.getMockImplementation()!;
+            restoreWatch = register;
+            storageMock.watch.mockImplementation((key: string, callback: (value: unknown) => void) => {
+                const dispose = register(key, callback);
+                if (key === 'local:config') callback(synchronousWatch);
+                return dispose;
+            });
+        }
+        return {...actualModel, Config: new Proxy(actualModel.Config, {
+            construct(target, argumentsList, newTarget) {
+                const instance = Reflect.construct(target, argumentsList, newTarget) as Config;
+                directConstructions.push(instance);
+                return instance;
+            },
+        })};
+    });
+    try {
+        store = await loadConfigModule(storedConfig, {trusted: false, writeOwner: false, configReadBarrier});
+        return {store, directConstructions, actualModel, release, close};
+    } catch (error) {
+        await close();
+        throw error;
+    }
+}
+
+describe('配置 store 默认字段快照复用', () => {
+    it('水合阻塞时仅构造一个真实 Config，并始终保留共享实例身份', async () => {
+        const fixture = await loadConfigSingletonOwner();
+        try {
+            expect(storageOperations).toEqual(['get:local:config']);
+            expect(fixture.directConstructions).toHaveLength(1);
+            const shared = fixture.directConstructions[0];
+            expect(fixture.store.config).toBe(shared);
+            expect(shared).toBeInstanceOf(fixture.actualModel.Config);
+            expect(shared.token).toEqual({});
+            expect(shared.secret).toEqual({});
+            fixture.release();
+            await fixture.store.configReady;
+            expect(fixture.store.config).toBe(shared);
+            expect(fixture.store.config).toMatchObject(storedConfig);
+            expect(storageOperations).toEqual(['get:local:config']);
+            expect(storageMock.setItem).not.toHaveBeenCalled();
+        } finally {
+            await fixture.close();
+        }
+    });
+
+    it('注册 watch 同步加入兼容字段时，字段快照已固定且不扩大补丁权限', async () => {
+        const synchronousWatch = {...storedConfig, theme: 'dark', synchronousFutureField: 'watch-original', __fluentConfigRevision: 7};
+        const fixture = await loadConfigSingletonOwner(synchronousWatch);
+        try {
+            expect(fixture.store.config).toMatchObject({theme: 'dark', synchronousFutureField: 'watch-original'});
+            expect(storageOperations).toEqual(['get:local:config']);
+            const shared = fixture.store.config;
+            const prepared = fixture.store.prepareConfigPatchRequest({
+                theme: 'light', synchronousFutureField: 'patch-value', count: 99,
+                token: {openai: 'content-credential'}, secret: {aliyunTranslation: 'content-secret'},
+            }, {theme: 'dark'}, shared, false);
+            expect(prepared).toMatchObject({theme: 'light', synchronousFutureField: 'watch-original', count: 0});
+            expect(prepared.token).toEqual({});
+            expect(prepared.secret).toEqual({});
+            expect(shared).toMatchObject({theme: 'dark', synchronousFutureField: 'watch-original'});
+            fixture.release();
+            await fixture.store.configReady;
+            expect(fixture.store.config).toBe(shared);
+            expect(fixture.store.config).toMatchObject({theme: 'dark', synchronousFutureField: 'watch-original'});
+            expect(fixture.store.getConfigRevision()).toBe(7);
+        } finally {
+            await fixture.close();
+        }
+    });
+
+    it('后续广播与共享对象新增兼容字段不会变成可写字段，既有字段仍受 CAS 校验', async () => {
+        const fixture = await loadConfigSingletonOwner();
+        try {
+            fixture.release();
+            await fixture.store.configReady;
+            const shared = fixture.store.config;
+            const external = {...shared, theme: 'dark', lateStoredField: 'stored-original', __fluentConfigRevision: 9};
+            storageState.set('local:config', external);
+            storageWatchers.get('local:config')!(external);
+            Object.assign(shared, {lateLocalField: 'local-original'});
+            const prepared = fixture.store.prepareConfigPatchRequest({
+                theme: 'light', lateStoredField: 'changed', lateLocalField: 'changed', newlyRequestedField: true,
+            }, {theme: 'dark'}, shared, true);
+            expect(prepared).toMatchObject({theme: 'light', lateStoredField: 'stored-original', lateLocalField: 'local-original'});
+            expect(prepared).not.toHaveProperty('newlyRequestedField');
+            expect(fixture.store.config).toBe(shared);
+            expect(shared).toMatchObject({theme: 'dark', lateStoredField: 'stored-original', lateLocalField: 'local-original'});
+            expect(() => fixture.store.prepareConfigPatchRequest({theme: 'light'}, {theme: 'auto'}, shared, true)).toThrow('theme');
+        } finally {
+            await fixture.close();
+        }
+    });
+});
+
+describe('native video ASR configuration boundaries', () => {
+    it('defaults only missing endpoints and preserves explicit invalid endpoints as disabled', () => {
+        expect(new Config().videoTranscriptionProvider).toBe('browser');
+        expect(new Config().videoNativeAsrBaseUrl).toBe('http://127.0.0.1:8000');
+        expect(normalizeConfig({}).videoNativeAsrBaseUrl).toBe('http://127.0.0.1:8000');
+        expect(normalizeConfig({videoTranscriptionProvider: 'native-qwen', videoNativeAsrBaseUrl: 'http://127.0.0.1:8000/v1/'}))
+            .toMatchObject({videoTranscriptionProvider: 'native-qwen', videoNativeAsrBaseUrl: 'http://127.0.0.1:8000'});
+        for (const value of [null, '', 'https://example.com']) {
+            expect(normalizeConfig({videoNativeAsrBaseUrl: value}).videoNativeAsrBaseUrl).toBe('');
+        }
+        for (const value of [undefined, null, '', 'unknown', {}, 1]) {
+            expect(normalizeConfig({videoTranscriptionProvider: value}).videoTranscriptionProvider).toBe('browser');
+        }
     });
 });

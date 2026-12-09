@@ -1,10 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   VideoAiStreamingResampler,
+  encodeVideoAiPcm16Base64,
+  isVideoAiAmbientSilence,
   measureVideoAiSpeechActivity,
-  getVideoAiStreamProfile,
-  getVideoAiAdaptiveSubmitStepMs,
 } from '@/src/features/video-subtitle/content/video-ai/audioWindow';
 import {
   getVisibleVideoAiCue,
@@ -21,12 +21,39 @@ import {
 } from '@/src/features/video-subtitle/content/video-ai/streamingTranscript';
 
 describe('Video AI algorithm boundary coverage', () => {
-  it('Small keeps the Base eight-second streaming profile and duty-cycle budget', () => {
-    expect(getVideoAiStreamProfile('small')).toEqual(getVideoAiStreamProfile('base'));
-    expect(getVideoAiStreamProfile('small').targetWindowMs).toBe(8_000);
-    expect(getVideoAiAdaptiveSubmitStepMs('small', 5_000)).toBe(getVideoAiAdaptiveSubmitStepMs('base', 5_000));
-    expect(getVideoAiAdaptiveSubmitStepMs('tiny', 5_000)).toBeLessThan(getVideoAiAdaptiveSubmitStepMs('small', 5_000));
+  it.each([
+    ['早安，今天晴朗。', '嗯，早安，今天晴朗。接着出发。', '接着出发。'],
+    ['今天天气晴朗。', '，天气晴朗。继续出发。', '继续出发。'],
+    ['𠀀，天气。', '嗯，𠀀，天气。继续😀', '继续😀'],
+    ['天气，晴朗。', '嗯，天气，晴朗。😀继续', '😀继续'],
+    ['天气。', '嗯，天气，继续', '，继续'],
+    ['e\u0301，天气。', '嗯，e\u0301，天气。新消息', '新消息'],
+    ['the quick', 'well , the quick brown', 'brown'],
+    ['the quick', 'well the , quick brown', 'brown'],
+    ['traffic move', ', traffic , moved slowly', 'slowly'],
+    ['the quick', 'well, the quick brown', 'brown'],
+    ['今天天气', '，天气很好', '很好'],
+    ['天气。', '天气。', ''],
+    ['天气', '😀世界和平', '😀世界和平'],
+    ['i', 'İ新', 'İ新'],
+  ])('maps comparison boundaries back to complete original characters: %s → %s', (previous, current, expected) => {
+    expect(getVideoAiTranscriptNovelSuffix(previous, current)).toBe(expected);
   });
+
+  it.each(['tr', 'lt'])('preserves display boundaries under contextual %s lowercasing', locale => {
+    const nativeLowerCase = String.prototype.toLocaleLowerCase;
+    const lowerCase = vi.spyOn(String.prototype, 'toLocaleLowerCase').mockImplementation(function (this: string) {
+      return nativeLowerCase.call(this, locale);
+    });
+    try {
+      const prefix = locale === 'tr' ? 'I\u0307' : 'I\u0301';
+      expect(getVideoAiTranscriptNovelSuffix('AB，', `${prefix}AB，😀新`)).toBe('😀新');
+      expect(getVideoAiTranscriptNovelSuffix('AB，', 'İAB，😀新')).toBe('😀新');
+    } finally {
+      lowerCase.mockRestore();
+    }
+  });
+
   it('handles empty and malformed audio while preserving resampler phase', () => {
     expect(measureVideoAiSpeechActivity(new Float32Array())).toEqual({
       active: false,
@@ -44,6 +71,37 @@ describe('Video AI algorithm boundary coverage', () => {
     const resampler = new VideoAiStreamingResampler();
     expect(Array.from(resampler.process([new Float32Array([1])], 8_000, 16_000))).toEqual([1]);
     expect(Array.from(resampler.process([new Float32Array([0])], 8_000, 16_000))).toEqual([0.5, 0]);
+
+    // Mono zero-copy fast path at matching sample rate.
+    const monoInput = new Float32Array([0.2, -0.2]);
+    expect(new VideoAiStreamingResampler().process([monoInput], 16_000, 16_000)).toBe(monoInput);
+
+    // Multi-channel mixing and 48kHz -> 16kHz causal anti-aliasing decimation across tiny chunks.
+    const stereoMixed = new VideoAiStreamingResampler().process(
+      [new Float32Array([1, 0, 1]), new Float32Array([0, 1])],
+      16_000,
+      16_000,
+    );
+    expect(Array.from(stereoMixed)).toEqual([0.5, 0.5, 0.5]);
+
+    const source48k = new Float32Array([0.3, 0.6, 0.9, 0.3, 0.6, 0.9]);
+    const streamed48k = new VideoAiStreamingResampler();
+    const parts = [
+      streamed48k.process([source48k.subarray(0, 1)], 48_000, 16_000),
+      streamed48k.process([source48k.subarray(1, 2)], 48_000, 16_000),
+      streamed48k.process([source48k.subarray(2, 6)], 48_000, 16_000),
+    ];
+    const oneShot48k = new VideoAiStreamingResampler().process([source48k], 48_000, 16_000);
+    expect(parts.flatMap(part => Array.from(part))).toEqual(Array.from(oneShot48k));
+
+    // Ambient silence detection stays conservative on quiet speech.
+    expect(isVideoAiAmbientSilence({active: false, peak: 0, rms: 0, activeFrameRatio: 0})).toBe(true);
+    expect(isVideoAiAmbientSilence({active: true, peak: 0.002, rms: 0.0005, activeFrameRatio: 0.01})).toBe(true);
+    expect(isVideoAiAmbientSilence({active: true, peak: 0.02, rms: 0.005, activeFrameRatio: 0.2})).toBe(false);
+
+    // Sub-chunked PCM16 encoding handles buffers larger than 4096 bytes cleanly.
+    const largePcm = new Float32Array(3_000).fill(0.5);
+    expect(encodeVideoAiPcm16Base64(largePcm).length).toBe(Math.ceil((largePcm.length * 2) / 3) * 4);
   });
 
   it('uses all timeline metadata fallbacks and chooses the newest available cue', () => {
@@ -222,5 +280,24 @@ describe('Video AI algorithm boundary coverage', () => {
     expect(retainedCue[0]?.cueId).toBe('ai-2');
     sequence.reset();
     expect(sequence.ingest({ startMs: 6_000, durationMs: 2_000, availableAtMs: 8_100, text: 'The reset sequence starts over.' })[0]?.cueId).toBe('ai-1');
+  });
+
+  it('downmixes equal-length stereo at 48kHz and encodes PCM16 Base64 across all mod-3 lengths', () => {
+    const resampler = new VideoAiStreamingResampler();
+    const left = new Float32Array([0, 0.6, 0.6, 0.6, 0.6, 0.6, 0, 0.6, 0.6]);
+    const right = new Float32Array([0.4, 0, 0.4, 0.4, 0.4, 0.4, 0.4, 0, 0.4]);
+    const out = resampler.process([left, right], 48_000, 16_000);
+    expect(out.length).toBeGreaterThanOrEqual(2);
+    expect(out[1]).toBeCloseTo((0.5 + 0.5 + 0.3) / 3, 5);
+
+    const decodePcm16 = (b64: string) => {
+      const bytes = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0));
+      const view = new DataView(bytes.buffer);
+      return Array.from({length: bytes.byteLength / 2}, (_, i) => view.getInt16(i * 2, true));
+    };
+    expect(decodePcm16(encodeVideoAiPcm16Base64(new Float32Array([-1.5])))).toEqual([-32768]);
+    expect(decodePcm16(encodeVideoAiPcm16Base64(new Float32Array([1.5, Number.NaN])))).toEqual([32767, 0]);
+    expect(decodePcm16(encodeVideoAiPcm16Base64(new Float32Array([-0.5, 0, 0.5])))).toEqual([-16384, 0, 16384]);
+    expect(decodePcm16(encodeVideoAiPcm16Base64(new Float32Array([0.25, -0.25, 0.75, -0.75])))).toEqual([8192, -8192, 24575, -24576]);
   });
 });

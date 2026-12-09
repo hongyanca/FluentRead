@@ -31,12 +31,15 @@ vi.mock('webextension-polyfill', () => ({default: {
 vi.mock('@/src/services/config/store', () => ({config: ports.config,
     subscribeConfig: (fn: () => void) => {ports.subscriptions.add(fn); return () => ports.subscriptions.delete(fn);},
 }));
-vi.mock('@/src/app/translation/client', () => ({translateText: ports.translate, translateTextBatch: ports.translate}));
+vi.mock('@/src/services/translation/client', () => ({translateText: ports.translate, translateTextBatch: ports.translate}));
 vi.mock('@/src/platform/shadow-ui', () => ({createVueShadowUi: ports.shadow}));
 vi.mock('@/src/platform/http/runtime', async original => ({...await original<typeof import('@/src/platform/http/runtime')>(), runtimeFetch: ports.fetch}));
 vi.mock('@/src/features/share-card/public', () => ({isShareCardMounted: () => false, openShareCard: vi.fn()}));
-vi.mock('@/src/features/reading-assistant/public', () => ({
+vi.mock('@/src/features/reading-assistant/public', async original => ({
+    ...await original<typeof import('@/src/features/reading-assistant/public')>(),
     captureReadingSelection: (_range: Range, text: string) => ({text, context: '', fingerprint: text}),
+}));
+vi.mock('@/src/features/reading-assistant/ui/panel/public', () => ({
     ReadingPanel: {props: ['sourceLanguage', 'targetLanguage'], render(this: any) {
         return h('div', {'data-reading-source': this.sourceLanguage, 'data-reading-target': this.targetLanguage});
     }},
@@ -65,9 +68,10 @@ describe('mount runtime ownership public entry', () => {
         const newUi = {remove: vi.fn(), mounted: {instance: {id: 'new'}}};
         ports.shadow.mockReset().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
         const oldRequest = mountSelectionTranslator({} as never);
+        await vi.waitFor(() => expect(ports.shadow).toHaveBeenCalledOnce());
         unmountSelectionTranslator();
         const newRequest = mountSelectionTranslator({} as never);
-        expect(ports.shadow).toHaveBeenCalledTimes(2);
+        await vi.waitFor(() => expect(ports.shadow).toHaveBeenCalledTimes(2));
         first.resolve(oldUi); expect(await oldRequest).toBeNull();
         expect(oldUi.remove).toHaveBeenCalledOnce();
         expect(mountSelectionTranslator()).toBe(newRequest);
@@ -86,6 +90,32 @@ describe('Edge endpoint controlled HTTP boundary', () => {
             expect(ports.fetch).toHaveBeenCalledOnce();
         },
     );
+    it('rejects empty and unsupported requests before touching the network and handles absent DOMException', async () => {
+        vi.resetModules(); ports.fetch.mockReset();
+        const {synthesizeEdgeTts} = await import('@/src/features/selection-translation/services/edgeTts');
+        await expect(synthesizeEdgeTts(' ', 'en-US')).rejects.toThrow('文本为空');
+        await expect(synthesizeEdgeTts('Hello', 'xx-XX')).rejects.toThrow('unavailable for this language');
+        const controller = new AbortController(); controller.abort(); vi.stubGlobal('DOMException', undefined);
+        await expect(synthesizeEdgeTts('Hello', 'en-US', [], controller.signal)).rejects.toMatchObject({name:'AbortError'});
+        expect(ports.fetch).not.toHaveBeenCalled();
+    });
+    it('releases a failed endpoint response and supports signing without randomUUID', async () => {
+        vi.resetModules();
+        vi.stubGlobal('crypto', {subtle:globalThis.crypto.subtle});
+        const cancel = vi.fn(async () => {});
+        ports.fetch.mockReset().mockResolvedValue({ok:false, status:503, body:{cancel}});
+        const {synthesizeEdgeTts} = await import('@/src/features/selection-translation/services/edgeTts');
+        await expect(synthesizeEdgeTts('Hello', 'en-US')).rejects.toThrow('endpoint failed: 503');
+        expect(cancel).toHaveBeenCalledOnce();
+    });
+    it('reports all unavailable voices while allowing non-Error provider failures', async () => {
+        vi.resetModules();
+        ports.fetch.mockReset().mockResolvedValueOnce(new Response(JSON.stringify({t:'token',r:'eastus'})))
+            .mockRejectedValueOnce('connection dropped').mockRejectedValue(new Error('service unavailable'));
+        const {synthesizeEdgeTts} = await import('@/src/features/selection-translation/services/edgeTts');
+        await expect(synthesizeEdgeTts('Hello', 'en-US')).rejects.toThrow('音色均不可用');
+        expect(ports.fetch).toHaveBeenCalledTimes(5);
+    });
     it('keeps a valid token and the controlled audio byte order', async () => {
         vi.resetModules();
         ports.fetch.mockReset().mockImplementation(async (url: string) => url.includes('/apps/endpoint')

@@ -1,3 +1,4 @@
+import type {TranslationProviderRequest} from '@/src/services/translation/types';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {createTranslationBroker} from '@/src/services/translation/broker';
 import type {TranslationBrokerDependencies} from '@/src/services/translation/types';
@@ -8,11 +9,23 @@ import {
     markTranslationRemainingBudget,
     reportTranslationRoute,
 } from '@/src/services/translation/requestSnapshot';
-import type {TranslationRequestStatsEvent} from '@/src/services/translation-stats/types';
+import type {TranslationRequestStatsEvent} from '@/src/core/stats/translationStatsTypes';
 import {createFreeFallbackRunner} from '@/src/services/translation/freeFallback';
 import {getTranslationErrorMessage} from '@/src/features/full-page-translation/core/errorMessage';
 
 const IMAGE = `data:image/png;base64,${Buffer.alloc(9, 1).toString('base64')}`;
+
+// 模拟实际 HTTP 传输：超时会取消候选，传输拒绝结算后才归还唯一并发槽。
+// 永不结算且忽略取消的替身会正确保留容量，无法用于验证随后换线的统计。
+function pendingUntilAborted(signal: AbortSignal): Promise<never> {
+    return new Promise((_, reject) => {
+        if (signal.aborted) {
+            reject(signal.reason);
+            return;
+        }
+        signal.addEventListener('abort', () => reject(signal.reason), {once: true});
+    });
+}
 
 function createConfig() {
     return {
@@ -46,7 +59,7 @@ function createConfig() {
 
 interface Harness {
     translate: ReturnType<typeof createTranslationBroker>['translateWithCache'];
-    provider: ReturnType<typeof vi.fn<(message: Record<string, unknown>) => Promise<unknown>>>;
+    provider: ReturnType<typeof vi.fn<(message: TranslationProviderRequest) => Promise<unknown>>>;
     record: ReturnType<typeof vi.fn>;
     warn: ReturnType<typeof vi.fn>;
     config: ReturnType<typeof createConfig>;
@@ -58,7 +71,7 @@ function createHarness(overrides: Partial<TranslationBrokerDependencies> = {}): 
     let clock = 10_000;
     const config = createConfig();
     const cache = new Map<string, string>();
-    const provider = vi.fn(async (message: Record<string, unknown>): Promise<unknown> => (
+    const provider = vi.fn(async (message: TranslationProviderRequest): Promise<unknown> => (
         Array.isArray(message.origin) ? message.origin.map((value) => `译:${value}`) : `译:${String(message.origin)}`
     ));
     const record = vi.fn();
@@ -131,14 +144,14 @@ describe('翻译 broker 请求统计', () => {
         await expect(harness.translate({origin: 'deadline before route', useCache: false}))
             .rejects.toMatchObject({kind: 'timeout', retryable: false, message: '请求超时'});
         expect(translate).not.toHaveBeenCalled();
-        expect(harness.events()[0]).toMatchObject({outcome: 'timeout', errorKind: 'timeout', upstreamCalls: 1});
+        expect(harness.events()[0]).toMatchObject({outcome: 'timeout', errorKind: 'timeout'});
         expect(harness.events()[0]).not.toHaveProperty('routeAttempts');
     });
 
     it('线路超时后换线成功，只记录线路 timeout 和请求 success', async () => {
         const run = createFreeFallbackRunner(1);
         harness.provider.mockImplementationOnce(message => run([
-            {identity: 'slow', label: '慢线路', translate: () => new Promise(() => {})},
+            {identity: 'slow', label: '慢线路', translate: pendingUntilAborted},
             {identity: 'healthy', label: '健康线路', translate: async () => '有效译文'},
         ], {
             timeoutMs: 5, cooldownMs: 1000,
@@ -155,7 +168,7 @@ describe('翻译 broker 请求统计', () => {
     it('线路耗尽汇总中的 timeout 不冒充总截止时间，统计和全文提示保留 provider 失败', async () => {
         const run = createFreeFallbackRunner(1);
         harness.provider.mockImplementationOnce(message => run([
-            {identity: 'slow', label: '慢线路', translate: () => new Promise(() => {})},
+            {identity: 'slow', label: '慢线路', translate: pendingUntilAborted},
             {identity: 'echo', label: '空结果线路', translate: async () => ''},
         ], {
             timeoutMs: 5, cooldownMs: 1000,
@@ -172,8 +185,8 @@ describe('翻译 broker 请求统计', () => {
         expect(harness.events()[0].routeAttempts?.map(attempt => attempt.outcome)).toEqual(['timeout', 'error']);
     });
 
-    it('单条请求记录规模、服务耗时与结果字符，并在缓存命中时标记来源', async () => {
-        harness.provider.mockImplementationOnce(async (message: Record<string, unknown>) => {
+    it('单条请求记录精简规模与耗时，并在缓存命中时标记来源', async () => {
+        harness.provider.mockImplementationOnce(async (message: TranslationProviderRequest) => {
             harness.advance(250);
             return `译文:${String(message.origin)}`;
         });
@@ -191,15 +204,11 @@ describe('翻译 broker 请求统计', () => {
             mode: 'single',
             segmentCount: 1,
             sourceChars: 8,
-            sourceBytes: 12,
-            resultChars: 11,
             source: 'network',
             cachedSegments: 0,
-            upstreamCalls: 1,
-            upstreamMs: 250,
             outcome: 'success',
         });
-        expect(cached).toMatchObject({source: 'cache', cachedSegments: 1, upstreamCalls: 0, upstreamMs: 0, durationMs: 0});
+        expect(cached).toMatchObject({source: 'cache', cachedSegments: 1, durationMs: 0});
         expect(JSON.stringify(harness.events())).not.toContain('Hello');
     });
 
@@ -209,7 +218,7 @@ describe('翻译 broker 请求统计', () => {
         await harness.translate({origin: ['a', 'c', 'd']});
 
         let release!: () => void;
-        harness.provider.mockImplementationOnce((message: Record<string, unknown>) => new Promise((resolve) => {
+        harness.provider.mockImplementationOnce((message: TranslationProviderRequest) => new Promise((resolve) => {
             release = () => resolve((message.origin as string[]).map((value) => `译:${value}`));
         }));
         const owner = harness.translate({origin: ['x', 'y']});
@@ -218,13 +227,13 @@ describe('翻译 broker 请求统计', () => {
         release();
         await Promise.all([owner, waiter]);
 
-        expect(harness.events().map((event) => [event.mode, event.source, event.cachedSegments, event.segmentCount, event.resultChars]))
+        expect(harness.events().map((event) => [event.mode, event.source, event.cachedSegments, event.segmentCount, event.sourceChars]))
             .toEqual([
-                ['batch', 'network', 0, 2, 6],
-                ['batch', 'cache', 2, 2, 6],
-                ['batch', 'partial', 1, 3, 9],
-                ['batch', 'network', 0, 2, 6],
-                ['batch', 'shared', 0, 2, 6],
+                ['batch', 'network', 0, 2, 2],
+                ['batch', 'cache', 2, 2, 2],
+                ['batch', 'partial', 1, 3, 3],
+                ['batch', 'network', 0, 2, 2],
+                ['batch', 'shared', 0, 2, 2],
             ]);
     });
 
@@ -243,11 +252,8 @@ describe('翻译 broker 请求统计', () => {
             outcome: 'error',
             errorKind: 'rate-limit',
             statusCode: 429,
-            upstreamCalls: 1,
-            upstreamMs: 40,
             durationMs: 40,
         });
-        expect(harness.events()[0]).not.toHaveProperty('resultChars');
     });
 
     it('超时和取消分别记录结果，取消不附带失败原因', async () => {
@@ -264,7 +270,7 @@ describe('翻译 broker 请求统计', () => {
         const [timeout, aborted] = harness.events();
         expect(timeout).toMatchObject({outcome: 'timeout', errorKind: 'timeout', source: 'network'});
         expect(timeout).not.toHaveProperty('statusCode');
-        expect(aborted).toMatchObject({outcome: 'cancelled', upstreamCalls: 1});
+        expect(aborted).toMatchObject({outcome: 'cancelled'});
         expect(aborted).not.toHaveProperty('errorKind');
     });
 
@@ -282,10 +288,10 @@ describe('翻译 broker 请求统计', () => {
         ]);
     });
 
-    it('图片请求按图片模式计入解码字节，统计端口异常只告警', async () => {
+    it('图片请求按图片模式记录字符规模，统计端口异常只告警', async () => {
         const imageRequest = attachTranslationImageInput({origin: 'caption'}, IMAGE);
         await expect(harness.translate(imageRequest)).rejects.toThrow('图片识别需要支持视觉输入的 AI 翻译服务');
-        expect(harness.events()[0]).toMatchObject({mode: 'image', sourceChars: 7, sourceBytes: 7 + 9, outcome: 'error'});
+        expect(harness.events()[0]).toMatchObject({mode: 'image', sourceChars: 7, outcome: 'error'});
 
         harness.record.mockImplementationOnce(() => {
             throw new Error('stats offline');
@@ -300,7 +306,7 @@ describe('翻译 broker 请求统计', () => {
             {route: 'google', outcome: 'success' as const, durationMs: 250, chars: 5},
             {route: 'google', outcome: 'success' as const, durationMs: 150, chars: 4},
         ];
-        harness.provider.mockImplementationOnce(async (message: Record<string, unknown>) => {
+        harness.provider.mockImplementationOnce(async (message: TranslationProviderRequest) => {
             for (const attempt of attempts) reportTranslationRoute(message, attempt);
             return '译:free';
         });
@@ -311,7 +317,7 @@ describe('翻译 broker 请求统计', () => {
         expect(event.routes).toEqual(['microsoft', 'google']);
         expect(event.routeAttempts).toEqual(attempts);
 
-        harness.provider.mockImplementationOnce(async (message: Record<string, unknown>) => {
+        harness.provider.mockImplementationOnce(async (message: TranslationProviderRequest) => {
             for (let index = 0; index < 250; index += 1) {
                 reportTranslationRoute(message, {route: `route-${index}`, outcome: 'success', durationMs: -5, chars: 1});
             }
@@ -326,7 +332,7 @@ describe('翻译 broker 请求统计', () => {
 
     it('未注入统计端口时不采集，未注入代次捕获时使用 0', async () => {
         const silent = createHarness({recordTranslationRequest: undefined});
-        silent.provider.mockImplementationOnce(async (message: Record<string, unknown>) => {
+        silent.provider.mockImplementationOnce(async (message: TranslationProviderRequest) => {
             reportTranslationRoute(message, {route: 'google', outcome: 'success', durationMs: 10, chars: 2});
             return '译:quiet';
         });

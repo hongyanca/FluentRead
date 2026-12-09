@@ -6,6 +6,7 @@
  * 模块边界：本文件属于 core 领域层，只定义规则、类型与纯转换；不直接读写浏览器存储、不发起网络请求、不挂载 Vue/WXT 入口，持久化、协议调用和界面编排分别由 services、providers 与 features 承担。
  */
 
+import {isRecord} from '@/src/shared/function/guards'
 import { isCustomBodyMapping } from './customBody'
 import {
   extractConfigCredentials,
@@ -23,6 +24,7 @@ import {
   LEGACY_CUSTOM_OPENAI_PROVIDER_ID,
   normalizeCustomOpenAIProviders,
 } from './customOpenAI'
+import {isCompositeTranslationProviderId, isConfiguredCompositeTranslationProvider, normalizeCompositeTranslationProviders} from './compositeTranslation'
 import {dropCredentialsForChangedDestinations} from './credentialBinding'
 
 type ConfigRecord = Record<string, any>
@@ -47,10 +49,6 @@ export function getConfigImportCredentialBindings(value: unknown): ConfigImportC
 
 const requiredConfigFields = ['on', 'service', 'display', 'from', 'to'] as const
 
-function isRecord(value: unknown): value is ConfigRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
 export function isConfigImportValid(value: unknown): value is ConfigRecord {
   if (!isRecord(value)) return false
   if (!requiredConfigFields.every((field) => Object.hasOwn(value, field))) return false
@@ -59,7 +57,11 @@ export function isConfigImportValid(value: unknown): value is ConfigRecord {
   if (typeof value.from !== 'string' || !value.from.trim()) return false
   if (typeof value.to !== 'string' || !value.to.trim()) return false
   if (typeof value.service !== 'string') return false
-  if (isCustomOpenAIProviderId(value.service)) {
+  if (isCompositeTranslationProviderId(value.service)) {
+    const rawProviders = Object.hasOwn(value, 'compositeTranslationProviders') ? value.compositeTranslationProviders : undefined
+    const customProviders = normalizeCustomOpenAIProviders(Object.hasOwn(value, 'customOpenAIProviders') ? value.customOpenAIProviders : undefined)
+    if (!isConfiguredCompositeTranslationProvider(normalizeCompositeTranslationProviders(rawProviders, customProviders), value.service)) return false
+  } else if (isCustomOpenAIProviderId(value.service)) {
     const rawProviders = Object.hasOwn(value, 'customOpenAIProviders') ? value.customOpenAIProviders : undefined
     const providers = normalizeCustomOpenAIProviders(rawProviders)
     const isLegacyImport = value.service === LEGACY_CUSTOM_OPENAI_PROVIDER_ID
@@ -141,9 +143,10 @@ function prepareImportedCredentials(
     const importedApiKeys = (Object.hasOwn(value, 'apiKeys') && isRecord(value.apiKeys))
       ? {...currentCredentials.apiKeys, ...importedCredentials.apiKeys}
       : {...currentCredentials.apiKeys};
-    if (!(Object.hasOwn(value, 'apiKeys') && isRecord(value.apiKeys)) && (Object.hasOwn(value, 'token') && isRecord(value.token))) {
+    if (Object.hasOwn(value, 'token') && isRecord(value.token)) {
       for (const [service, token] of Object.entries(importedCredentials.token)) {
-        importedApiKeys[service] = token ? [token] : [];
+        // 新列表只覆盖同一服务的旧字段；其他服务的 token（含显式清空）仍是导入意图。
+        if (!Object.hasOwn(importedCredentials.apiKeys, service)) importedApiKeys[service] = token ? [token] : [];
       }
     }
     merged = {
@@ -223,6 +226,7 @@ export function prepareConfigForImport(
     ...sanitizeConfigCredentials(importedConfig),
     count: currentConfig.count,
     videoServiceDefaultMigrated: currentConfig.videoServiceDefaultMigrated,
+    aiPlatformDefaultRemovalMigrated: currentConfig.aiPlatformDefaultRemovalMigrated,
   }, credentials))
   const ownServices = (field: 'token' | 'apiKeys' | 'secret') => {
     if (!Object.hasOwn(value, field) || !isRecord(value[field])) return []

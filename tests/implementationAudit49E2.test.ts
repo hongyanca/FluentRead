@@ -8,13 +8,21 @@ import type {MangaInferenceMessage, MangaInferenceResponse} from '@/src/features
 import * as ort from 'onnxruntime-web/webgpu';
 import {mkdirSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {createVirtualModelResponsePort, virtualModelBuffer} from './helpers/virtualModelResponse';
+// 本组显式虚拟容量不含真实 ONNX wire；仅控制纯模型变换端口，保留实际资源校验/入库/取消/删除生命周期。
+vi.mock('@/src/features/image-translation/services/mangaRecognitionShapes',async original=>({...await original<any>(),optimizeVerifiedMangaRecognition:(buffer:ArrayBuffer)=>buffer}));
 
-const sdk = vi.hoisted(() => ({sessions: [] as any[], detectionSession: undefined as any, create: vi.fn(), initialize: vi.fn(), recognize: vi.fn(), destroy: vi.fn()}));
+const sdk = vi.hoisted(() => ({sessions: [] as any[], detectors: [] as Array<{session: unknown; options: unknown}>, detectionSession: undefined as any, create: vi.fn(), initialize: vi.fn(), recognize: vi.fn(), destroy: vi.fn()}));
 vi.mock('onnxruntime-web/webgpu', () => ({env: {wasm: {}}, InferenceSession: {create: sdk.create}, Tensor: class {
     constructor(public type: string, public data: Float32Array, public dims: number[]) {}
     dispose() {}
 }}));
-vi.mock('ppu-paddle-ocr/web', () => ({PaddleOcrService: class {
+vi.mock('ppu-paddle-ocr/web', () => ({RecognitionService: class {}, DetectionService: class {
+    platform = {canvas: {createProcessor: () => ({findRegions: () => []})}};
+    constructor(public session: unknown, public options: unknown) {sdk.detectors.push(this);}
+}, PaddleOcrService: class {
+    constructor(public options: unknown) {}
+    detector: unknown;
     detectionSession = sdk.detectionSession; recognitionSession = undefined;
     async initialize() {await sdk.initialize();}
     async recognize() {return sdk.recognize();}
@@ -24,9 +32,11 @@ vi.mock('ppu-paddle-ocr/web', () => ({PaddleOcrService: class {
 type Asset = {bytes: number; sha256: string};
 const rootUrl = 'https://huggingface.co/snowfluke/ppu-paddle-ocr-models/resolve/bf1d5edb0335d3262be7caf13f766ba274b4cadd/';
 const allAssets = [...MANGA_OCR_ASSETS, MANGA_INPAINT_ASSET];
-// Controlled metadata/crypto ports represent model capacities with one real byte;
-// these lifecycle tests do not claim real model hash/content verification.
-function bytesFor(asset: Asset): ArrayBuffer {const buffer = new ArrayBuffer(1); Object.defineProperty(buffer, 'byteLength', {value: asset.bytes}); return buffer;}
+const NativeResponse = globalThis.Response;
+// Explicitly tagged metadata/crypto/Response ports represent model capacities with one real byte.
+// These lifecycle tests prove capacity, verification state and cache ownership, not real model hash/content,
+// native large-body copying, or clone/bodyUsed semantics of virtual responses. Ordinary bodies remain native.
+function bytesFor(asset: Asset): ArrayBuffer {return virtualModelBuffer(asset.bytes);}
 function responseFor(asset: Asset): Response {return {ok: true, arrayBuffer: async () => bytesFor(asset)} as Response;}
 function assetFor(url: string): Asset {return allAssets.find(a => url.endsWith('path' in a ? a.path : 'lama-manga-dynamic.onnx'))!;}
 const stores = new Map<string, Map<string, Response>>();
@@ -44,6 +54,16 @@ const cachePort = (name: string) => {
 function seedModels() {stores.set(MANGA_OCR_CACHE, new Map([...MANGA_OCR_ASSETS.map(a => [rootUrl + a.path, responseFor(a)] as const), [MANGA_INPAINT_ASSET.url, responseFor(MANGA_INPAINT_ASSET)]]));}
 function controlledGpu() {vi.stubGlobal('GPUDevice', {prototype: {adapterInfo: {}}}); vi.stubGlobal('navigator', {gpu: {requestAdapter: async () => ({info: {vendor: 'controlled hardware port'}})}});}
 const pixels = () => new Uint8ClampedArray(32 * 32 * 4).fill(200);
+// This lifecycle fixture represents an opaque black decoded image. A zeroed
+// RGBA buffer represents transparency, not the intended opaque sample; keep
+// the production alpha preparation active while providing a complete Canvas port.
+const ocrCanvasWrites = vi.fn();
+const ocrCanvases: Array<{width: number; height: number}> = [];
+function opaqueOcrPixels(width: number, height: number) {
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let index = 3; index < data.length; index += 4) data[index] = 255;
+    return {data, width, height};
+}
 const region = {text: 'Hello world', fontSize: 8, bbox: {x0: 8, y0: 8, x1: 24, y1: 24}};
 const backgrounds = [{uniform: false, color: 'rgb(200,200,200)'}];
 const repair = (signal?: AbortSignal) => mangaInpaintingRuntime.repair(pixels(), 32, 32, [region], signal, undefined, undefined, backgrounds);
@@ -95,8 +115,11 @@ function deferred<T>() {
     return {promise, resolve, reject};
 }
 beforeEach(async () => {
+    vi.stubGlobal('WebAssembly', {...WebAssembly, Suspending: function () {}, promising: function () {}});
+    vi.stubGlobal('Response', createVirtualModelResponsePort(NativeResponse));
     vi.useFakeTimers({toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout']}); stores.clear(); onDelete = undefined; onPut = undefined; workers.length = 0;
-    sdk.sessions.length = 0; sdk.detectionSession = undefined; sdk.create.mockReset(); sdk.initialize.mockReset().mockResolvedValue(undefined);
+    ocrCanvasWrites.mockClear(); ocrCanvases.length = 0;
+    sdk.sessions.length = 0; sdk.detectors.length = 0; sdk.detectionSession = undefined; sdk.create.mockReset(); sdk.initialize.mockReset().mockResolvedValue(undefined);
     sdk.destroy.mockReset().mockResolvedValue(undefined); sdk.recognize.mockReset().mockResolvedValue({results: [{text: 'Hello world', confidence: 1, box: {x: 8, y: 8, width: 16, height: 16}}]});
     sdk.create.mockImplementation(async () => {const port = {run: vi.fn(async ({image}) => ({inpainted: {data: new Float32Array(image.data), dispose() {}}})), release: vi.fn(async () => {})}; sdk.sessions.push(port); return port;});
     vi.stubGlobal('caches', {open: async (name: string) => cachePort(name), delete: vi.fn(async (name: string) => {const result = await (onDelete?.() ?? Promise.resolve(true)); if (result) stores.delete(name); return result;})});
@@ -106,7 +129,13 @@ beforeEach(async () => {
     vi.stubGlobal('Worker', ControlledInferenceWorker);
     vi.stubGlobal('createImageBitmap', vi.fn(async () => ({width: 32, height: 32, close: vi.fn()})));
     vi.stubGlobal('chrome', {runtime: {getURL: (path: string) => 'chrome-extension://fixture/' + path.replace(/^\/+/, '')}});
-    vi.stubGlobal('document', {createElement: () => ({width: 0, height: 0, getContext: () => ({drawImage() {}, getImageData: () => ({data: new Uint8ClampedArray(32 * 32 * 4)})})})});
+    vi.stubGlobal('document', {createElement: () => {
+        const canvas = {width: 0, height: 0, getContext: () => ({drawImage() {},
+            getImageData: (_x: number, _y: number, width: number, height: number) => opaqueOcrPixels(width, height),
+            putImageData: ocrCanvasWrites,
+        })};
+        ocrCanvases.push(canvas); return canvas;
+    }});
     modelFetch.mockReset().mockRejectedValue(new Error('unexpected controlled model request'));
     vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL, options?: RequestInit) => String(url) === 'controlled-image'
         ? Promise.resolve(new Response(new Uint8Array([0]), {headers: {'content-type': 'image/png'}}))
@@ -120,6 +149,8 @@ afterEach(async () => {
         // model whose SDK release failed. Preserve the strict timer assertion.
         await mangaOcrRuntime.dispose().catch(() => undefined);
         await mangaInpaintingRuntime.dispose().catch(() => undefined);
+        expect(ocrCanvasWrites).not.toHaveBeenCalled();
+        expect(ocrCanvases.every(canvas => canvas.width === 0 && canvas.height === 0)).toBe(true);
         expect(workers.every(worker => worker.terminate.mock.calls.length === 1)).toBe(true);
         expect(vi.getTimerCount()).toBe(0);
     } finally {vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks();}
@@ -147,7 +178,7 @@ describe('E2 public manga resource ownership', () => {
         const error = await result;
         evidence('last-fetch-removal', {errorName: error?.name, errorMessage: error?.message, cause: error?.cause?.message, fetchAttempts: modelFetch.mock.calls.length});
         expect(error).not.toBeInstanceOf(TypeError);
-        expect(error).toMatchObject({message: '漫画模型下载未完成，请切换下载来源或导入模型后重试', cause: {message: 'last controlled fetch failure'}});
+        expect(error).toMatchObject({message: '漫画模型下载未完成，请重试或导入已下载文件', cause: {message: 'last controlled fetch failure'}});
         expect((await mangaOcrModelStatus()).download).toBeUndefined();
     });
 
@@ -299,8 +330,12 @@ describe('E2 real runtime removal admission', () => {
         sdk.create.mockImplementationOnce(async () => {abort.abort(); return {release};});
         sdk.recognize.mockImplementationOnce(async () => {await gpu.run(); return {results: []};});
         const port = await createBrowserMangaOcr();
-        try {await expect(port.recognize('fixture', {flatten: true, noCache: true, strategy: 'per-box', signal: abort.signal, decodedImage: {naturalWidth: 32, naturalHeight: 32} as HTMLImageElement})).rejects.toMatchObject({name: 'AbortError'});}
+        expect(sdk.detectors).toHaveLength(1); expect(sdk.detectors[0].session).toBe(gpu);
+        expect(sdk.detectors[0].options).toEqual({maxSideLength: 1728, paddingVertical: .1, paddingHorizontal: .2});
+        const decodedImage = {naturalWidth: 32, naturalHeight: 32, src: 'borrowed-source'} as HTMLImageElement;
+        try {await expect(port.recognize('fixture', {flatten: true, noCache: true, strategy: 'per-box', signal: abort.signal, decodedImage})).rejects.toMatchObject({name: 'AbortError'});}
         finally {await port.destroy();}
+        expect(decodedImage).toMatchObject({naturalWidth: 32, naturalHeight: 32, src: 'borrowed-source'});
         expect(release).toHaveBeenCalledOnce(); expect(gpuRelease).toHaveBeenCalledOnce();
     });
 

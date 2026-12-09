@@ -51,6 +51,12 @@ function range(start: Node, end = start, html = ''): Range {
 }
 
 describe('PDF source selection adapter', () => {
+    it('releases an invalidation subscription independently and makes repeated release harmless', () => {
+        const {root}=dom(),adapter=createPdfSelectionAdapter(root),first=vi.fn(),second=vi.fn();
+        const stop=adapter.subscribeInvalidation!(first);adapter.subscribeInvalidation!(second);
+        adapter.invalidate();expect(first).toHaveBeenCalledOnce();expect(second).toHaveBeenCalledOnce();
+        stop();stop();adapter.invalidate();expect(first).toHaveBeenCalledOnce();expect(second).toHaveBeenCalledTimes(2);
+    });
     it('accepts source glyphs and rejects document controls, translated text and disconnected ranges', () => {
         const {root} = dom('<section data-fluentread-pdf-text><span>Source words</span></section><textarea>Editor words</textarea><div data-fluentread-pdf-translation>Translated words</div>');
         const source = root.querySelector('span')!.firstChild!;
@@ -129,6 +135,25 @@ describe('PDF source selection adapter', () => {
         Object.defineProperty(source, 'textContent', {get: () => '', configurable: true});
         expect(adapter.context(selected, 'Source', 500).text).toBe('');
     });
+
+    it('attaches structured document provenance from material fingerprint, page number, and section attributes', () => {
+        const {root} = dom(
+            '<section data-fluentread-material-fingerprint="fp-doc-1" data-page-number="5" data-fluentread-material-section="Methods">'
+            + '<div data-fluentread-pdf-text><span>Attention</span></div></section>'
+            + '<section data-fluentread-pdf-document-id="fp-doc-2" data-fluentread-material-page="0">'
+            + '<div data-fluentread-pdf-text><span>Decoder</span></div></section>',
+        );
+        const adapter = createPdfSelectionAdapter(root);
+        const spans = root.querySelectorAll('span');
+        expect(adapter.context(range(spans[0].firstChild!), 'Attention', 500).document).toEqual({
+            fingerprint: 'fp-doc-1',
+            page: 5,
+            section: 'Methods',
+        });
+        expect(adapter.context(range(spans[1].firstChild!), 'Decoder', 500).document).toEqual({
+            fingerprint: 'fp-doc-2',
+        });
+    });
 });
 
 function lifecycleFixture(source = true) {
@@ -155,6 +180,17 @@ function lifecycleFixture(source = true) {
 }
 
 describe('document selection lazy lifecycle', () => {
+    it('does not report a rejected overlay mount after disposal has revoked its owner', async () => {
+        const f=lifecycleFixture();f.ready.resolve();await tick();expect(f.mountOverlay).toHaveBeenCalledOnce();
+        f.runtime.dispose();f.mounts[0].pending.reject(new Error('late overlay module failure'));await tick();
+        expect(f.onError).not.toHaveBeenCalled();expect(f.unsubscribe).toHaveBeenCalledOnce();
+    });
+    it.each([false,true])('reports rejected config readiness only for a live owner (disposed=%s)', async disposed => {
+        const f=lifecycleFixture(),failure=new Error('configuration hydration unavailable');
+        if(disposed)f.runtime.dispose();f.ready.reject(failure);await tick();
+        expect(f.mountOverlay).not.toHaveBeenCalled();
+        if(disposed)expect(f.onError).not.toHaveBeenCalled();else expect(f.onError).toHaveBeenCalledWith(failure);
+    });
     it('does not load the card before config hydration or while the page has no PDF source text', async () => {
         const fixture = lifecycleFixture(false);
         fixture.runtime.refresh();
@@ -452,7 +488,7 @@ describe('document-page context menu routing', () => {
         expect(listener(request, background, reply)).toBeUndefined();
     });
 
-    it('responds disabled or failed accurately and does not respond after disposal', async () => {
+    it.each(['fulfilled','rejected'] as const)('responds accurately and ignores a %s result after disposal', async outcome => {
         const test = fixture();
         test.current.resolve({id: 18}); await tick();
         const listener = test.event.addListener.mock.calls[0][0], reply = vi.fn();
@@ -465,7 +501,7 @@ describe('document-page context menu routing', () => {
         const late = deferred<boolean>();
         test.translate.mockImplementation(() => late.promise);
         reply.mockClear(); listener(request, background, reply);
-        test.dispose(); late.resolve(true); await tick();
+        test.dispose(); if(outcome==='fulfilled')late.resolve(true);else late.reject(new Error('late translation failure')); await tick();
         expect(reply).not.toHaveBeenCalled();
     });
 
@@ -482,5 +518,128 @@ describe('document-page context menu routing', () => {
         const failed = fixture();
         failed.current.reject(new Error('tab closed')); await tick();
         expect(failed.event.addListener).not.toHaveBeenCalled();
+    });
+});
+
+it('allows translated/reflow selection only with the document model owner and forwards capture without generic inference', () => {
+    const {root} = dom('<article data-page-number="1"><div data-fluentread-pdf-translation><p class="pdf-translation-text">译文</p></div><p class="pdf-reading-paragraph" data-pdf-segment-index="1">重排</p><button>Control</button></article>');
+    const selection = {source: {kind: 'document' as const, fingerprint: 'a'.repeat(32)}, locator: {kind: 'document' as const, page: 1}};
+    const capture = vi.fn(() => selection), adapter = createPdfSelectionAdapter(root, capture);
+    for (const node of [root.querySelector('.pdf-translation-text')!.firstChild!, root.querySelector('.pdf-reading-paragraph')!.firstChild!]) {
+        const picked = range(node); expect(adapter.acceptsRange(picked)).toBe(true); expect(adapter.captureMaterial?.(picked, '选中')).toBe(selection);
+    }
+    expect(adapter.captureMaterial?.(range(root.querySelector('button')!.firstChild!), 'Control')).toBeUndefined();
+    expect(capture).toHaveBeenCalledTimes(2);
+});
+
+it('routes annotation actions only for owned source or reflow ranges and preserves the requested kind', () => {
+    const {root} = dom('<main><div data-fluentread-pdf-text><span>Source quote</span></div><p class="pdf-reading-paragraph" data-pdf-segment-index="0">Reflow quote</p><button>Control</button></main>');
+    const mark = vi.fn(() => true), adapter = createPdfSelectionAdapter(root, () => undefined, mark);
+    for(const selector of ['[data-fluentread-pdf-text] span', '.pdf-reading-paragraph']) {
+        const selected = range(root.querySelector(selector)!.firstChild!);
+        expect(adapter.markSelection?.(selected, 'underline')).toBe(true);
+        expect(mark).toHaveBeenLastCalledWith(selected, 'underline');
+    }
+    expect(adapter.markSelection?.(range(root.querySelector('button')!.firstChild!), 'highlight')).toBe(false);
+    expect(mark).toHaveBeenCalledTimes(2);
+    expect(createPdfSelectionAdapter(root).markSelection).toBeUndefined();
+    expect(createPdfSelectionAdapter(root).canMarkSelection).toBeUndefined();
+    for(const selector of ['[data-fluentread-pdf-text] span', '.pdf-reading-paragraph']) expect(adapter.canMarkSelection?.(range(root.querySelector(selector)!.firstChild!))).toBe(true);
+    expect(adapter.canMarkSelection?.(range(root.querySelector('button')!.firstChild!))).toBe(false);
+    expect(adapter.canMarkSelection?.(range(root.querySelector('[data-fluentread-pdf-text] span')!.firstChild!,root.querySelector('.pdf-reading-paragraph')!.firstChild!))).toBe(false);
+    const translation=root.ownerDocument.createElement('p');translation.className='pdf-translation-text';translation.textContent='Translated quote';root.append(translation);
+    expect(adapter.canMarkSelection?.(range(translation.firstChild!))).toBe(false);
+});
+
+describe('selection runtime mutation coalescing and style filtering', () => {
+    it('coalesces MutationObserver ticks via requestAnimationFrame, drops unrelated leaf style ticks, and cancels pending frame on dispose', async () => {
+        const {root, window} = dom('<div data-fluentread-pdf-text>Source text</div><div class="progress-bar"><i style="width: 10%"></i></div>');
+        const rafCallbacks: FrameRequestCallback[] = [];
+        const cancelAnimationFrame = vi.fn();
+        (window as unknown as Record<string, unknown>).requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {rafCallbacks.push(cb); return rafCallbacks.length;});
+        (window as unknown as Record<string, unknown>).cancelAnimationFrame = cancelAnimationFrame;
+        const ready = deferred<void>();
+        const mountOverlay = vi.fn((_options: Parameters<DocumentSelectionRuntimeDependencies['mountOverlay']>[0]) => Promise.resolve({dispose: vi.fn()}));
+        const runtime = mountDocumentSelectionTranslation({root}, {
+            ready: ready.promise,
+            enabled: () => true,
+            subscribe: () => () => {},
+            mountOverlay,
+            onError: vi.fn(),
+        });
+        cleanups.push(runtime.dispose);
+        ready.resolve();
+        await tick();
+        expect(mountOverlay).toHaveBeenCalledOnce();
+        const rafBefore = rafCallbacks.length;
+        // 非原文叶节点上的进度条 style 更新不应触发扫描调度
+        const bar = root.querySelector('.progress-bar i') as HTMLElement;
+        bar.setAttribute('style', 'width: 50%');
+        await tick();
+        expect(rafCallbacks.length).toBe(rafBefore);
+        // 连续多轮微任务中的相关变更在帧执行前合并进单次 RAF（命中 refreshQueued 早退）
+        const source = root.querySelector('[data-fluentread-pdf-text]') as HTMLElement;
+        source.setAttribute('style', 'opacity: 1');
+        await tick();
+        source.setAttribute('data-fluentread-pdf-document-id', 'doc-2');
+        await tick();
+        expect(rafCallbacks.length).toBe(rafBefore + 1);
+        // 执行合并后的 RAF 回调后清空待处理帧
+        rafCallbacks[rafCallbacks.length - 1](16);
+        // 再次触发调度并在帧执行前卸载，验证 cancelAnimationFrame 被调用
+        source.setAttribute('data-fluentread-pdf-document-id', 'doc-3');
+        await tick();
+        expect(rafCallbacks.length).toBe(rafBefore + 2);
+        runtime.dispose();
+        expect(cancelAnimationFrame).toHaveBeenCalledWith(rafCallbacks.length);
+        // 迟到的 RAF 回调在卸载后无副作用
+        rafCallbacks[rafCallbacks.length - 1](32);
+    });
+
+    it('falls back to later visible source when first source is hidden and wakes on active selection or hidden leaf style', async () => {
+        const {root, window} = dom('<div data-fluentread-pdf-text style="display:none">Hidden1</div><div data-fluentread-pdf-text style="display:none">Hidden2</div><div data-fluentread-pdf-text>Visible</div><span class="leaf"></span>');
+        const mountOverlay = vi.fn((_options: Parameters<DocumentSelectionRuntimeDependencies['mountOverlay']>[0]) => Promise.resolve({dispose: vi.fn()}));
+        (window as unknown as Record<string, unknown>).requestAnimationFrame = undefined;
+        const runtime = mountDocumentSelectionTranslation({root}, {
+            ready: Promise.resolve(),
+            enabled: () => true,
+            subscribe: () => () => {},
+            mountOverlay,
+            onError: vi.fn(),
+        });
+        cleanups.push(runtime.dispose);
+        await tick();
+        expect(mountOverlay).toHaveBeenCalledOnce();
+        // 叶子节点被设为 display:none、非 style 属性变化、以及存在活跃选区时均视为相关变更
+        const leaf = root.querySelector('.leaf') as HTMLElement;
+        leaf.setAttribute('style', 'display:none');
+        leaf.setAttribute('data-fluentread-pdf-document-id', 'x');
+        await tick();
+        const visible = root.querySelectorAll('[data-fluentread-pdf-text]')[2] as HTMLElement;
+        const selected = range(visible.firstChild!);
+        mountOverlay.mock.calls[0][0].onSelectionRangeChange(selected);
+        leaf.setAttribute('style', 'opacity:0.5');
+        await tick();
+    });
+
+    it('falls back to queueMicrotask coalescing when requestAnimationFrame is unavailable', async () => {
+        const {root, window} = dom('');
+        (window as unknown as Record<string, unknown>).requestAnimationFrame = undefined;
+        const mountOverlay = vi.fn((_options: Parameters<DocumentSelectionRuntimeDependencies['mountOverlay']>[0]) => Promise.resolve({dispose: vi.fn()}));
+        const runtime = mountDocumentSelectionTranslation({root}, {
+            ready: Promise.resolve(),
+            enabled: () => true,
+            subscribe: () => () => {},
+            mountOverlay,
+            onError: vi.fn(),
+        });
+        cleanups.push(runtime.dispose);
+        await tick();
+        expect(mountOverlay).not.toHaveBeenCalled();
+        const source = root.ownerDocument.createElement('div');
+        source.setAttribute('data-fluentread-pdf-text', '');
+        root.append(source);
+        await tick();
+        expect(mountOverlay).toHaveBeenCalledOnce();
     });
 });

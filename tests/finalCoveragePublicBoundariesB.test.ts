@@ -71,9 +71,9 @@ async function providerComposition() {
     const scheduler = createTranslationRequestScheduler(() => ({maxConcurrentTranslations: 1}));
     port('@/src/app/translation/runtime', () => ({translationRequestScheduler: scheduler}));
     port('@/src/app/translation/visionProbeRuntime', () => ({modelVisionProbe: {resolve: resolveProbe}}));
-    port('@/src/platform/storage/modelUsageRepository', () => ({modelUsageRepository: {recordMany, captureGeneration}}));
+    port('@/src/platform/storage/modelUsageRepository', () => ({getModelUsageRepository: () => ({recordMany, captureGeneration})}));
     const {createProviderTestRuntimeHandlers} = await import('@/src/app/background/providerRuntime');
-    const {createBackgroundMessageRouter} = await import('@/src/app/background/messageRouter');
+    const {createBackgroundMessageRouter} = await import('@/src/services/messaging/backgroundRouter');
     // 通过实际 router 分派，不调用组合根内部闭包或替换两个真实 handler factory。
     const router = createBackgroundMessageRouter<{sender?: {url?: string}}>(createProviderTestRuntimeHandlers());
     return {source, ready, router, runConnection, resolveProbe, recordMany, captureGeneration, scheduler};
@@ -98,7 +98,7 @@ describe('final boundary B provider composition public routing', () => {
     it('allows exact options-page query/hash URLs and sends the current frozen config to the vision port', async () => {
         const fixture = await providerComposition();
         const {createVisionProbeIdentity} = await import('@/src/core/config/visionProbe');
-        const {VISION_PROBE_MESSAGE} = await import('@/src/services/translation/visionProbe');
+        const {VISION_PROBE_MESSAGE} = await import('@/src/services/translation/types');
         fixture.ready.resolve();
         const identity = createVisionProbeIdentity(fixture.source, 'openai', 'gpt-4o');
         for (const [index, suffix] of ['?service=openai#settings', '#settings'].entries()) {
@@ -117,7 +117,7 @@ describe('final boundary B provider composition public routing', () => {
 
     it('rejects lookalike paths and foreign origins before the vision provider runs', async () => {
         const fixture = await providerComposition();
-        const {VISION_PROBE_MESSAGE, VISION_PROBE_CANCEL_MESSAGE} = await import('@/src/services/translation/visionProbe');
+        const {VISION_PROBE_MESSAGE, VISION_PROBE_CANCEL_MESSAGE} = await import('@/src/services/translation/types');
         fixture.ready.resolve();
         for (const url of ['chrome-extension://boundary-b/options.html.evil', 'chrome-extension://other/options.html', 'https://fixture.invalid/options.html']) {
             for (const type of [VISION_PROBE_MESSAGE, VISION_PROBE_CANCEL_MESSAGE]) {
@@ -142,70 +142,65 @@ describe('final boundary B physical OCR line ordering', () => {
     });
 });
 
-async function ocrSdkFixture(failFirst = false) {
-    type SdkOptions = {errorHandler(reason: unknown): void; logger(message: unknown): void};
-    const reason = new Error('boundary-b SDK recognition failure');
-    const escaped: unknown[] = [];
-    const sdkCallbacks: unknown[] = [];
-    let options!: SdkOptions;
+async function ocrPaddleFixture(failFirst = false) {
+    const image = {naturalWidth: 100, naturalHeight: 100, width: 100, height: 100, src: 'borrowed-source'} as HTMLImageElement;
+    const reason = new Error('boundary-b PaddleOCR recognition failure');
     let failed = false;
-    const result = {data: {blocks: [{paragraphs: [{lines: [{text: 'Retried text', confidence: 91,
-        bbox: {x0: 1, y0: 2, x1: 70, y1: 20}}]}]}]}};
-    const worker = {
-        setParameters: vi.fn(async () => undefined),
-        terminate: vi.fn(async () => undefined),
-        recognize: vi.fn(async () => {
-            if (failFirst && !failed) {
-                failed = true;
-                // 合理的外部 SDK 端口：同一作业既拒绝 Promise，也递送 errorHandler。
-                // 真正的业务 Worker runtime、共享取消和缓存模块都保持原样。
-                sdkCallbacks.push(reason);
-                const rejectedJob = Promise.reject(reason);
-                try {options.errorHandler(reason);} catch (error) {escaped.push(error);}
-                return rejectedJob;
-            }
-            return result;
-        }),
-    };
-    const createWorker = vi.fn(async (_languages: string[], _oem: number, input: SdkOptions) => {options = input; return worker;});
-    port('tesseract.js', () => ({createWorker, PSM: {SPARSE_TEXT: 11, SPARSE_TEXT_OSD: 12, SINGLE_BLOCK: 6}}));
-    vi.stubGlobal('chrome', {runtime: {getURL: (path: string) => `chrome-extension://boundary-b${path}`}});
+    const line = {text: 'Retried text', bbox: {x0: 1, y0: 2, x1: 70, y1: 20}};
+    const recognize = vi.fn(async (
+        _image: string,
+        _sourceLanguage: string,
+        _width: number,
+        _height: number,
+        signal?: AbortSignal,
+    ) => {
+        if (signal?.aborted) throw Object.assign(new Error('图片 OCR 请求已取消'), {name: 'AbortError'});
+        if (failFirst && !failed) {
+            failed = true;
+            throw reason;
+        }
+        return [line];
+    });
+    const dispose = vi.fn(async () => undefined);
+    port('@/src/features/image-translation/services/mangaOcr', () => ({mangaOcrRuntime: {recognize, dispose}}));
     const {recognizeImage} = await import('@/src/features/image-translation/services/ocrRuntime');
-    return {recognizeImage, createWorker, worker, reason, escaped, sdkCallbacks};
+    return {recognizeImage, recognize, dispose, reason, image};
 }
 
 describe('final boundary B actual OCR public consumer', () => {
-    it('rejects cancellation after synchronous borrowed-image preparation without creating an SDK worker or caching a result', async () => {
-        const fixture = await ocrSdkFixture();
-        const image = {naturalWidth: 100, naturalHeight: 100, src: 'borrowed-source'} as HTMLImageElement;
+    it('rejects cancellation without mutating borrowed image or caching a result, then caches clean retry', async () => {
+        const fixture = await ocrPaddleFixture();
+        const {image} = fixture;
         const controller = new AbortController();
-        const operation = fixture.recognizeImage('data:image/png;base64,fixture', 'en', controller.signal, {decodedImage: image});
-        const outcome = operation.then(value => ({value}), error => ({error}));
-        // public 调用已返回；准备后的 await 尚未恢复，真实调用方立即取消。
         controller.abort();
-        expect(await outcome).toMatchObject({error: {name: 'AbortError', message: '图片 OCR 请求已取消'}});
-        // 让已取消共享任务的 continuation 消费完；不推进任意虚构的 internals。
-        await Promise.resolve();
-        expect(fixture.createWorker).not.toHaveBeenCalled();
+        await expect(fixture.recognizeImage('data:image/png;base64,fixture', 'en', controller.signal, {decodedImage: image}))
+            .rejects.toMatchObject({name: 'AbortError', message: '图片 OCR 请求已取消'});
+        expect(fixture.recognize).not.toHaveBeenCalled();
         expect(image.src).toBe('borrowed-source');
         await expect(fixture.recognizeImage('data:image/png;base64,fixture', 'en', undefined, {decodedImage: image})).resolves.toEqual([
             {text: 'Retried text', bbox: {x0: 1, y0: 2, x1: 70, y1: 20}},
         ]);
-        expect(fixture.worker.recognize).toHaveBeenCalledOnce();
+        expect(fixture.recognize).toHaveBeenCalledOnce();
+        expect(fixture.recognize).toHaveBeenCalledWith(
+            'data:image/png;base64,fixture', 'en', 100, 100, expect.any(AbortSignal), expect.any(Function), image, 'image',
+        );
+        await expect(fixture.recognizeImage('data:image/png;base64,fixture', 'en', undefined, {decodedImage: image})).resolves.toEqual([
+            {text: 'Retried text', bbox: {x0: 1, y0: 2, x1: 70, y1: 20}},
+        ]);
+        expect(fixture.recognize).toHaveBeenCalledOnce();
+        expect(image.src).toBe('borrowed-source');
     });
 
-    it('consumes SDK error callbacks without escaping an exception and preserves the original job rejection for a clean retry', async () => {
-        const fixture = await ocrSdkFixture(true);
-        const image = {naturalWidth: 100, naturalHeight: 100, src: 'borrowed-source'} as HTMLImageElement;
+    it('preserves the original PaddleOCR rejection without negative caching and succeeds on clean retry', async () => {
+        const fixture = await ocrPaddleFixture(true);
+        const {image} = fixture;
         await expect(fixture.recognizeImage('data:image/png;base64,sdk-fixture', 'en', undefined, {decodedImage: image})).rejects.toBe(fixture.reason);
-        expect(fixture.sdkCallbacks).toEqual([fixture.reason]);
-        expect(fixture.escaped).toEqual([]);
         await expect(fixture.recognizeImage('data:image/png;base64,sdk-fixture', 'en', undefined, {decodedImage: image})).resolves.toEqual([
             {text: 'Retried text', bbox: {x0: 1, y0: 2, x1: 70, y1: 20}},
         ]);
-        expect(fixture.createWorker).toHaveBeenCalledOnce();
-        expect(fixture.worker.setParameters).toHaveBeenCalledOnce();
-        expect(fixture.worker.recognize).toHaveBeenCalledTimes(2);
+        expect(fixture.recognize).toHaveBeenCalledTimes(2);
+        await fixture.recognizeImage('data:image/png;base64,sdk-fixture', 'en', undefined, {decodedImage: image});
+        expect(fixture.recognize).toHaveBeenCalledTimes(2);
         expect(image.src).toBe('borrowed-source');
     });
 });
@@ -233,6 +228,7 @@ describe('final boundary B independent local-download ownership', () => {
             match: async (key: string) => entries.get(key)?.clone(),
             put: async (key: string, value: Response) => {entries.set(key, value.clone());},
         })});
+        vi.stubGlobal('WebAssembly', {...WebAssembly, Suspending: function () {}, promising: function () {}});
         vi.stubGlobal('navigator', {storage: {estimate: async () => ({quota: 10_000_000_000, usage: 0})}});
         const {createLocalTranslationDownloadManager} = await import('@/src/features/local-translation/offscreen/downloads');
         let pausedCount = 0;
@@ -250,13 +246,14 @@ describe('final boundary B independent local-download ownership', () => {
         await pausedFinal.promise;
         expect((await manager.status()).tasks.find(task => task.model === ids.opusZhEn))
             .toMatchObject({phase: 'paused', bytesPerSecond: 0, error: undefined});
-        expect(download).toHaveBeenCalledOnce();
+        const initialCalls = download.mock.calls.length;
+        expect(initialCalls).toBe(Math.min(3, actual.getTranslationArtifacts(ids.opusZhEn).length));
         download.mockImplementation(async () => undefined);
         await manager.start(ids.opusZhEn);
         await resumedFinal.promise;
         expect((await manager.status()).tasks.find(task => task.model === ids.opusZhEn))
             .toMatchObject({phase: 'ready', bytesPerSecond: 0, error: undefined});
-        expect(download).toHaveBeenCalledTimes(1 + actual.getTranslationArtifacts(ids.opusZhEn).length);
+        expect(download).toHaveBeenCalledTimes(initialCalls + actual.getTranslationArtifacts(ids.opusZhEn).length);
     });
 });
 
@@ -340,7 +337,7 @@ describe('final boundary B free-web cancellation between completed chunks', () =
         controller.abort(reason);
         expect(await outcome).toEqual({error: reason});
         expect(fetcher).toHaveBeenCalledOnce();
-        expect(new URL(String(fetcher.mock.calls[0][0])).searchParams.get('q')).toBe('a'.repeat(1000));
+        expect(new URL(String(fetcher.mock.calls[0][0])).searchParams.get('q')).toBe('a'.repeat(500));
         expect(fetcher.mock.calls[0][1]).toMatchObject({signal: controller.signal, credentials: 'omit'});
     });
 });

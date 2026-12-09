@@ -13,12 +13,14 @@ import {describe, expect, it} from 'vitest';
 import {builtinSiteRulePack} from '@/src/core/site-adaptation/catalog';
 import {compileSiteRulePack, getSiteAdapterAttributeFilter} from '@/src/core/site-adaptation/compiler';
 import {validateSelectors} from '@/src/core/site-adaptation/schema';
+import {createTranslationMutationObserverOptions} from '@/src/features/full-page-translation/content/mutationObservation';
 import {shouldSkipTranslationForTarget} from '@/src/core/language/detect';
 import {
-    applyTranslationsToSnapshot, createTranslationCore, createTranslationSourceSnapshot,
+    applyTranslationsToSnapshot, createTranslationSourceSnapshot,
     extractTranslationText, extractTranslationTextFromNodes, getTranslationCandidateKey,
     hasDistinctTranslation, normalizeTranslationText,
 } from '@/src/core/translation/public';
+import {createTranslationCore} from './helpers/translationCore';
 import type {SiteRulePack} from '@/src/core/site-adaptation/types';
 import type {TranslationCandidate, TranslationScope} from '@/src/core/translation/public';
 
@@ -351,9 +353,12 @@ describe('X modern public DOM functional regression', () => {
         const quoteBody = quoteShell.querySelector('div[dir="auto"]')!;
         const negatives = [main, main.closest('article')!, quoteShell, quoteShell.querySelector('article')!, quoteBody,
             ...document.querySelectorAll('button, [role="button"], article a, aside a, aside h2, aside p')];
+        const engagementControls = [...document.querySelectorAll('article .x-engagement-button')];
         expect(quoteShell).toBeTruthy();
+        expect(engagementControls.length).toBeGreaterThan(0);
         for (const element of negatives) {
-            expect(adapter.decide(element, context).kind, element.outerHTML.slice(0,150)).toBe('pass');
+            expect(adapter.decide(element, context).kind, element.outerHTML.slice(0,150))
+                .toBe(engagementControls.includes(element) ? 'prune-subtree' : 'pass');
             expect(adapted().resolve(element)?.element).not.toBe(bio);
         }
         const before = document.documentElement.outerHTML;
@@ -515,10 +520,46 @@ describe('X modern public DOM functional regression', () => {
         expect(hasDistinctTranslation(english, undefined)).toBe(false);
     });
 
-    it('uses valid bounded selectors without widening the observed attribute filter', () => {
+    it('keeps valid selectors and the conservative observer fallback for relational author protection', () => {
         const document = publicPage();
         expect(validateSelectors(xPack, document)).toEqual([]);
         expect(getSiteAdapterAttributeFilter(xAdapters)).toEqual(getSiteAdapterAttributeFilter(legacyAdapters));
-        expect(getSiteAdapterAttributeFilter(xAdapters)).not.toBeNull();
+        // Both content variants retain the current :has() author protection. The
+        // compiler conservatively observes all attributes for relational selectors.
+        expect(getSiteAdapterAttributeFilter(xAdapters)).toBeNull();
+        expect(createTranslationMutationObserverOptions(xAdapters)).toEqual({
+            childList: true, subtree: true, characterData: true, characterDataOldValue: true,
+            attributes: true, attributeOldValue: true,
+        });
+    });
+
+    it.each(['content', 'all'] as const)('keeps the real captured inline 显示更多 button omitted without splitting the quoted post body in %s scope', scope => {
+        const document = publicPage();
+        const quoteBody = document.querySelector<HTMLElement>('[data-href="/thsottiaux/status/2107575657014468879"] div[dir="auto"]')!;
+        const showMore = quoteBody.querySelector<HTMLButtonElement>('button[type="button"]')!;
+        expect(showMore.textContent).toBe('显示更多');
+
+        const core = createTranslationCore({url: URL_X, scope});
+        const discovered = core.discover(document);
+        const bodyCandidates = discovered.filter(candidate => quoteBody.contains(candidate.element));
+        expect(bodyCandidates).toHaveLength(1);
+        expect(bodyCandidates[0]).toMatchObject({
+            element: quoteBody,
+            kind: scope === 'content' ? 'content' : 'control',
+        });
+        expect(bodyCandidates[0]!.nodes).toBeUndefined();
+        expect(core.shouldOmitFromTranslation(showMore)).toBe(true);
+        expect(core.resolve(showMore.firstChild)).toBeNull();
+
+        const snapshot = createTranslationSourceSnapshot(
+            quoteBody,
+            core.shouldStayOriginal,
+            undefined,
+            undefined,
+            core.shouldOmitFromTranslation,
+        );
+        expect(snapshot.slots.map(slot => slot.source).join(' ')).toContain('Roundup of Day 2/');
+        expect(snapshot.slots.map(slot => slot.source).join(' ')).not.toContain('显示更多');
+        expect(snapshot.clone.textContent).not.toContain('显示更多');
     });
 });

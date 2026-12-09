@@ -1,7 +1,7 @@
 /**
  * @file tests/featureMenuSettingsLifecycle.test.ts
  * 文件职责：验证实际功能服务分配和右键菜单设置的旧事件归属、值校验、预览与凭据读取范围。
- * 主要内容：执行真实缓存客户端模板，覆盖隐藏、缓存、配置替换、选项权限变化、九种功能模型和五项菜单入口。
+ * 主要内容：执行真实缓存客户端模板，覆盖隐藏、缓存、配置替换、选项权限变化、九种功能模型和五项菜单入口；验证B站免费阅读选择、固定模型及写作能力边界。
  * 模块边界：Linkedom 保留实际节点树，展示控件与焦点为受控端口；不调用翻译或验证系统输入法。
  */
 import {createRequire} from 'node:module'
@@ -15,6 +15,7 @@ import ts from 'typescript'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {Config} from '@/src/core/config/model'
 import {createApiKeyRequirementKey} from '@/src/core/config/validation'
+import {BILIBILI_FREE_TRANSLATION_MODEL} from '@/src/core/config/freeTranslation'
 
 const runtime = createRequire(import.meta.url)('vue') as typeof import('vue')
 let server: ViteDevServer, app: import('vue').App, document: Document, win: any, focused: Element | null
@@ -34,14 +35,14 @@ beforeEach(async () => {
       if (id === 'element-plus') return '\0prompt-element'
       if (/\/src\/platform\/browser\/capabilities(?:\.ts)?$/u.test(id)) return '\0feature-menu-capabilities'
       if (id === '@element-plus/icons-vue') return '\0prompt-icons'
-      if (id.endsWith('.vue') && !/\/(?:FeatureServiceSettings|ContextMenuSettings)\.vue$/u.test(id)) return '\0prompt-display'
+      if (id.endsWith('.vue') && !/\/(?:FeatureServiceSettings|ContextMenuSettings|SettingsDisclosure)\.vue$/u.test(id)) return '\0prompt-display'
       return null
     }, load(id) {
       if (id === '\0prompt-i18n') return "import {ref} from 'vue';export const useUiI18n = () => ({language: ref('zh-CN'), t: key => key, translateLegacy: text => text})"
       if (id === '\0prompt-element') return "import {h, getCurrentInstance} from 'vue';export const ElPopover = {setup(_, {attrs, slots}) {const instance = getCurrentInstance();return () => h('div', {...attrs, 'data-timing-port-key': instance.vnode.key}, [slots.reference?.(), slots.default?.()])}}"
       if (id === '\0feature-menu-capabilities') return 'export const browserCapabilities = globalThis.__featureMenuCapabilities;'
       if (id === '\0prompt-icons') return 'export const ArrowDown = {}, WarningFilled = {}'
-      if (id === '\0prompt-display') return "import {h} from 'vue';export default {setup(_, {slots}) {return () => h('div', null, [slots.copy?.(), slots.default?.()])}}"
+      if (id === '\0prompt-display') return "import {h} from 'vue';export default {setup(_, {slots}) {return () => h('div', null, [slots['heading-extra']?.(), slots.copy?.(), slots.default?.()])}}"
       return null
     }}, vue()]})
 })
@@ -56,6 +57,7 @@ async function compile(path: string) {
   return component
 }
 async function mount(path: string, values: Record<string, unknown>, listeners: Record<string, unknown> = {}) {
+  if (path === featurePath) await compile('src/features/settings/ui/components/SettingsDisclosure.vue')
   const component = await compile(path), source = runtime.shallowReactive({active: true, context: {}, contextKey: 'service-a', ...values});shown = runtime.ref(true)
   const renderer = runtime.createRenderer({patchProp(el: any, key: string, previous: any, next: any) {
     const handlers = events.get(el) || {};events.set(el, handlers)
@@ -89,6 +91,73 @@ async function mountFeature(config = runtime.reactive(new Config()), values: Rec
 async function mountMenu(config: Config = runtime.reactive(Object.assign(new Config(), {disableImageTranslator: false, disableSelectionTranslator: false, selectionTranslatorMode: 'bilingual'})), values: Record<string, unknown> = {}) {await mount(menuPath, {config, ...values})}
 
 describe('功能服务分配实际缓存模板归属', () => {
+  it('默认展开并显示继承摘要，独立服务的缺配置状态仍可发现且不改变配置', async () => {
+    const config = runtime.reactive(new Config()); config.service = 'microsoft'; config.harness.enabled = false; config.writing.enabled = false; await mountFeature(config)
+    expect(document.querySelector('details.feature-services')?.hasAttribute('open')).toBe(true)
+    expect(state.summaryServices).toBe('featureServices.followDefault')
+    expect(state.summaryWarning).toBe('')
+    config.selectionTranslationService = 'openai'; await settle()
+    const snapshot = JSON.stringify(config)
+    expect(state.summaryServices).toBe('featureServices.selection')
+    expect(state.summaryWarning).toContain('API Key')
+    expect(document.querySelector('.feature-services-status')?.textContent).toBe('featureServices.needsSetup')
+    expect(JSON.stringify(config)).toBe(snapshot)
+    config.token.openai = 'fixture'; await settle()
+    expect(state.summaryWarning).toBe('')
+    expect(document.querySelector('.feature-services-status')?.textContent).toBe('featureServices.selection')
+    expect(config.selectionTranslationService).toBe('openai')
+    expect(updates).not.toHaveBeenCalled()
+  })
+  it('折叠时仍提示继承服务的缺凭据与已开启 AI 功能的能力问题', async () => {
+    const config = runtime.reactive(new Config()); config.service = 'microsoft'; config.harness.enabled = false; config.writing.enabled = false; await mountFeature(config)
+    const disclosure = document.querySelector('details.feature-services')!
+    disclosure.removeAttribute('open')
+    expect(state.summaryWarning).toBe('')
+    config.harness.enabled = true; await settle()
+    expect(state.summaryWarning).toContain('featureServices.reading')
+    config.harness.enabled = false; config.writing.enabled = true; await settle()
+    expect(state.summaryWarning).toBe('featureServices.writing · featureServices.needsAi')
+    expect(document.querySelector('[data-feature-service="writing"] .feature-service-warning')?.textContent).toBe('featureServices.needsAi')
+    expect(document.querySelector('.feature-services-status')?.getAttribute('title')).toBe(state.summaryWarning)
+    expect(disclosure.hasAttribute('open')).toBe(false)
+    config.writing.enabled = false; config.service = 'openai'; await settle()
+    expect(state.summaryWarning).toContain('API Key')
+    config.token.openai = 'fixture'; await settle()
+    expect(state.summaryWarning).toBe('')
+  })
+  it('旧套餐默认继承使用目录名称，不重新开放选项且父级标签优先', async () => {
+    const config = runtime.reactive(new Config());config.service = 'chatgptPlan';config.model.chatgptPlan = 'saved-account-model';await mountFeature(config)
+    const before = JSON.stringify(config)
+    expect(state.serviceLabel(config.service)).toBe('ChatGPT 套餐')
+    expect(featureControl('hover').getAttribute('data-model-value')).toBe('')
+    expect(state.rows.find((row: any) => row.feature.id === 'hover').choices.some((item: any) => item.value === 'chatgptPlan')).toBe(false)
+    eventOf(featureControl('hover'))('chatgptPlan');expect(config.hoverTranslationService).toBe('');expect(JSON.stringify(config)).toBe(before)
+    props.serviceOptions = services.map(item => item.value === 'openai' ? {...item, label: '父级自定义显示名称'} : item);await settle()
+    expect(state.serviceLabel('openai')).toBe('父级自定义显示名称');expect(state.serviceLabel('unknown-saved-service')).toBe('unknown-saved-service')
+    expect(JSON.stringify(config)).toBe(before);expect(updates).not.toHaveBeenCalled()
+  })
+  it('B站可分配给阅读并显示固定模型免密钥，写作选择事件不能越过能力限制', async () => {
+    const config = runtime.reactive(new Config()); config.service = 'openai'; config.harness.model = 'unused-reader'
+    await mountFeature(config, {serviceOptions: [...services, {value: 'bilibili', label: 'B站翻译'}]})
+    expect(state.rows.find((row: any) => row.feature.id === 'reading').choices.some((item: any) => item.value === 'bilibili')).toBe(true)
+    expect(state.rows.find((row: any) => row.feature.id === 'writing').choices.some((item: any) => item.value === 'bilibili')).toBe(false)
+    eventOf(featureControl('writing'))('bilibili'); expect(config.writing.service).toBe('')
+    eventOf(featureControl('reading'))('bilibili'); await settle()
+    expect(config.harness.service).toBe('bilibili'); expect(config.harness.model).toBe('')
+    expect(featureControl('reading').closest('[data-feature-service]')?.parentElement?.querySelector('.feature-service-model')?.textContent).toBe(BILIBILI_FREE_TRANSLATION_MODEL)
+    expect(document.querySelector('[data-feature-service="reading"] .feature-service-warning')).toBeNull()
+  })
+  it('默认B站可直接继承阅读，写作继承和残留独立B站选择显示能力警告并能恢复AI', async () => {
+    const config = runtime.reactive(new Config()); config.service = 'bilibili'
+    await mountFeature(config, {serviceOptions: [...services, {value: 'bilibili', label: 'B站翻译'}]})
+    expect(document.querySelector('[data-feature-service="reading"] .feature-service-warning')).toBeNull()
+    expect(document.querySelector('[data-feature-service="writing"] .feature-service-warning')?.textContent).toBe('featureServices.needsAi')
+    config.writing.service = 'bilibili'; await settle()
+    expect(document.querySelector('[data-feature-service="writing"] .feature-service-warning')?.textContent).toBe('featureServices.aiOnly')
+    expect(state.rows.find((row: any) => row.feature.id === 'writing').choices.find((item: any) => item.value === 'bilibili')?.disabled).toBe(true)
+    eventOf(featureControl('writing'))('openai'); await settle(); expect(config.writing.service).toBe('openai')
+    expect(document.querySelector('[data-feature-service="writing"] .feature-service-warning')?.textContent).toContain('API Key')
+  })
   it.each(['hidden', 'cached', 'unmount', 'config'])('%s 后旧选择和配置连接事件失效', async reason => {
     await mountFeature();const choose = eventOf(featureControl('input')), connect = eventOf(document.querySelector('[data-feature-service="input"] button')!, 'onClick');invalidate(reason);await settle();const before = snapshot(props.config)
     choose('openai');connect();expect(snapshot(props.config)).toEqual(before);expect(updates).not.toHaveBeenCalled()
@@ -120,8 +189,41 @@ describe('功能服务分配实际缓存模板归属', () => {
     config.requireApiKey[createApiKeyRequirementKey('openai','input')] = true;await settle();expect(document.querySelector('[data-feature-service="input"] .feature-service-warning')).not.toBeNull()
   })
   it('普通未声明 active 调用正常，机器服务继承的 AI 警告不妨碍恢复兼容服务', async () => {
-    const config = runtime.reactive(new Config());config.service = 'microsoft';await mountFeature(config,{active:undefined});expect(document.querySelector('[data-feature-service="reading"] .feature-service-warning')?.textContent).toBe('featureServices.reading · featureServices.aiOnly');expect(document.querySelector('[data-feature-service="writing"] .feature-service-warning')?.textContent).toBe('featureServices.writing · featureServices.aiOnly')
+    const config = runtime.reactive(new Config());config.service = 'microsoft';await mountFeature(config,{active:undefined});expect(document.querySelector('[data-feature-service="reading"] .feature-service-warning')?.textContent).toBe('featureServices.needsAi');expect(document.querySelector('[data-feature-service="writing"] .feature-service-warning')?.textContent).toBe('featureServices.needsAi')
     eventOf(featureControl('reading'))('openai');expect(config.harness.service).toBe('openai')
+  })
+  it('多模型服务在功能行直接提供“跟随服务默认”与显式模型选择，更改默认模型时保留功能固定模型', async () => {
+    const config = runtime.reactive(new Config())
+    config.service = 'openai'
+    config.token.openai = 'fixture'
+    config.model.openai = 'gpt-5.4-mini'
+    config.discoveredModels = {openai: ['gpt-6.1-sol', 'gpt-6-luna']}
+    await mountFeature(config)
+    const videoModelSelect = document.querySelector('[data-feature-model="video"]')!
+    expect(videoModelSelect).not.toBeNull()
+    expect(videoModelSelect.getAttribute('data-model-value')).toBe('')
+    eventOf(videoModelSelect)('gpt-6.1-sol')
+    await settle()
+    expect(config.featureModels.video?.openai).toBe('gpt-6.1-sol')
+    expect(state.rows.find((row: any) => row.feature.id === 'video').model).toBe('gpt-6.1-sol')
+    expect(state.summaryServices).toContain('featureServices.video')
+
+    // Changing provider default keeps video pinned while hover follows the new provider default.
+    config.model.openai = 'gpt-6-luna'
+    await settle()
+    expect(state.rows.find((row: any) => row.feature.id === 'hover').model).toBe('gpt-6-luna')
+    expect(state.rows.find((row: any) => row.feature.id === 'video').model).toBe('gpt-6.1-sol')
+
+    // Resetting video model to "" returns to provider default.
+    eventOf(document.querySelector('[data-feature-model="video"]')!)('')
+    await settle()
+    expect(config.featureModels.video).toBeUndefined()
+    expect(state.rows.find((row: any) => row.feature.id === 'video').model).toBe('gpt-6-luna')
+
+    // Machine translation does not render a per-feature model selector.
+    config.hoverTranslationService = 'microsoft'
+    await settle()
+    expect(document.querySelector('[data-feature-model="hover"]')).toBeNull()
   })
 })
 
@@ -131,23 +233,31 @@ describe('右键入口实际缓存模板与能力门禁', () => {
     change(false);page(false);image(false);expect(snapshot(props.config)).toEqual(before)
   })
   it('总开关关闭后旧入口事件不能改偏好，重新开启保留已保存的入口', async () => {
-    await mountMenu();const change = eventOf(menuControl('translatePage'));eventOf(master())(false);await settle();change(false);expect(props.config.contextMenuEntries.translatePage).toBeUndefined();expect(document.querySelectorAll('[data-context-menu-action]').length).toBe(0)
-    eventOf(master())(true);await settle();expect(document.querySelector('[data-context-menu-action="translatePage"]')).not.toBeNull()
+    await mountMenu();const change = eventOf(menuControl('translatePage'));eventOf(master())(false);await settle();change(false);expect(props.config.contextMenuEntries.translatePage).toBeUndefined();expect(document.querySelectorAll('[data-context-menu-entry]').length).toBe(0)
+    eventOf(master())(true);await settle();expect(document.querySelector('[data-context-menu-entry="translatePage"]')).not.toBeNull()
   })
   it.each(['selection','image','area'])('%s 的前置条件在事件发出前再校验', async kind => {
     const config = runtime.reactive(new Config());config.disableImageTranslator = false;config.disableSelectionTranslator = false;config.selectionTranslatorMode = 'bilingual';config.selectionAreaEnabled = true;config.contextMenuEntries.translateArea = true;await mountMenu(config);const id = kind === 'selection' ? 'translateSelection' : kind === 'image' ? 'translateImage' : 'translateArea', old = eventOf(menuControl(id))
     if (kind === 'selection') config.disableSelectionTranslator = true;if (kind === 'image') capabilities.imageTranslation = false;if (kind === 'area') config.selectionAreaEnabled = false;await settle();old(false)
     expect(kind === 'image' ? config.imageTranslationContextMenuEnabled : config.contextMenuEntries[id]).not.toBe(false);expect(menuControl(id).hasAttribute('disabled')).toBe(true)
   })
-  it('未知 ID、非布尔值不写，图片开关保持单一来源且恢复后预览完整', async () => {
+  it('未知 ID、非布尔值不写，图片开关保持单一来源且恢复后列表完整', async () => {
     await mountMenu();eventOf(master())('false');eventOf(menuControl('translatePage'))('false');state.writeEntryPreference('unknown',true);expect(props.config.contextMenuEnabled).toBe(true);expect(props.config.contextMenuEntries).toEqual({})
-    eventOf(menuControl('translateImage'))(false);await settle();expect(props.config.imageTranslationContextMenuEnabled).toBe(false);expect(props.config.contextMenuEntries.translateImage).toBeUndefined();expect(document.querySelector('[data-context-menu-action="translateImage"]')).toBeNull()
-    eventOf(menuControl('translateImage'))(true);await settle();expect(document.querySelectorAll('[data-context-menu-entry]').length).toBe(5);expect(document.querySelector('[data-context-menu-action="translateImage"]')).not.toBeNull()
+    eventOf(menuControl('translateImage'))(false);await settle();expect(props.config.imageTranslationContextMenuEnabled).toBe(false);expect(props.config.contextMenuEntries.translateImage).toBeUndefined();expect(menuControl('translateImage').getAttribute('data-model-value')).toBe('false')
+    eventOf(menuControl('translateImage'))(true);await settle();expect(document.querySelectorAll('[data-context-menu-entry]').length).toBe(5);expect(menuControl('translateImage').getAttribute('data-model-value')).toBe('true')
   })
   it.each(['translatePage','translateImage'])('%s 偏好被外部更新后，旧事件不能借用新控件', async id => {
     await mountMenu();const old = eventOf(menuControl(id));if(id==='translateImage') props.config.imageTranslationContextMenuEnabled = false;else props.config.contextMenuEntries = {[id]:false};await settle();old(true);expect(menuControl(id).getAttribute('data-model-value')).toBe('false');eventOf(menuControl(id))(true);await settle();expect(menuControl(id).getAttribute('data-model-value')).toBe('true')
   })
   it('入口名全部保留，普通默认调用允许开关且前置不可用时保留用户偏好', async () => {
-    const config = runtime.reactive(new Config());config.selectionAreaEnabled = true;await mountMenu(config,{active:undefined});eventOf(menuControl('translateArea'))(true);await settle();expect(config.contextMenuEntries.translateArea).toBe(true);expect(document.querySelector('[data-context-menu-action="translateArea"]')).not.toBeNull();config.selectionAreaEnabled = false;await settle();expect(config.contextMenuEntries.translateArea).toBe(true);expect(document.querySelector('[data-context-menu-action="translateArea"]')).toBeNull()
+    const config = runtime.reactive(new Config());config.selectionAreaEnabled = true;await mountMenu(config,{active:undefined});eventOf(menuControl('translateArea'))(true);await settle();expect(config.contextMenuEntries.translateArea).toBe(true);expect(menuControl('translateArea').hasAttribute('disabled')).toBe(false);config.selectionAreaEnabled = false;await settle();expect(config.contextMenuEntries.translateArea).toBe(true);expect(menuControl('translateArea').hasAttribute('disabled')).toBe(true)
+  })
+  it('标题显示快捷键开关遵守活跃态与总开关门禁，拒绝非布尔写入', async () => {
+    await mountMenu();const toggle = () => document.querySelector('[data-context-menu-option="showShortcut"] input')!
+    expect(toggle().getAttribute('data-model-value')).toBe('true')
+    eventOf(toggle())('false');expect(props.config.contextMenuShowShortcut).toBe(true)
+    const old = eventOf(toggle());eventOf(toggle())(false);await settle();expect(props.config.contextMenuShowShortcut).toBe(false);expect(toggle().getAttribute('data-model-value')).toBe('false')
+    old(true);expect(props.config.contextMenuShowShortcut).toBe(false)
+    const beforeDisable = eventOf(toggle());eventOf(master())(false);await settle();expect(document.querySelector('[data-context-menu-option="showShortcut"]')).toBeNull();beforeDisable(true);expect(props.config.contextMenuShowShortcut).toBe(false)
   })
 })

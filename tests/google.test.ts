@@ -1,3 +1,4 @@
+let withProviderSnapshot: typeof import('./helpers/providerSnapshot').withProviderSnapshot;
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 vi.mock('@/src/services/config/store', () => ({config: {from: 'auto', to: 'zh-Hans'}}));
@@ -48,16 +49,189 @@ async function flush<T>(promise: Promise<T>): Promise<T> {
     return promise;
 }
 
+async function scheduledGoogle(maxConcurrentTranslations = 1) {
+    const {createTranslationRequestScheduler} = await import('@/src/services/translation/requestScheduler');
+    const {attachTranslationRequestScheduler} = await import('@/src/services/translation/requestSnapshot');
+    const scheduler = createTranslationRequestScheduler(() => ({
+        maxConcurrentTranslations, translationRequestsPerSecond: 0, translationRequestsPerMinute: 0,
+    }));
+    const identity = {service: 'google'};
+    return {
+        scheduler,
+        start: (origin: string, signal?: AbortSignal, requestTimeoutMs = 5_000) => scheduler.schedule(lease => api.default(
+            withProviderSnapshot(attachTranslationRequestScheduler({
+                origin, sourceLanguage: 'en', targetLanguage: 'zh-Hans', abortSignal: signal, requestTimeoutMs,
+            }, scheduler, identity, lease), {from: 'auto', to: 'zh-Hans'}),
+        ), {signal, identity}),
+    };
+}
+
 beforeEach(async () => {
     vi.resetModules();
     vi.useFakeTimers();
     fetchMock.mockReset();
     vi.stubGlobal('fetch', fetchMock);
     api = await import('@/src/providers/translation/google');
+    ({withProviderSnapshot} = await import('./helpers/providerSnapshot'));
 });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('Google 批量传输与换线', () => {
+    async function imageRequest(origin: string[], options: {abortSignal?: AbortSignal; requestTimeoutMs?: number; enableNativeBatch?: boolean; labelSlots?: readonly number[]} = {}) {
+        const {markImageTextBatch} = await import('@/src/services/translation/requestSnapshot');
+        const {labelSlots, ...requestOptions} = options;
+        return api.default(withProviderSnapshot(markImageTextBatch(
+            {origin, sourceLanguage: 'en', targetLanguage: 'zh-Hans', ...requestOptions}, labelSlots,
+        ), {from: 'en', to: 'zh-Hans'}));
+    }
+    it('userscript 即使收到内部图片标记或显式邻文选项，也保留普通网页批次和原始换行', async () => {
+        vi.stubEnv('BROWSER', 'userscript');
+        try {
+            fetchMock.mockImplementation(async (url, init) => successfulResponse(url,
+                requestData(url, init).texts.map(text => text.replace('FIRST.', '第一。').replace('SECOND.', '第二。'))));
+            const sources = ['FIRST.\nSECOND.', 'SECOND.'];
+            await expect(flush(imageRequest(sources, {labelSlots: [1]}))).resolves.toEqual(['第一。\n第二。', '第二。']);
+            await expect(flush(api.translateGoogleTexts(sources, 'en', 'zh-Hans', undefined, undefined, true, undefined, [1])))
+                .resolves.toEqual(['第一。\n第二。', '第二。']);
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            for (const [url, init] of fetchMock.mock.calls) {
+                expect(requestData(url, init).texts).toEqual(['<pre>FIRST.\nSECOND.</pre>', '<pre>SECOND.</pre>']);
+            }
+        } finally {vi.unstubAllEnvs();}
+    });
+    it('同图文字不进入收集窗，保留重复位置、标题和转义纯文本', async () => {
+        const started = Date.now();
+        fetchMock.mockImplementation(async (url, init) => {
+            const {texts} = requestData(url, init);
+            expect(Date.now()).toBe(started);
+            let position = 0;
+            return response([texts.map(html => html.replaceAll('A TITLE', '标题').replaceAll('RIGHT.', () => ++position === 1 ? '对。' : '右边。')
+                .replaceAll('TURN.', '转弯。').replaceAll('READ &lt;b&gt; &amp; GO.', '读 &lt;b&gt; 然后走。'))]);
+        });
+        await expect(flush(imageRequest(['A TITLE', 'RIGHT.', 'TURN.', 'RIGHT.', 'READ <b> & GO.'])))
+            .resolves.toEqual(['标题', '对。', '转弯。', '右边。', '读 <b> 然后走。']);
+        expect(hosts()).toEqual([HTML]);
+        expect(requestData(...fetchMock.mock.calls[0]).texts).toHaveLength(2);
+    });
+    it('短标签位置正确映射到第二个传输子批次，临时句号随译文回填去掉', async () => {
+        const sources = [...Array<string>(32).fill('Wait.'), 'Look at the notary stamp.', 'CHECK THE SEAL', 'Compare the stamp.'];
+        fetchMock.mockImplementation(async (url, init) => {
+            const {texts} = requestData(url, init);
+            return response([texts.map(html => html.replaceAll('Wait.', '等待。')
+                .replace('Look at the notary stamp.', '查看公证印章。').replace('CHECK THE SEAL.', '检查印章。')
+                .replace('Compare the stamp.', '比对印章。'))]);
+        });
+        await expect(flush(imageRequest(sources, {labelSlots: [33]}))).resolves.toEqual([
+            ...Array<string>(32).fill('等待。'), '查看公证印章。', '检查印章', '比对印章。',
+        ]);
+        expect(hosts()).toEqual([HTML, HTML]);
+        const documents = fetchMock.mock.calls.flatMap(([url, init]) => requestData(url, init).texts);
+        expect(documents.find(html => html.includes('CHECK THE SEAL'))).toBe(
+            '<p><span data-fr-slot="0">Look at the notary stamp.</span> <span data-fr-slot="1">CHECK THE SEAL.</span> <span data-fr-slot="2">Compare the stamp.</span></p>',
+        );
+    });
+    it.each(['comma', 'missing', 'stray', 'duplicate'] as const)('同图 HTML %s 异常回退普通协议，保留原始文本和顺序', async shape => {
+        fetchMock.mockImplementation(async (url, init) => {
+            if (new URL(String(url)).hostname !== HTML) {
+                expect(requestData(url, init).texts).toEqual(['STEP.', 'HOLD.']);
+                return successfulResponse(url, ['走到中间。', '我会扶稳。']);
+            }
+            if (!requestData(url, init).texts.some(text => text.includes('data-fr-slot'))) {
+                expect(requestData(url, init).texts).toEqual(['<pre>STEP.</pre>', '<pre>HOLD.</pre>']);
+                return response([['<pre>走到中间。</pre>', '<pre>我会扶稳。</pre>']]);
+            }
+            const normal = '<p><span data-fr-slot="0">走到中间。</span> <span data-fr-slot="1">我会扶稳。</span></p>';
+            const bad = shape === 'comma' ? normal.replace('中间。', '中间，') : shape === 'missing' ? '<p><span data-fr-slot="0">走。</span></p>'
+                : shape === 'stray' ? normal.replace('</p>', '多余内容</p>') : normal.replace('slot="1"', 'slot="0"');
+            return response([[bad]]);
+        });
+        await expect(flush(imageRequest(['STEP.', 'HOLD.']))).resolves.toEqual(['走到中间。', '我会扶稳。']);
+        expect(hosts()).toEqual([HTML, HTML]);
+    });
+    it('同图语境与普通 HTML 都失败后才沿原顺序换接口，仍不更改原文', async () => {
+        let htmlCalls = 0;
+        fetchMock.mockImplementation(async (url, init) => {
+            if (new URL(String(url)).hostname === HTML) {
+                if (++htmlCalls === 1) return response([['<p><span data-fr-slot="0">第一，</span></p>']]);
+                throw new TypeError('network failure');
+            }
+            expect(requestData(url, init).texts).toEqual(['FIRST.', 'SECOND.']);
+            return successfulResponse(url, ['第一。', '第二。']);
+        });
+        await expect(flush(imageRequest(['FIRST.', 'SECOND.']))).resolves.toEqual(['第一。', '第二。']);
+        expect(hosts()).toEqual([HTML, HTML, LIST]);
+    });
+    it('同时到达的两张图和普通网页请求不会共享图片邻文', async () => {
+        fetchMock.mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(html => html
+            .replaceAll('FIRST.', '第一。').replaceAll('SECOND.', '第二。').replaceAll('THIRD.', '第三。').replaceAll('FOURTH.', '第四。')
+            .replaceAll('PAGE.', '网页。'))));
+        await expect(flush(Promise.all([
+            imageRequest(['FIRST.', 'SECOND.']), imageRequest(['THIRD.', 'FOURTH.']), api.translateGoogleText('PAGE.', 'en', 'zh-Hans'),
+        ]))).resolves.toEqual([['第一。', '第二。'], ['第三。', '第四。'], '网页。']);
+        const payloads = fetchMock.mock.calls.map(call => requestData(...call).texts.join(' '));
+        expect(payloads).toHaveLength(3);
+        expect(payloads.filter(text => text.includes('data-fr-slot'))).toHaveLength(2);
+        expect(payloads.every(text => !(text.includes('FIRST.') && text.includes('THIRD.')))).toBe(true);
+    });
+    it('同图协议尊重关闭原生合批和不可序列化的标记边界', async () => {
+        fetchMock.mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(html => html.replace('FIRST.', '第一。').replace('SECOND.', '第二。'))));
+        await expect(flush(imageRequest(['FIRST.', 'SECOND.'], {enableNativeBatch: false}))).resolves.toEqual(['第一。', '第二。']);
+        expect(fetchMock.mock.calls.map(call => requestData(...call).texts)).toEqual([['<pre>FIRST.</pre>'], ['<pre>SECOND.</pre>']]);
+        fetchMock.mockClear();
+        const {markImageTextBatch} = await import('@/src/services/translation/requestSnapshot');
+        const publicRequest = JSON.parse(JSON.stringify(markImageTextBatch({origin: ['FIRST.', 'SECOND.'], sourceLanguage: 'en', targetLanguage: 'zh-Hans'})));
+        await expect(flush(api.default(withProviderSnapshot(publicRequest, {from: 'en', to: 'zh-Hans'})))).resolves.toEqual(['第一。', '第二。']);
+        expect(requestData(...fetchMock.mock.calls[0]).texts).toEqual(['<pre>FIRST.</pre>', '<pre>SECOND.</pre>']);
+    });
+    it('有界同图批次按项目数和转义后的字符数分组，空批次不发送请求', async () => {
+        fetchMock.mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(html => html.replaceAll('Source', '来源'))));
+        const sources = Array.from({length: 33}, (_, index) => `Source ${index}.`);
+        await expect(flush(imageRequest(sources))).resolves.toEqual(sources.map(text => text.replace('Source', '来源')));
+        expect(fetchMock.mock.calls).toHaveLength(2);
+        fetchMock.mockClear();
+        const large = 'Source ' + '&'.repeat(1800) + '.';
+        await expect(flush(imageRequest([large, large]))).resolves.toEqual([large.replace('Source', '来源'), large.replace('Source', '来源')]);
+        expect(fetchMock.mock.calls).toHaveLength(2);
+        expect(fetchMock.mock.calls.every(call => requestData(...call).texts.join('').length <= 10_000)).toBe(true);
+        fetchMock.mockClear();
+        await expect(flush(imageRequest([]))).resolves.toEqual([]);
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+    it('同图请求提前取消不发送，开始后取消立即返回，忽略 abort 的网络仍持有租约', async () => {
+        const before = new AbortController(); before.abort();
+        await expect(flush(imageRequest(['FIRST.'], {abortSignal: before.signal}))).rejects.toMatchObject({name: 'AbortError'});
+        expect(fetchMock).not.toHaveBeenCalled();
+        const controller = new AbortController(), pending: Array<() => void> = [], held: Promise<unknown>[] = [];
+        fetchMock.mockImplementation((url, init) => new Promise(resolve => {pending.push(() => resolve(successfulResponse(url, requestData(url, init).texts)));}));
+        const request = api.translateGoogleTexts(['FIRST.'], 'en', 'zh-Hans', controller.signal, 5000, true, {holdUntil: (transport: Promise<unknown>) => held.push(transport)} as never, true);
+        void request.catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(held).toHaveLength(1);
+        let settled = false; void held[0].finally(() => {settled = true;}).catch(() => undefined);
+        controller.abort();
+        await expect(request).rejects.toMatchObject({name: 'AbortError'});
+        expect(settled).toBe(false);
+        pending[0](); await vi.advanceTimersByTimeAsync(0);
+        expect(settled).toBe(true);
+    });
+    it('同图请求总预算到期立即停止等待，不发送超过剩余时间的回退', async () => {
+        fetchMock.mockImplementation(async (_url, init) => new Promise((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {once: true})));
+        await expect(flush(imageRequest(['FIRST.', 'SECOND.'], {requestTimeoutMs: 50}))).rejects.toThrow('总请求时间');
+        expect(fetchMock).toHaveBeenCalledOnce();
+    });
+    it('同图 HTML 冷连接允许四秒，三秒内返回仍使用邻文且不切换独立协议', async () => {
+        fetchMock.mockImplementation(async (url, init) => {
+            await new Promise(resolve => setTimeout(resolve, 3000));
+            return successfulResponse(url, requestData(url, init).texts.map(html => html.replaceAll('FIRST.', '第一。').replaceAll('SECOND.', '第二。')));
+        });
+        await expect(flush(imageRequest(['FIRST.', 'SECOND.']))).resolves.toEqual(['第一。', '第二。']);
+        expect(hosts()).toEqual([HTML]);
+    });
+    it.each(['constructor', '__proto__'])('未知语言 %s 原样提交，不能继承 Object 原型值', async language => {
+        fetchMock.mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(() => 'translated')));
+        await expect(flush(api.translateGoogleTexts(['source'], language, language))).resolves.toEqual(['translated']);
+        expect(requestData(...fetchMock.mock.calls[0])).toMatchObject({from: language, to: language});
+    });
     it('关闭合批时显式数组逐条 HTTP，保留空白并跳过 120ms 收集窗', async () => {
         const starts: number[] = [];
         fetchMock.mockImplementation(async (url, init) => {
@@ -94,9 +268,9 @@ describe('Google 批量传输与换线', () => {
         fetchMock.mockImplementation(async (url, init) => successfulResponse(url,
             requestData(url, init).texts.map(text => `译文${text.match(/\d+/)![0]}`)));
         await expect(flush(Promise.all([
-            api.default({origin: 'Paragraph 1', sourceLanguage: 'en', targetLanguage: 'zh', enableNativeBatch: false}),
-            api.default({origin: 'Paragraph 2', sourceLanguage: 'en', targetLanguage: 'zh', enableNativeBatch: true}),
-            api.default({origin: 'Paragraph 3', sourceLanguage: 'en', targetLanguage: 'zh', enableNativeBatch: true}),
+            api.default(withProviderSnapshot({origin: 'Paragraph 1', sourceLanguage: 'en', targetLanguage: 'zh', enableNativeBatch: false}, {from: 'auto', to: 'zh-Hans'})),
+            api.default(withProviderSnapshot({origin: 'Paragraph 2', sourceLanguage: 'en', targetLanguage: 'zh', enableNativeBatch: true}, {from: 'auto', to: 'zh-Hans'})),
+            api.default(withProviderSnapshot({origin: 'Paragraph 3', sourceLanguage: 'en', targetLanguage: 'zh', enableNativeBatch: true}, {from: 'auto', to: 'zh-Hans'})),
         ]))).resolves.toEqual(['译文1', '译文2', '译文3']);
         expect(fetchMock.mock.calls.map(([url, init]) => requestData(url, init).texts.length)).toEqual([1, 2]);
     });
@@ -173,7 +347,7 @@ describe('Google 批量传输与换线', () => {
     });
     it('优先浏览器批量接口，纯文本转义、换行与实体只还原一次', async () => {
         fetchMock.mockResolvedValue(response([['<pre>第一行 &amp; &lt;b&gt;\n  第二行\n\n&amp;lt;</pre>']]));
-        const request = api.default({origin: '<b>Hello & world</b>\n  Next line\n\n&lt;'});
+        const request = api.default(withProviderSnapshot({origin: '<b>Hello & world</b>\n  Next line\n\n&lt;'}, {from: 'auto', to: 'zh-Hans'}));
         await expect(flush(request)).resolves.toBe('第一行 & <b>\n  第二行\n\n&lt;');
         expect(hosts()).toEqual([HTML]);
         const init = fetchMock.mock.calls[0]![1]!;
@@ -183,10 +357,16 @@ describe('Google 批量传输与换线', () => {
             [['<pre>&lt;b&gt;Hello &amp; world&lt;/b&gt;\n  Next line\n\n&amp;lt;</pre>'], 'auto', 'zh-CN'], 'wt_lib',
         ]);
     });
+    it('还原合法 Unicode 数字实体，保留非法码点与已转义的实体字面量', async () => {
+        fetchMock.mockResolvedValue(response([['<pre>&#65; &#x1F642; &#X1F680; &#0; &#xD800; &#1114112; &amp;#65; &QUOT; &apos; &nbsp;</pre>']]));
+        await expect(flush(api.translateGoogleText('Unicode character references', 'en', 'zh')))
+            .resolves.toBe('A 🙂 🚀 &#0; &#xD800; &#1114112; &#65; " \' \u00a0');
+        expect(hosts()).toEqual([HTML]);
+    });
     it('并发段落与显式数组共享一批请求，并按原调用者顺序返回', async () => {
         fetchMock.mockResolvedValue(response([['第一段', '第二段', '第三段']]));
         const single = api.translateGoogleText('First paragraph', 'en', 'zh-Hans');
-        const batch = api.default({origin: ['Second paragraph', 'Third paragraph'], sourceLanguage: 'en', targetLanguage: 'zh-Hans'});
+        const batch = api.default(withProviderSnapshot({origin: ['Second paragraph', 'Third paragraph'], sourceLanguage: 'en', targetLanguage: 'zh-Hans'}, {from: 'auto', to: 'zh-Hans'}));
         await expect(flush(Promise.all([single, batch]))).resolves.toEqual(['第一段', ['第二段', '第三段']]);
         expect(fetchMock).toHaveBeenCalledOnce();
         expect(JSON.parse(String(fetchMock.mock.calls[0]![1]!.body))[0][0]).toHaveLength(3);
@@ -221,7 +401,7 @@ describe('Google 批量传输与换线', () => {
     });
     it('批量返回缺槽、空译文或错误类型时继续换线，不能错配原文', async () => {
         for (const bad of [[['只有一段']], [['', '第二段']], [['<pre></pre>', '第二段']], [[12, '第二段']]]) {
-            vi.resetModules(); api = await import('@/src/providers/translation/google'); fetchMock.mockReset();
+            vi.resetModules(); api = await import('@/src/providers/translation/google'); ({withProviderSnapshot} = await import('./helpers/providerSnapshot')); fetchMock.mockReset();
             fetchMock.mockResolvedValueOnce(response(bad)).mockResolvedValueOnce(response(['第一段', '第二段']));
             await expect(flush(api.translateGoogleTexts(['First', 'Second'], 'en', 'zh'))).resolves.toEqual(['第一段', '第二段']);
             expect(hosts()).toEqual([HTML, LIST]);
@@ -245,9 +425,90 @@ describe('Google 批量传输与换线', () => {
     });
     it('解析 RPC 帧忽略无关记录，且不额外插入空格', () => {
         const payload = [null, [[[null, null, null, null, null, [['第一句。'], ['第二句！']]]]]];
-        const body = `)]}'\n\n120\nnot json\n[broken\n${JSON.stringify([['other'], ['wrb.fr', 'Other', '{}'], ['wrb.fr', 'MkEWBc', '{broken'], ['wrb.fr', 'MkEWBc', JSON.stringify(payload)]])}`;
+        const emptySegPayload = [null, [[[null, null, null, null, null, [['']]]]]];
+        const body = `)]}'\n\n120\nnot json\n[broken\n${JSON.stringify([
+            ['other'],
+            ['wrb.fr', 'Other', '{}'],
+            ['wrb.fr', 'MkEWBc', '{broken'],
+            ['wrb.fr', 'MkEWBc', 'null'],
+            ['wrb.fr', 'MkEWBc', JSON.stringify(emptySegPayload)],
+            ['wrb.fr', 'MkEWBc', JSON.stringify(payload)],
+        ])}`;
         expect(api.parseGoogleBatchResponse(body)).toBe('第一句。第二句！');
         expect(() => api.parseGoogleBatchResponse('[]')).toThrow('返回格式异常');
+    });
+
+    it('RPC 批量响应跳过损坏帧，在损坏 record[2]/HTML验证码/非数组响应时回退下一入口；非批模式保留空白段', async () => {
+        const badRpcBody = `)]}'\n[broken\n${JSON.stringify([['other'], ['wrb.fr', 'MkEWBc', '{broken', null, null, null, '0']])}`;
+        fetchMock
+            .mockResolvedValueOnce(new Response('<html><body>captcha</body></html>', {status: 200}))
+            .mockResolvedValueOnce(new Response('{"not":"array"}', {status: 200}))
+            .mockResolvedValueOnce(response(badRpcBody))
+            .mockResolvedValueOnce(response(rpcResponse(['第一段', '第二段'])));
+        await expect(flush(api.translateGoogleTexts(['First', 'Second'], 'en', 'zh'))).resolves.toEqual(['第一段', '第二段']);
+
+        // 取消同一语言对两条排队请求中的一条，保留另一条正常完成（覆盖 pendingPairStats 递减分支）
+        fetchMock.mockReset();
+        fetchMock.mockImplementationOnce(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(() => '保留译文')));
+        const cancelOne = new AbortController();
+        const firstPending = api.translateGoogleText('Drop me', 'en', 'zh', cancelOne.signal).catch(error => error);
+        const secondPending = api.translateGoogleText('Keep me', 'en', 'zh');
+        cancelOne.abort();
+        await expect(firstPending).resolves.toMatchObject({name: 'AbortError'});
+        await expect(flush(secondPending)).resolves.toBe('保留译文');
+
+        // 关闭原生批量时，纯空白段落直接原样保留且不发请求，已取消信号直接拒绝
+        fetchMock.mockReset();
+        fetchMock.mockImplementationOnce(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(() => '有效段')));
+        await expect(flush(api.translateGoogleTexts(['   ', 'Actual'], 'en', 'zh', undefined, undefined, false)))
+            .resolves.toEqual(['   ', '有效段']);
+        const preAborted = new AbortController();
+        preAborted.abort();
+        await expect(api.translateGoogleTexts(['Skipped'], 'en', 'zh', preAborted.signal, undefined, false))
+            .rejects.toMatchObject({name: 'AbortError'});
+
+        // 全部入口冷却、非 Error 抛出、零预算超时，以及响应返回瞬间取消/超时边界
+        fetchMock.mockReset();
+        fetchMock.mockImplementation(async () => ({
+            get ok() {
+                throw 'non-error-failure';
+            },
+        }) as unknown as Response);
+        await expect(flush(api.translateGoogleOwnerTexts(['Fail all'], 'en', 'zh', new AbortController().signal)))
+            .rejects.toThrow('non-error-failure');
+        await expect(api.translateGoogleOwnerTexts(['All cooling'], 'en', 'zh', new AbortController().signal))
+            .rejects.toThrow('入口暂时冷却');
+        await vi.advanceTimersByTimeAsync(35_000);
+        await expect(api.translateGoogleOwnerTexts(['Zero budget'], 'en', 'zh', new AbortController().signal, undefined, 0))
+            .rejects.toThrow('总请求时间已耗尽');
+
+        const lateAbort = new AbortController();
+        const realJsonParse = JSON.parse;
+        const parseSpy = vi.spyOn(JSON, 'parse').mockImplementationOnce((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+            lateAbort.abort();
+            return realJsonParse(text, reviver);
+        });
+        fetchMock.mockReset();
+        fetchMock.mockResolvedValueOnce(response([['晚到译文']]));
+        try {
+            await expect(flush(api.translateGoogleOwnerTexts(['Late abort'], 'en', 'zh', lateAbort.signal)))
+                .rejects.toMatchObject({name: 'AbortError'});
+        } finally {
+            parseSpy.mockRestore();
+        }
+
+        fetchMock.mockReset();
+        fetchMock.mockImplementationOnce(async () => ({
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            text: async () => {
+                vi.setSystemTime(Date.now() + 20_000);
+                return JSON.stringify([['超时后返回']]);
+            },
+        }) as unknown as Response);
+        await expect(flush(api.translateGoogleOwnerTexts(['Late deadline'], 'en', 'zh', new AbortController().signal, undefined, 500)))
+            .rejects.toThrow('谷歌翻译总请求时间已耗尽');
     });
 });
 
@@ -321,6 +582,33 @@ describe('Google 端点健康与预算', () => {
         expect(failure.message).toContain('响应读取失败');
         expect(failure.message).not.toContain('private');
         expect(hosts()).toEqual([HTML, LIST, RPC, UK]);
+    });
+    it.each([true, false])('成功 headers 后慢正文遵循单次超时，再换线且不采用迟到正文（transport obeys abort=%s）', async obeysAbort => {
+        fetchMock.mockImplementationOnce(async (_url, init) => new Response(new ReadableStream<Uint8Array>({start(stream) {
+            if (obeysAbort) init!.signal!.addEventListener('abort', () => stream.error(init!.signal!.reason), {once: true});
+            else setTimeout(() => {stream.enqueue(new TextEncoder().encode(JSON.stringify([['迟到正文']])));stream.close();}, 2100);
+        }}))).mockResolvedValueOnce(response(['按时后备译文']));
+        const pending = api.translateGoogleOwnerTexts(['Slow body'], 'en', 'zh', new AbortController().signal);
+        await vi.advanceTimersByTimeAsync(1999);
+        expect(hosts()).toEqual([HTML]);
+        await vi.advanceTimersByTimeAsync(201);
+        await expect(pending).resolves.toEqual(['按时后备译文']);
+        expect(hosts()).toEqual([HTML, LIST]);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+    it('正文读取拒绝发生在取消之后时保留调用方原因，并停止后续入口', async () => {
+        const controller = new AbortController(), reason = new Error('left the document');
+        const fetched = new Promise<void>(resolve => fetchMock.mockImplementationOnce(async (_url, init) => {
+            const result = new Response(new ReadableStream({start(stream) {
+                init!.signal!.addEventListener('abort', () => stream.error(init!.signal!.reason), {once: true});
+            }}));
+            resolve();return result;
+        }));
+        const pending = api.translateGoogleOwnerTexts(['Cancelled body'], 'en', 'zh', controller.signal);
+        const rejected = expect(pending).rejects.toBe(reason);
+        await fetched;controller.abort(reason);await rejected;
+        expect(hosts()).toEqual([HTML]);
+        expect(vi.getTimerCount()).toBe(0);
     });
     it('每个接口最多两秒，四个候选共享八秒总预算', async () => {
         const signals: AbortSignal[] = [];
@@ -416,12 +704,32 @@ describe('Google 所有入口共享限流与恢复', () => {
     });
     it('收集、HTTP 排队与短退避共用 caller 截止时间，预算装不下 429 等待时不发恢复请求', async () => {
         fetchMock.mockResolvedValue(response('', 429, {'Retry-After': '1'}));
-        const failure = await flush(api.default({origin: 'Hello', sourceLanguage: 'en', targetLanguage: 'zh', requestTimeoutMs: 1000})).catch(error => error);
+        const failure = await flush(api.default(withProviderSnapshot({origin: 'Hello', sourceLanguage: 'en', targetLanguage: 'zh', requestTimeoutMs: 1000}, {from: 'auto', to: 'zh-Hans'}))).catch(error => error);
         expect(failure).toMatchObject({statusCode: 429, retryAfterMs: 1000});
         expect(fetchMock).toHaveBeenCalledOnce();
         fetchMock.mockClear();
-        await expect(flush(api.translateGoogleTexts(['No budget'], 'en', 'zh', undefined, 0))).rejects.toThrow('请求超时');
+        const immediateZero = api.translateGoogleTexts(['No budget'], 'en', 'zh', undefined, 0);
+        expect(vi.getTimerCount()).toBe(0);
+        await expect(immediateZero).rejects.toThrow('请求超时');
+        const immediateNegative = api.translateGoogleTexts(['Negative budget'], 'en', 'zh', undefined, -10);
+        expect(vi.getTimerCount()).toBe(0);
+        await expect(immediateNegative).rejects.toThrow('请求超时');
+        const abortedController = new AbortController();
+        abortedController.abort();
+        await expect(api.translateGoogleTexts(['Aborted zero'], 'en', 'zh', abortedController.signal, 0)).rejects.toMatchObject({name: 'AbortError'});
         expect(fetchMock).not.toHaveBeenCalled(); expect(vi.getTimerCount()).toBe(0);
+    });
+    it('允许显式超时预算超过默认 8 秒（上限至免费池总超时），未传时仍默认 8 秒', async () => {
+        fetchMock
+            .mockResolvedValueOnce(response('', 429, {'Retry-After': '9'}))
+            .mockResolvedValueOnce(response([['十二秒预算译文']]));
+        await expect(flush(api.translateGoogleTexts(['Extended budget'], 'en', 'zh', undefined, 12_000))).resolves.toEqual(['十二秒预算译文']);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+
+        fetchMock.mockReset();
+        fetchMock.mockResolvedValue(response('', 429, {'Retry-After': '9'}));
+        await expect(flush(api.translateGoogleTexts(['Default 8s budget'], 'en', 'zh'))).rejects.toMatchObject({statusCode: 429, retryAfterMs: 9_000});
+        expect(fetchMock).toHaveBeenCalledOnce();
     });
     it('退避等待中取消立即回收队列，不产生恢复 fetch，也不遗留 timer/listener', async () => {
         fetchMock.mockResolvedValue(response('', 429, {'Retry-After': '1'}));
@@ -486,6 +794,142 @@ describe('Google 动态优先级', () => {
 });
 
 describe('Google 合批取消所有权', () => {
+    it.each(['resolve', 'reject'] as const)('取消 owner 后等待真实 HTTP %s，再归还用户并发槽', async settlement => {
+        let settle!: (response: Response) => void;
+        let fail!: (error: unknown) => void;
+        fetchMock.mockImplementationOnce(() => new Promise((resolve, reject) => {settle = resolve; fail = reject;}))
+            .mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(() => '下一条译文')));
+        const {start} = await scheduledGoogle();
+        const owner = new AbortController();
+        const first = start('First readable paragraph', owner.signal).catch(error => error);
+        await vi.advanceTimersByTimeAsync(120);
+        expect(fetchMock).toHaveBeenCalledOnce();
+        owner.abort();
+        await expect(first).resolves.toMatchObject({name: 'AbortError'});
+        const next = start('Next readable paragraph');
+        try {
+            await vi.advanceTimersByTimeAsync(200);
+            expect(fetchMock).toHaveBeenCalledOnce();
+        } finally {
+            if (settlement === 'resolve') settle(response([['迟到译文']]));
+            else fail(new TypeError('Physical HTTP stopped after owner cancellation'));
+            await vi.advanceTimersByTimeAsync(200);
+            await expect(next).resolves.toBe('下一条译文');
+        }
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('owner 总超时立即返回，真实请求结算前仍占用户并发槽', async () => {
+        let fail!: (error: unknown) => void;
+        fetchMock.mockImplementationOnce(() => new Promise((_resolve, reject) => {fail = reject;}))
+            .mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(() => '后续译文')));
+        const {start} = await scheduledGoogle();
+        const first = start('Slow readable paragraph', undefined, 500).catch(error => error);
+        await vi.advanceTimersByTimeAsync(500);
+        await expect(first).resolves.toMatchObject({message: expect.stringContaining('请求超时')});
+        expect(fetchMock.mock.calls[0]![1]!.signal!.aborted).toBe(true);
+        const next = start('Another readable paragraph');
+        try {
+            await vi.advanceTimersByTimeAsync(200);
+            expect(fetchMock).toHaveBeenCalledOnce();
+        } finally {
+            fail(new TypeError('Physical HTTP settled after timeout'));
+            await vi.advanceTimersByTimeAsync(200);
+            await expect(next).resolves.toBe('后续译文');
+        }
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('取消一个共享批次 owner 后，它的用户并发槽仍等整批真实响应结束', async () => {
+        let settle!: (response: Response) => void;
+        fetchMock.mockImplementationOnce(() => new Promise(resolve => {settle = resolve;}))
+            .mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(() => '第三条译文')));
+        const {start} = await scheduledGoogle(2);
+        const owner = new AbortController();
+        const first = start('First owner prose', owner.signal).catch(error => error);
+        const second = start('Second owner prose');
+        await vi.advanceTimersByTimeAsync(120);
+        expect(requestData(...fetchMock.mock.calls[0]!).texts).toHaveLength(2);
+        owner.abort(); await expect(first).resolves.toMatchObject({name: 'AbortError'});
+        expect(fetchMock.mock.calls[0]![1]!.signal!.aborted).toBe(false);
+        const third = start('Third owner prose');
+        try {
+            await vi.advanceTimersByTimeAsync(200);
+            expect(fetchMock).toHaveBeenCalledOnce();
+        } finally {
+            settle(response([['第一条译文', '第二条译文']]));
+            await expect(second).resolves.toBe('第二条译文');
+            await vi.advanceTimersByTimeAsync(200);
+            await expect(third).resolves.toBe('第三条译文');
+        }
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('取消读取正文中的 owner 后保持并发槽，直到真实响应正文结束', async () => {
+        let finishBody!: (body: string) => void;
+        const firstResponse = response([['译文']]);
+        firstResponse.text = vi.fn(() => new Promise<string>(resolve => {finishBody = resolve;}));
+        fetchMock.mockResolvedValueOnce(firstResponse)
+            .mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(() => '下一条译文')));
+        const {start} = await scheduledGoogle();
+        const owner = new AbortController();
+        const first = start('Paragraph with a slow response body', owner.signal).catch(error => error);
+        await vi.advanceTimersByTimeAsync(120);
+        expect(firstResponse.text).toHaveBeenCalledOnce();
+        owner.abort(); await expect(first).resolves.toMatchObject({name: 'AbortError'});
+        const next = start('Paragraph after a slow response body');
+        try {
+            await vi.advanceTimersByTimeAsync(200);
+            expect(fetchMock).toHaveBeenCalledOnce();
+        } finally {
+            finishBody(JSON.stringify([['迟到正文']]));
+            await vi.advanceTimersByTimeAsync(200);
+            await expect(next).resolves.toBe('下一条译文');
+        }
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([200, 500])('取消后迟到 HTTP %s headers 的正文也结束后才归还用户并发槽', async status => {
+        let finishFetch!: (value: Response) => void;
+        let finishBody!: (body: string) => void;
+        const lateResponse = response('', status);
+        lateResponse.text = vi.fn(() => new Promise<string>(resolve => {finishBody = resolve;}));
+        fetchMock.mockImplementationOnce(() => new Promise(resolve => {finishFetch = resolve;}))
+            .mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(() => '后续译文')));
+        const {start} = await scheduledGoogle();
+        const owner = new AbortController();
+        const first = start('Cancelled before response headers', owner.signal).catch(error => error);
+        await vi.advanceTimersByTimeAsync(120);
+        owner.abort(); await expect(first).resolves.toMatchObject({name: 'AbortError'});
+        const next = start('Paragraph after a late response');
+        finishFetch(lateResponse);
+        try {
+            await vi.advanceTimersByTimeAsync(200);
+            expect(lateResponse.text).toHaveBeenCalledOnce();
+            expect(fetchMock).toHaveBeenCalledOnce();
+        } finally {
+            finishBody(status === 200 ? JSON.stringify([['迟到译文']]) : 'Late provider failure');
+            await vi.advanceTimersByTimeAsync(200);
+            await expect(next).resolves.toBe('后续译文');
+        }
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('收集窗内取消的 owner 未持有任何物理批次，不阻塞下一个用户请求', async () => {
+        fetchMock.mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(() => '唯一译文')));
+        const {start} = await scheduledGoogle();
+        const owner = new AbortController();
+        const cancelled = start('Cancelled in collection window', owner.signal).catch(error => error);
+        owner.abort(); await expect(cancelled).resolves.toMatchObject({name: 'AbortError'});
+        const next = start('Remaining owner paragraph');
+        await vi.advanceTimersByTimeAsync(120);
+        await expect(next).resolves.toBe('唯一译文');
+        expect(fetchMock).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
     it('许可交付到 fetch 前取消或越过绝对截止时间时归还许可并发送零请求', async () => {
         vi.setSystemTime(0);
         const owner = new AbortController();
@@ -612,4 +1056,55 @@ describe('Google owner-local native array transport', () => {
         expect(new URLSearchParams(String(fetchMock.mock.calls[1]![1]!.body)).getAll('q')).toEqual(['First prose', 'Second prose']);
         expect(vi.getTimerCount()).toBe(0);
     });
+
+    it('honors an explicit requestTimeoutMs budget on owner-local batches', async () => {
+        fetchMock.mockImplementation((_url, init) => new Promise((_resolve, reject) => {
+            init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), {once: true});
+        }));
+        const pending = api.translateGoogleOwnerTexts(['First prose'], 'en', 'zh-Hans', new AbortController().signal, undefined, 600).catch(error => error);
+        await vi.advanceTimersByTimeAsync(600);
+        const error = await pending;
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toContain('请求超时（0.6 秒）');
+        expect(fetchMock).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+});
+
+it('Google 错误正文以流式方式检查完整内容，不把大错误体整段转为字符串', async () => {
+    const encoder = new TextEncoder();
+    const prefix = encoder.encode('x'.repeat(65536));
+    let reads = 0;
+    const stream = new ReadableStream<Uint8Array>({pull(controller) {
+        reads++;
+        if (reads <= 64) controller.enqueue(prefix);
+        else if (reads === 65) controller.enqueue(encoder.encode('"xs'));
+        else if (reads === 66) controller.enqueue(encoder.encode('rf"'));
+        else controller.close();
+    }});
+    const rejected = new Response(stream, {status: 400});
+    const text = vi.spyOn(rejected, 'text');
+    fetchMock.mockResolvedValueOnce(rejected).mockResolvedValueOnce(response(['后备译文']));
+    await expect(flush(api.translateGoogleText('Source', 'en', 'zh'))).resolves.toBe('后备译文');
+    expect(reads).toBe(67); expect(text).not.toHaveBeenCalled();
+    expect(hosts()).toEqual([HTML, LIST]);
+});
+
+it.each(['close', 'error'] as const)('Google 错误流 owner 已取消时仍持槽直到真实 %s', async outcome => {
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    const rejected = new Response(new ReadableStream<Uint8Array>({start(controller) {body = controller;}}), {status: 500});
+    fetchMock.mockResolvedValueOnce(rejected)
+        .mockImplementation(async (url, init) => successfulResponse(url, requestData(url, init).texts.map(() => '下一条译文')));
+    const {start} = await scheduledGoogle(); const owner = new AbortController();
+    const first = start('Slow error body', owner.signal).catch(error => error);
+    await vi.advanceTimersByTimeAsync(120); expect(rejected.body?.locked).toBe(true);
+    owner.abort(); await expect(first).resolves.toMatchObject({name: 'AbortError'});
+    const next = start('Next request');
+    try {await vi.advanceTimersByTimeAsync(200); expect(fetchMock).toHaveBeenCalledOnce();}
+    finally {
+        if (outcome === 'close') {body.enqueue(new TextEncoder().encode('late error')); body.close();}
+        else body.error(new Error('late stream error'));
+        await vi.advanceTimersByTimeAsync(200); await expect(next).resolves.toBe('下一条译文');
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2); expect(vi.getTimerCount()).toBe(0);
 });

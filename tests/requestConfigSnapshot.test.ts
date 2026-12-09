@@ -1,8 +1,5 @@
 import {describe, expect, it, vi} from 'vitest';
 import {
-    TRANSLATION_MODEL_USAGE_OBSERVER,
-    TRANSLATION_PROVIDER_CONFIG,
-    TRANSLATION_REQUEST_CONTROL,
     attachTranslationModelUsageObserver,
     attachTranslationProviderConfig,
     attachTranslationRequestControl,
@@ -10,16 +7,24 @@ import {
     getTranslationRequestScheduler,
     createTranslationProviderConfigSnapshot,
     createTranslationRequestSnapshot,
+    markTranslationRemainingBudget,
     getTranslationProviderConfig,
+    requireTranslationProviderConfig,
+    getTranslationProviderLanguages,
     getTranslationRequestControl,
     attachTranslationRouteObserver,
     reportTranslationModelUsage,
     reportTranslationModelUsageFailure,
     reportTranslationRoute,
-    TRANSLATION_ROUTE_OBSERVER,
     getTranslationGlossaryTerms,
     getTranslationGlossarySourceText,
+    getTranslationGlossarySourceSlots,
+    allowUnchangedTranslationResult,
+    isUnchangedTranslationResultAllowed,
+    markImageTextBatch,
+    isImageTextBatch,
 } from '@/src/services/translation/requestSnapshot';
+import {TRANSLATION_MODEL_USAGE_OBSERVER, TRANSLATION_PROVIDER_CONFIG, TRANSLATION_REQUEST_CONTROL, TRANSLATION_REQUEST_SCHEDULER, TRANSLATION_ROUTE_OBSERVER, TRANSLATION_REMAINING_BUDGET} from '@/src/services/translation/types';
 import {createTranslationRequestScheduler} from '@/src/services/translation/requestScheduler';
 import {parseTranslationSlots, serializeTranslationSlots} from '@/src/core/translation/public';
 import type {TranslationConfigSource} from '@/src/services/translation/types';
@@ -61,6 +66,49 @@ function configSource(overrides: Partial<TranslationConfigSource> = {}): Transla
 }
 
 describe('translation provider request config snapshot', () => {
+    it.each(['chrome', 'firefox', 'userscript'])('%s 同图批次受平台和内部标记共同约束，JSON、自报字段和逐条回退不能启用', browser => {
+        vi.stubEnv('BROWSER', browser);
+        try {
+            const request = markImageTextBatch({origin: ['First.', 'Second.']});
+            for (const internal of [request, {...request}, createTranslationRequestSnapshot(request)]) {
+                expect(isImageTextBatch(internal)).toBe(browser !== 'userscript');
+            }
+            for (const ordinary of [JSON.parse(JSON.stringify(request)), {origin: request.origin, imageTextBatch: true}, {...request, origin: 'First.'}]) {
+                expect(isImageTextBatch(ordinary)).toBe(false);
+            }
+        } finally {vi.unstubAllEnvs();}
+    });
+    it('图片原样响应策略随内部快照和展开保留，公开字段与 JSON 无法附加策略', () => {
+        const request = allowUnchangedTranslationResult({origin: 'Original English sentence.'});
+        for (const internal of [request, {...request}, createTranslationRequestSnapshot(request)]) {
+            expect(isUnchangedTranslationResultAllowed(internal)).toBe(true);
+        }
+        for (const publicRequest of [null, undefined, false, '', {acceptUnchangedResult: true}, JSON.parse(JSON.stringify(request))]) {
+            expect(isUnchangedTranslationResultAllowed(publicRequest)).toBe(false);
+        }
+    });
+    it.each(['chrome', 'userscript'])('保留 %s 的用户术语和严格槽原文，自动文档字面值仅用于扩展构建', browser => {
+        vi.stubEnv('BROWSER', browser);
+        try {
+            const snapshot = createTranslationProviderConfigSnapshot(configSource({glossaryEnabled: true,
+                glossaryLibraries: [{id: 'one', name: 'One', enabled: true, sourceLanguage: '', targetLanguage: '', domains: [],
+                    entries: [{id: 'agent', source: 'agent', target: '智能体', caseSensitive: false}]}],
+                glossaryTerms: [{source: 'agent', target: '智能体'}],
+                glossaryMatchContext: {context: 'document', sourceLanguage: 'en', targetLanguage: 'zh-Hans', glossaryIds: ['one']},
+            }));
+            const origins = ['Use agent with 𝑛 ∈ ℎ.'];
+            const slots = serializeTranslationSlots(origins, 'build_boundary');
+            expect(getTranslationGlossarySourceText(slots.payload)).toEqual(origins);
+            for (const source of [origins, slots.payload]) {
+                expect(getTranslationGlossaryTerms(snapshot, source)).toEqual(browser === 'userscript'
+                    ? [{source: 'agent', target: '智能体'}]
+                    : [{source: 'agent', target: '智能体'}, {source: '𝑛', target: '𝑛'}, {source: '∈', target: '∈'}, {source: 'ℎ', target: 'ℎ'}]);
+            }
+            expect(getTranslationGlossaryTerms({...snapshot, glossaryMatchContext: {...snapshot.glossaryMatchContext!, context: 'page'}}, origins))
+                .toEqual([{source: 'agent', target: '智能体'}]);
+        } finally {vi.unstubAllEnvs();}
+    });
+
     it('原生合批偏好在 provider 配置快照中默认开启并隔离后续编辑', () => {
         const preferences = {google: false, microsoft: true};
         const snapshot = createTranslationProviderConfigSnapshot(configSource({nativeBatchTranslationEnabled: preferences}));
@@ -141,13 +189,20 @@ describe('translation provider request config snapshot', () => {
     it('keeps the scheduler and immutable request identity inside trusted process-local context', () => {
         const scheduler = createTranslationRequestScheduler(() => ({}));
         const identity = {service: 'aiSdk', model: 'model-a'};
-        const request = attachTranslationRequestScheduler({origin: 'hello'}, scheduler, identity);
+        const lease = {holdUntil: vi.fn()};
+        const request = attachTranslationRequestScheduler({origin: 'hello'}, scheduler, identity, lease);
         identity.model = 'model-b';
         const context = getTranslationRequestScheduler(request)!;
         expect(context.scheduler).toBe(scheduler);
+        expect(context.lease).toBe(lease);
         expect(context.identity).toEqual({service: 'aiSdk', model: 'model-a'});
         expect(Object.isFrozen(context)).toBe(true);
         expect(Object.isFrozen(context.identity)).toBe(true);
+        expect(Object.getOwnPropertyDescriptor(request, TRANSLATION_REQUEST_SCHEDULER)?.enumerable).toBe(true);
+        for (const copy of [createTranslationRequestSnapshot(request), {...request}]) {
+            expect(getTranslationRequestScheduler(copy)).toBe(context);
+            expect(getTranslationRequestScheduler(copy)!.lease).toBe(lease);
+        }
         expect(JSON.stringify(request)).toBe('{"origin":"hello"}');
         expect(getTranslationRequestScheduler(attachTranslationRequestScheduler({}, scheduler))!.identity).toBeUndefined();
         for (const untrusted of [null, 'invalid', {}, {scheduler, identity}, JSON.parse(JSON.stringify(request))]) {
@@ -177,13 +232,45 @@ describe('translation provider request config snapshot', () => {
 
     it('matches pure source slots without protocol boundaries and leaves malformed or literal markers intact', () => {
         const packet = serializeTranslationSlots(['agent', 'An agent works.'], 'Case_1-x');
+        expect(getTranslationGlossarySourceSlots(packet.payload)).toEqual({packet, texts: ['agent', 'An agent works.']});
         expect(getTranslationGlossarySourceText(packet.payload)).toEqual(['agent', 'An agent works.']);
         expect(getTranslationGlossarySourceText(['plain', packet.payload])).toEqual(['plain', 'agent', 'An agent works.']);
         for (const text of [packet.payload.replace(packet.ends[0], ''), `${packet.payload} outside`,
             `literal ${packet.payload}`, '___FLUENTREAD_partial_0_BEGIN___agent']) {
+            expect(getTranslationGlossarySourceSlots(text)).toBeUndefined();
             expect(getTranslationGlossarySourceText(text)).toBe(text);
         }
     });
+    it('短命名空间的长正文不会分配按全文长度增长的边界表', () => {
+        const text = 'readable words. '.repeat(15000);
+        const packet = serializeTranslationSlots([text], 'short');
+        const NativeArray = globalThis.Uint32Array;
+        const allocations: number[] = [];
+        vi.stubGlobal('Uint32Array', new Proxy(NativeArray, {
+            construct(target, args) {
+                if (typeof args[0] === 'number') allocations.push(args[0]);
+                return Reflect.construct(target, args);
+            },
+        }));
+        try {
+            expect(getTranslationGlossarySourceSlots(packet.payload)).toEqual({packet, texts: [text]});
+            expect(allocations.length).toBeGreaterThan(0);
+            expect(Math.max(...allocations)).toBeLessThan(256);
+        } finally { vi.unstubAllGlobals(); }
+    });
+    it('正文中的完整重复前缀不能冒充外层槽边界', () => {
+        const start = '___FLUENTREAD_x_0_BEGIN___';
+        const end = '___FLUENTREAD_x_0_END___';
+        const malformed = `${start} ${start} text ${end}`;
+        expect(getTranslationGlossarySourceSlots(malformed)).toBeUndefined();
+        expect(getTranslationGlossarySourceText(malformed)).toBe(malformed);
+    });
+    it('当合法前缀覆盖长正文时仍正确恢复来源和字面重叠标记', () => {
+        const texts = ['a'.repeat(5000), '___FLUENTREAD_literal_999_BEGIN___ and readable source'];
+        const packet = serializeTranslationSlots(texts, 'literal');
+        expect(getTranslationGlossarySourceSlots(packet.payload)).toEqual({packet, texts});
+    });
+
     it('keeps out-of-range and nonstandard literal markers inside their source slots', () => {
         const sources = ['An agent reads ___FLUENTREAD_literal_999_BEGIN___example___FLUENTREAD_literal_999_END___ and ___FLUENTREAD_literal_01_BEGIN___text___FLUENTREAD_literal_01_END___.',
             'The next source explains translation settings.'];
@@ -385,6 +472,41 @@ describe('translation provider request config snapshot', () => {
         expect(JSON.stringify(attached)).toBe('{"origin":"hello"}');
     });
 
+    it('沿用附着对象身份而不执行 lazy fallback，消息复制仍保留可信 symbol', () => {
+        const snapshot = createTranslationProviderConfigSnapshot(configSource());
+        const fallback = vi.fn(() => {throw new Error('unused fallback');});
+        const message = attachTranslationProviderConfig({origin: 'hello'}, snapshot);
+
+        expect(getTranslationProviderConfig(message, fallback)).toBe(snapshot);
+        expect(getTranslationProviderConfig(createTranslationRequestSnapshot(message), fallback)).toBe(snapshot);
+        expect(fallback).not.toHaveBeenCalled();
+        expect(JSON.stringify(message)).toBe('{"origin":"hello"}');
+    });
+
+    it('仅在缺失可信 symbol 时同步调用一次 factory，不接受同名 JSON 字段或跨调用保存结果', () => {
+        const snapshot = createTranslationProviderConfigSnapshot(configSource());
+        for (const message of [undefined, null, 'not-an-object', {}, {TRANSLATION_PROVIDER_CONFIG: snapshot}]) {
+            const fallback = vi.fn(() => snapshot);
+            const result = getTranslationProviderConfig(message, fallback);
+            expect(fallback).toHaveBeenCalledOnce();
+            expect(result).toBe(snapshot);
+        }
+        const next = createTranslationProviderConfigSnapshot(configSource({service: 'next'}));
+        const changingFallback = vi.fn().mockReturnValueOnce(snapshot).mockReturnValueOnce(next);
+        expect(getTranslationProviderConfig({}, changingFallback)).toBe(snapshot);
+        expect(getTranslationProviderConfig({}, changingFallback)).toBe(next);
+        expect(changingFallback).toHaveBeenCalledTimes(2);
+    });
+
+    it('同步原样抛出 miss factory 的异常而不替换或重复调用', () => {
+        const failure = new Error('snapshot unavailable');
+        const fallback = vi.fn(() => {throw failure;});
+        let thrown: unknown;
+        try {getTranslationProviderConfig({}, fallback);} catch (error) {thrown = error;}
+        expect(thrown).toBe(failure);
+        expect(fallback).toHaveBeenCalledOnce();
+    });
+
     it('keeps abort ownership process-local and out of runtime JSON', () => {
         const controller = new AbortController();
         const message = attachTranslationRequestControl({origin: 'hello'}, {
@@ -501,4 +623,59 @@ describe('translation provider request config snapshot', () => {
         expect(observer.mock.calls[2][0]).not.toHaveProperty('statusCode');
         expect(observer.mock.calls[3][0]).not.toHaveProperty('actualModel');
     });
+});
+
+
+describe('provider 显式配置边界', () => {
+    it.each([undefined, null, 'invalid', {}, {origin: 'Hello'}])('缺少快照时明确拒绝 %j', message => {
+        expect(() => requireTranslationProviderConfig(message)).toThrow('缺少配置快照');
+        try {
+            requireTranslationProviderConfig(message);
+        } catch (error) {
+            expect(error).toMatchObject({code: 'TRANSLATION_PROVIDER_CONFIG_REQUIRED'});
+        }
+    });
+
+    it('保留调用边界的原快照并从同一快照解析语言缺省及请求覆盖', () => {
+        const source = configSource({from: 'en', to: 'zh-Hant'});
+        const snapshot = createTranslationProviderConfigSnapshot(source);
+        const request = attachTranslationProviderConfig({origin: 'Hello'}, snapshot);
+        source.from = 'ja';
+        source.to = 'en';
+        expect(requireTranslationProviderConfig(request)).toBe(snapshot);
+        expect(getTranslationProviderLanguages(request)).toEqual({sourceLanguage: 'en', targetLanguage: 'zh-Hant'});
+        expect(getTranslationProviderLanguages(attachTranslationProviderConfig({sourceLanguage: 'fr', targetLanguage: 'zh-CN'}, snapshot)))
+            .toEqual({sourceLanguage: 'fr', targetLanguage: 'zh-Hans'});
+    });
+});
+
+
+it('请求快照保留进程内剩余预算标记，runtime/JSON 投影不会伪造该权限', () => {
+    const marked = markTranslationRemainingBudget({origin: 'Source', requestTimeoutMs: 125});
+    const copied = createTranslationRequestSnapshot(marked);
+    expect(copied.requestTimeoutMs).toBe(125);
+    expect(copied[TRANSLATION_REMAINING_BUDGET]).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(copied, TRANSLATION_REMAINING_BUDGET))
+        .toEqual(Object.getOwnPropertyDescriptor(marked, TRANSLATION_REMAINING_BUDGET));
+    expect(JSON.parse(JSON.stringify(marked))).toEqual({origin: 'Source', requestTimeoutMs: 125});
+    expect(Object.getOwnPropertySymbols(JSON.parse(JSON.stringify(marked)))).toEqual([]);
+});
+
+it('组合请求的成员与策略在捕获后不受设置页原地编辑影响', () => {
+    const source = configSource({compositeTranslationProviders: [{
+        id: 'composite:study', name: '学习组合', strategy: 'sequential',
+        services: ['google', 'aiSdk'], timeoutMs: 30_000,
+    }]});
+    const snapshot = createTranslationProviderConfigSnapshot(source);
+    const profile = source.compositeTranslationProviders![0];
+    profile.services.reverse();
+    profile.services.push('microsoft');
+    profile.name = '改名';
+    profile.timeoutMs = 60_000;
+    expect(snapshot.compositeTranslationProviders![0]).toEqual({
+        id: 'composite:study', name: '学习组合', strategy: 'sequential',
+        services: ['google', 'aiSdk'], timeoutMs: 30_000,
+    });
+    expect(Object.isFrozen(snapshot.compositeTranslationProviders![0])).toBe(true);
+    expect(Object.isFrozen(snapshot.compositeTranslationProviders![0].services)).toBe(true);
 });

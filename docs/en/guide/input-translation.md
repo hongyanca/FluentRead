@@ -1,59 +1,42 @@
-# Input translation
+# Input field translation
 
-Write in one language and translate inside the input field. Replace the original or keep both languages for a bilingual reply.
+Write in your own language inside chats, emails, or comments, then tap <kbd>Space</kbd> three times to translate in place—it never auto-sends (off by default). Enable in **Settings → Translation & Interaction → Input & Writing → Input fields**.
 
-<GuideVisual kind="input" en />
+<LiveDemo kind="input-live" en />
 
-## Try the display
+## Quick start
 
-<TranslationDemo en variant="input" />
+1. Open **Settings → Translation & Interaction → Input & Writing → Input fields** and turn it on.
+2. Pick your **target language**, **trigger**, and **output mode**. Unless customized, it uses your default webpage provider.
+3. Type your message, tap <kbd>Space</kbd> three times (or press your custom shortcut), review the result, and send when ready.
 
-This example uses fixed text. It does not read your input or call a provider.
+::: info Built-in safeguards
+Password inputs and code editors are excluded automatically. Press <kbd>Esc</kbd>, click **Cancel**, or keep typing to abort a pending translation.
+:::
 
-## Set up the feature
+## Output modes
 
-Open **Settings → Translation → Input translation**, enable it, and choose the target language, trigger, and output mode. Provider settings reuse your existing saved connections; the default follows page translation unless you choose a separate service.
+| Mode | Result inside the box | Best for |
+| --- | --- | --- |
+| Replace original (default) | Replaces your draft directly with the translation | Everyday chat, email, GitHub comments |
+| Original first, then translation | Keeps your original and appends the translation below | Cross-language collaboration |
+| Translation first, then original | Places the translation on top with your original below | Foreign readers first, original for reference |
 
-## Translate what you type
+- Bilingual output requires multi-line inputs; single-line boxes keep your original text and show why.
+- To undo, click **Restore original** in the toast before editing again. If a rich-text editor blocks direct writing, copy from the toast and paste.
 
-Write in a regular input or a supported rich-text editor. Use your configured trigger: three consecutive spaces, equals signs, or hyphens. Existing **Ctrl+Enter** preferences remain supported.
+## Triggers & prompts
 
-The time between consecutive presses defaults to 1,000 milliseconds and can be adjusted from 200 to 2,000 milliseconds under **Press speed**. Key repeats and input-method composition do not count as triple presses.
+- **Trigger & timing**: Supports triple <kbd>Space</kbd> / <kbd>=</kbd> / <kbd>-</kbd> or any custom shortcut (legacy <kbd>Ctrl</kbd> + <kbd>Enter</kbd> still works). Adjust **Triple-press speed** (`200–2000 ms`, default `600 ms`) to balance speed against accidental triggers; held keys and IME composition are ignored.
+- **Custom AI prompt**: When using an AI provider, click **Edit from default prompt** to tune tone with these placeholders:
+  - <code v-pre>{{origin}}</code> for your source text
+  - <code v-pre>{{to}}</code> for the target language
 
-<details class="guide-details">
-<summary>Keep both languages</summary>
-
-## Keep both languages
-
-| Output | Result |
-| --- | --- |
-| Replace original | The translation replaces the input |
-| Original first | Keep the original and append the translation on a new line |
-| Translation first | Put the translation before the original |
-
-Bilingual output needs an input that supports multiple lines. In a single-line input, FluentRead preserves the original and explains the limitation. Existing formatting in supported rich-text editors is preserved through their input flow.
-
-</details>
-
-## Cancel or restore
-
-Press **Esc** while translating to cancel writing back. If you keep editing, a late result will not overwrite the newer text.
-
-After translation, use **Restore original** in the success message before making another edit. Rich-text restoration restores the text; use the editor's Undo to recover formatting such as links and mentions.
-
-Password fields and code editors are excluded. Translation does not send your reply.
-
-<details class="guide-details">
-<summary>AI prompts</summary>
-
-## AI prompts
-
-Choose an AI service and model if you need a particular tone. The optional prompt uses <code v-pre>{{origin}}</code> for the original input and <code v-pre>{{to}}</code> for the target language. An empty prompt uses the built-in default. Changing settings does not automatically enable the feature.
-
-</details>
-
-## Related guides
-
-- [Writing assistant](/en/guide/writing-assistant)
-- [Translation providers](/en/config/translation-engines)
-- [Shortcuts & triggers](/en/guide/custom-hotkey)
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/writing-assistant">Writing assistant →</a>
+    <a href="/en/config/translation-engines">Providers &amp; models →</a>
+    <a href="/en/guide/custom-hotkey">Shortcuts →</a>
+  </div>
+</div>

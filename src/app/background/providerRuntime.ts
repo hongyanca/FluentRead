@@ -9,30 +9,56 @@ import {
     formatConnectionTestError,
     runTranslationServiceConnectionTest,
 } from '@/src/providers/translation/connectionTest';
-import {getFreeTranslationWeightSnapshot} from '@/src/providers/translation/free-translation';
+import {fetchProviderModelCatalog} from '@/src/providers/translation/modelCatalog';
+import {getFreeTranslationWeightSnapshot as readFreeTranslationWeightSnapshot} from '@/src/providers/translation/free-translation';
 import {config, configReady} from '@/src/services/config/store';
 import {createConnectionTestHandler} from './handlers/connectionTest';
+import {createModelCatalogHandler} from './handlers/modelCatalog';
 import {createVisionProbeHandlers} from './handlers/visionProbe';
 import {modelVisionProbe} from '@/src/app/translation/visionProbeRuntime';
 import {resolveConfiguredModel, servicesType} from '@/src/core/config/catalog';
-import {modelUsageRepository} from '@/src/platform/storage/modelUsageRepository';
+import {getModelUsageRepository} from '@/src/platform/storage/modelUsageRepository';
 import {translationRequestScheduler} from '@/src/app/translation/runtime';
 import {createTranslationProviderConfigSnapshot} from '@/src/services/translation/requestSnapshot';
 import {resolveTranslationRequestModel} from '@/src/services/translation/broker';
 import type {FreeTranslationProviderId} from '@/src/core/config/freeTranslation';
 
-export {formatConnectionTestError, getFreeTranslationWeightSnapshot};
+export {formatConnectionTestError};
+
+/** 后台组合根冻结设置后注入权重查询，provider 不读取全局配置。 */
+export function getFreeTranslationWeightSnapshot() {
+    return readFreeTranslationWeightSnapshot(createTranslationProviderConfigSnapshot(config));
+}
 
 export function createProviderTestRuntimeHandlers() {
-    return [createConnectionTestHandler({ready: configReady,
-        runConnectionTest: runTranslationServiceConnectionTestWithUsage, formatError: formatConnectionTestError}),
+    return [
+        createConnectionTestHandler({
+            ready: configReady,
+            runConnectionTest: runTranslationServiceConnectionTestWithUsage,
+            formatError: formatConnectionTestError,
+        }),
+        createModelCatalogHandler({
+            ready: configReady,
+            fetchModels: fetchProviderModelCatalogWithSnapshot,
+            formatError: formatConnectionTestError,
+        }),
         ...createVisionProbeHandlers({ready: configReady, getConfig: () => config,
             isSettingsUrl: url => url.split(/[?#]/u)[0] === browser.runtime.getURL('/options.html'),
-            resolve: modelVisionProbe.resolve})];
+            resolve: modelVisionProbe.resolve}),
+    ];
+}
+
+export function fetchProviderModelCatalogWithSnapshot(service: string, keyIndex?: number, keyRevision?: string) {
+    const snapshot = createTranslationProviderConfigSnapshot(config);
+    return fetchProviderModelCatalog(service, {
+        config: snapshot,
+        keyIndex,
+        keyRevision,
+    });
 }
 
 export function runTranslationServiceConnectionTestWithUsage(service: string, keyIndex?: number, keyRevision?: string, freeProviderId?: FreeTranslationProviderId) {
-    const usageGeneration = modelUsageRepository.captureGeneration();
+    const usageGeneration = getModelUsageRepository().captureGeneration();
     const snapshot = createTranslationProviderConfigSnapshot(config);
     return runTranslationServiceConnectionTest(service, {
         configuredModel: resolveConfiguredModel(snapshot.model[service], snapshot.customModel[service]),
@@ -41,7 +67,7 @@ export function runTranslationServiceConnectionTestWithUsage(service: string, ke
         keyRevision,
         freeProviderId,
         recordModelUsage: async (events) => {
-            await modelUsageRepository.recordMany(events, usageGeneration);
+            await getModelUsageRepository().recordMany(events, usageGeneration);
         },
         warn: (message, error) => console.warn(message, error),
         requestScheduler: translationRequestScheduler,

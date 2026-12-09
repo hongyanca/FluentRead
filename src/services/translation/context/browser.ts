@@ -2,7 +2,7 @@
  * @file src/services/translation/context/browser.ts
  *
  * 文件职责：从当前浏览器页面捕获隐私受限、大小受控的翻译上下文，为页面摘要和大模型翻译提供可读背景。
- * 主要内容：克隆并清洗 DOM，排除表单、隐藏、脚本和敏感属性；大型页面有界捕获也检查根节点及祖先，避免绕过排除规则。优先使用 Defuddle 后回退正文提取，缓存 snapshot，并导出 getPageTranslationContext 与 resetPageTranslationContextCache。
+ * 主要内容：通过 importNode 克隆并清洗 DOM，排除表单、隐藏、脚本和敏感属性；大型页面有界捕获也检查根节点及祖先，先消耗包含空白的原始字符预算再归一化，避免绕过排除与开销边界。按需加载 Defuddle core 与结构化 Markdown 适配器，失败时回退正文提取，缓存 snapshot，并导出 getPageTranslationContext 与 resetPageTranslationContextCache。
  * 模块边界：本文件位于翻译 application service 层，负责用例编排和端口契约；不挂载页面 UI，且不应把某家供应商的网络细节扩散到 feature，具体 HTTP 协议由 providers/platform 实现。
  */
 
@@ -13,6 +13,8 @@ import {
     pageContextLimits,
     shouldUseBoundedPageCapture,
 } from './policy';
+import {resetPageDiscourseContext} from './pageDiscourse';
+import {loadReadablePageExtractor} from './readableExtractor';
 
 interface PageTranslationSnapshot {
     url: string;
@@ -37,7 +39,6 @@ interface PendingPageTranslationSnapshot {
 let cachedSnapshot: PageTranslationSnapshot | null = null;
 let pendingSnapshot: PendingPageTranslationSnapshot | null = null;
 let snapshotGeneration = 0;
-let defuddleModulePromise: Promise<typeof import('defuddle/full')> | null = null;
 
 const PAGE_CONTEXT_EXCLUDED_SELECTOR = [
     'script', 'style', 'noscript', 'template', 'svg', 'math', 'pre', 'code',
@@ -66,13 +67,14 @@ function sanitizePageContextSnapshot(root: ParentNode): void {
     // 步骤 2：剩余文章节点只保留文本结构；URL、data/event 与辅助输入属性都可能携带私密值。
     root.querySelectorAll('*').forEach((node) => {
         const element = node as Element;
-        if (!element.attributes || typeof element.removeAttribute !== 'function') return;
-        const names: string[] = [];
-        for (let index = 0; index < element.attributes.length; index += 1) {
-            const attribute = element.attributes.item(index);
-            if (attribute && SENSITIVE_SNAPSHOT_ATTRIBUTE.test(attribute.name)) names.push(attribute.name);
+        const attributes = element.attributes;
+        if (!attributes || typeof element.removeAttribute !== 'function') return;
+        for (let index = attributes.length - 1; index >= 0; index -= 1) {
+            const attribute = attributes.item(index);
+            if (attribute && SENSITIVE_SNAPSHOT_ATTRIBUTE.test(attribute.name)) {
+                element.removeAttribute(attribute.name);
+            }
         }
-        names.forEach((name) => element.removeAttribute(name));
     });
 }
 
@@ -102,10 +104,12 @@ function exceedsDefuddleBudget(doc: Document): boolean {
             const attributes = (current as Element).attributes;
             for (let index = 0; index < attributes.length; index += 1) {
                 const attribute = attributes.item(index);
-                if (attribute) markupCharacters += attribute.name.length + attribute.value.length;
+                // Native NamedNodeMap 在此无回调的有界索引内始终有对应属性。
+                markupCharacters += attribute!.name.length + attribute!.value.length;
             }
         }
-        else if (current.nodeType === 3) characters += current.nodeValue?.length ?? 0;
+        // 此 TreeWalker 仅遍历 Element 与 Text。
+        else characters += current.nodeValue!.length;
         if (shouldUseBoundedPageCapture({
             elements,
             textCharacters: characters,
@@ -117,15 +121,12 @@ function exceedsDefuddleBudget(doc: Document): boolean {
     return false;
 }
 
+// Called synchronously after exceedsDefuddleBudget has established a root and TreeWalker.
 function collectBoundedReadableText(doc: Document): string {
     const root = doc.querySelector?.('main, article, [role="main"]') || doc.body || doc.documentElement;
-    if (!root) return '';
     // TreeWalker 的过滤器不检查 root，也看不到 root 外的祖先。
     // 草稿、隐藏文章和扩展自有正文不能因有界捕获选择了它们作为根而进入提示词。
     if (root.closest?.(PAGE_CONTEXT_EXCLUDED_SELECTOR)) return '';
-    if (typeof doc.createTreeWalker !== 'function') {
-        return normalizePageText(root.textContent || '').slice(0, pageContextLimits.captureCharacters);
-    }
 
     const {showElement, showText, accept, reject} = nodeFilterConstants(doc);
     const walker = doc.createTreeWalker(root, showElement | showText, {
@@ -145,12 +146,10 @@ function collectBoundedReadableText(doc: Document): string {
     while (current && visited < pageContextLimits.captureNodes && characters < pageContextLimits.captureCharacters) {
         visited += 1;
         if (current.nodeType === 3) {
-            const value = current.nodeValue || '';
-            if (value.trim()) {
-                const remaining = pageContextLimits.captureCharacters - characters;
-                parts.push(value.slice(0, remaining));
-                characters += Math.min(value.length, remaining);
-            }
+            const value = current.nodeValue!;
+            const clipped = value.slice(0, pageContextLimits.captureCharacters - characters);
+            characters += clipped.length;
+            if (clipped.trim()) parts.push(clipped);
         }
         current = walker.nextNode();
     }
@@ -158,12 +157,14 @@ function collectBoundedReadableText(doc: Document): string {
 }
 
 function createDefuddleSnapshotDocument(): Document | null {
-    if (typeof document === 'undefined') return null;
 
     // 脱离页面的 document 可防止解析器读取或修改实时页面。
-    if (document.implementation?.createHTMLDocument && document.documentElement?.outerHTML) {
+    if (document.implementation?.createHTMLDocument && document.documentElement) {
         const snapshot = document.implementation.createHTMLDocument(document.title);
-        snapshot.documentElement.innerHTML = document.documentElement.outerHTML;
+        // 复制节点保留原有 HTML/SVG/MathML 语义，避免序列化后重新解析宿主字符串。
+        // 目标 document 没有浏览上下文；清洗后才会交给正文提取器，永不插回 live DOM。
+        const root = snapshot.importNode(document.documentElement, true);
+        snapshot.replaceChild(root, snapshot.documentElement);
         sanitizePageContextSnapshot(snapshot);
         return snapshot;
     }
@@ -191,8 +192,14 @@ function captureReadablePage(): CapturedReadablePage {
     let bodySnapshot: HTMLElement | null = null;
     if (!documentSnapshot) {
         try {
-            bodySnapshot = document.body?.cloneNode(true) as HTMLElement | null;
-            if (bodySnapshot) sanitizePageContextSnapshot(bodySnapshot);
+            const body = document.body;
+            // 克隆后的 body 已脱离祖先；先在原文档检查自身及祖先是否属于排除范围。
+            if (body && typeof body.closest === 'function' && !body.closest(PAGE_CONTEXT_EXCLUDED_SELECTOR)) {
+                const clone = body.cloneNode(true) as HTMLElement;
+                // 只有清洗成功才能发布回退副本；异常时绝不返回部分清洗的正文。
+                sanitizePageContextSnapshot(clone);
+                bodySnapshot = clone;
+            }
         } catch (error) {
             console.warn('[FluentRead] failed to capture detached body snapshot:', error);
         }
@@ -200,34 +207,20 @@ function captureReadablePage(): CapturedReadablePage {
     return {url, documentSnapshot, bodySnapshot, boundedText: null};
 }
 
-function loadDefuddleModule(): Promise<typeof import('defuddle/full')> {
-    if (defuddleModulePromise) return defuddleModulePromise;
-    const pending = import('defuddle/full');
-    const wrapped = pending.catch((error) => {
-        if (defuddleModulePromise === wrapped) defuddleModulePromise = null;
-        throw error;
-    });
-    defuddleModulePromise = wrapped;
-    return defuddleModulePromise;
-}
-
 async function extractReadablePageText(source: CapturedReadablePage): Promise<string> {
     if (source.boundedText !== null) return source.boundedText;
     try {
-        const {default: Defuddle, createMarkdownContent} = await loadDefuddleModule();
+        const extractor = await loadReadablePageExtractor();
         const snapshot = source.documentSnapshot;
 
-        if (snapshot) {
+        if (extractor && snapshot) {
+            const {Defuddle, createReadablePageMarkdown} = extractor;
             const result = await Promise.resolve(new Defuddle(snapshot, {
-                separateMarkdown: true,
                 url: source.url,
                 useAsync: false,
             }).parse());
 
-            if (result.contentMarkdown) return normalizePageMarkdown(result.contentMarkdown);
-            if (result.content && createMarkdownContent) {
-                return normalizePageMarkdown(createMarkdownContent(result.content, source.url));
-            }
+            if (result.content) return normalizePageMarkdown(createReadablePageMarkdown(result.content, snapshot));
         }
     } catch (error) {
         // 正文提取属于增强能力；解析器或 runtime 失败不能阻止正常翻译请求发送。
@@ -238,8 +231,7 @@ async function extractReadablePageText(source: CapturedReadablePage): Promise<st
     return normalizePageText(fallback?.innerText || fallback?.textContent || '');
 }
 
-async function getReadablePageSnapshot(): Promise<PageTranslationSnapshot | null> {
-    if (typeof document === 'undefined') return null;
+async function getReadablePageSnapshot(): Promise<PageTranslationSnapshot> {
 
     const url = currentUrl();
     if (cachedSnapshot?.url === url) return cachedSnapshot;
@@ -272,7 +264,6 @@ async function getReadablePageSnapshot(): Promise<PageTranslationSnapshot | null
 }
 
 function getDocumentDescription(): string {
-    if (typeof document === 'undefined') return '';
 
     for (const selector of [
         'meta[name="description"]',
@@ -294,13 +285,19 @@ export async function getPageTranslationContext(): Promise<string> {
 
     const snapshot = await getReadablePageSnapshot();
     return buildPageTranslationContext({
-        title: snapshot?.title,
-        description: snapshot?.description,
-        readableText: snapshot?.text,
+        title: snapshot.title,
+        description: snapshot.description,
+        readableText: snapshot.text,
     });
 }
 
 export function resetPageTranslationContextCache(): void {
+    resetPageDiscourseContext();
+    invalidatePageTranslationSnapshotCache();
+}
+
+/** 原文已变化时使页面快照/摘要身份重建，保留调用方正在准备的篇章所有权。 */
+export function invalidatePageTranslationSnapshotCache(): void {
     snapshotGeneration += 1;
     cachedSnapshot = null;
     pendingSnapshot = null;

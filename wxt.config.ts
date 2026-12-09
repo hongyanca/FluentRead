@@ -1,121 +1,144 @@
-import {sharedOnnxBuildPlugin, sharedOnnxDist} from './scripts/wasm/manga-onnx-build';
-import {defineConfig, type ConfigEnv, type UserManifest, type Entrypoint, type EntrypointGroup} from 'wxt';
-import vue from '@vitejs/plugin-vue';
-import {resolve} from 'path';
 import fs from 'fs';
+import {resolve} from 'path';
+import {transformSync} from 'esbuild';
+import vue from '@vitejs/plugin-vue';
+import type {PluginOption} from 'vite';
+import {defineConfig, type ConfigEnv, type UserManifest} from 'wxt';
 import {resolveBrowserCapabilities} from './src/platform/browser/capabilities';
+import {sharedOnnxBuildPlugin, sharedOnnxDist} from './scripts/wasm/manga-onnx-build';
+import {entitiesSlimBuildPlugin} from './scripts/wasm/entities-slim-build';
+import {kokoroPhonemizerBuildPlugin} from './scripts/wasm/kokoro-phonemizer-build';
+import {kokoroTransformersBuildPlugin} from './scripts/wasm/kokoro-transformers-build';
+import {transformersV3SlimBuildPlugin} from './scripts/wasm/transformers-v3-slim-build';
+import {compactChineseCatalogBuildPlugin} from './scripts/i18n/scopedChineseCatalogPlugin';
+import {workerPreloadBuildPlugin} from './scripts/wasm/worker-preload-build';
+import {prepareStrippedWasmFile} from './scripts/wasm/wasm-section-strip';
+import {packageOverrideOnnxDiagnostics, packageWasmDiagnostics} from './scripts/wasm/package-diagnostics';
+import {compactExtensionZip} from './scripts/wasm/compact-extension-zip';
+import {consolidateThirdPartyNotices} from './scripts/wasm/consolidate-notices-build';
+import {createDeepLXRuntimeBuildPlugin} from './scripts/testing/deeplx-runtime-build';
+import {defuddleEntityBuildPlugin} from './scripts/testing/defuddle-entity-build';
+import {dictionaryScriptBuildPlugin} from './scripts/testing/dictionary-script-build';
+import {extensionCspBuildPlugin} from './scripts/testing/extension-csp-build';
 import {checkExtensionSize} from './scripts/testing/extension-size-budget';
+import {fontkitSlimBuildPlugin} from './scripts/testing/fontkit-slim-build';
+import {francRuntimeBuildPlugin} from './scripts/testing/franc-runtime-build';
+import {createPdfReaderBidiBuildPlugin} from './scripts/testing/pdfjs-bidi-build';
+import {createReadingDictionaryAliases} from './scripts/testing/reading-annotation-build';
 import {wllamaExtensionWorker} from './scripts/testing/wllama-extension-build';
-import {createUiLanguageBundleFiles} from './src/core/i18n/bundles';
-import {UI_LANGUAGE_BUNDLE_DIRECTORY} from './src/core/i18n/language';
-import {packageWasmDiagnostics, packageTesseractWasm, packageTesseractWorker} from './scripts/wasm/package-diagnostics';
-import {tesseractSdkBuildPlugin} from './scripts/wasm/tesseract-sdk-build';
-import {GOOGLE_DRIVE_DEFAULT_CLIENT_ID, GOOGLE_DRIVE_EXTENSION_PUBLIC_KEY, GOOGLE_DRIVE_SCOPES} from './src/platform/google-drive/constants';
+import {
+    configureSafariBackgroundPage,
+    configureSafariManifest,
+    configureStableContentUiResources,
+    createChromiumManifest,
+    createExtensionWebAccessibleResources,
+    createFirefoxManifest,
+    createGoogleDriveManifest,
+    createSafariBackgroundPage,
+    createSafariManifest,
+    EXTENSION_HOST_PERMISSIONS,
+    resolveDropboxAppKey,
+    resolveGoogleDriveWebClientId,
+    resolveOneDriveClientId,
+    resolveOnnxWasmVariant,
+    SAFARI_HOST_PERMISSIONS,
+} from './scripts/testing/wxt-manifest-helpers';
+import {
+    aiSdkGatewayStubBuildPlugin,
+    attachRolldownTransformFilters,
+    configureContentScriptVuePlugin,
+    configureExtensionUiChunks,
+    configureSharedContentScriptBuild,
+    extendExtensionSharedContentBridgeConfig,
+    extendRemoteConfigBuildConfig,
+    extendScopedChineseCatalogBuildConfig,
+    extendSubframePageContextBuildConfig,
+    extendSubframeSiteCatalogBuildConfig,
+    extendSubframeSiteRulesBuildConfig,
+    groupContentScriptRuntimes,
+    groupModuleWorkers,
+    hasExtensionUiPages,
+    mergeModuleWorkersIntoExtensionPages,
+    pdfjsModernBuildPlugin,
+    pdfLibPakoDedupBuildPlugin,
+    pdfLibStandardFontsSlimBuildPlugin,
+    pruneEntrypointVitePlugins,
+    remoteConfigStorageBuildPlugin,
+    sharedContentScriptBuildPlugin,
+    subframePageContextBuildPlugin,
+    subframeSiteCatalogBuildPlugin,
+    subframeSiteRulesBuildPlugin,
+    tldtsLabelTextNoInlineBuildPlugin,
+} from './scripts/testing/wxt-vite-helpers';
+import {
+    assertNoSafariDisallowedOutputAssets,
+    collectStaticExtensionPublicAssets,
+    escapeExtensionNoncharacters,
+    finalizeExtensionZip,
+    isFastZipEnabled,
+    pruneSafariDisallowedPublicAssets,
+    resolveExtensionBuildBudget,
+    resolveMinimalOnnxWasmPair,
+    safariAboutImagesStubBuildPlugin,
+} from './scripts/testing/wxt-asset-helpers';
 
+export {
+    resolveOnnxWasmVariant,
+    createSafariBackgroundPage,
+    configureSafariBackgroundPage,
+    configureSafariManifest,
+    configureStableContentUiResources,
+    assertNoSafariDisallowedOutputAssets,
+    finalizeExtensionZip,
+    isFastZipEnabled,
+    pruneSafariDisallowedPublicAssets,
+    safariAboutImagesStubBuildPlugin,
+    aiSdkGatewayStubBuildPlugin,
+    remoteConfigStorageBuildPlugin,
+    extendRemoteConfigBuildConfig,
+    subframePageContextBuildPlugin,
+    extendSubframePageContextBuildConfig,
+    subframeSiteCatalogBuildPlugin,
+    extendSubframeSiteCatalogBuildConfig,
+    subframeSiteRulesBuildPlugin,
+    extendSubframeSiteRulesBuildConfig,
+    extendScopedChineseCatalogBuildConfig,
+    pruneEntrypointVitePlugins,
+    configureContentScriptVuePlugin,
+    attachRolldownTransformFilters,
+    groupModuleWorkers,
+    groupContentScriptRuntimes,
+    sharedContentScriptBuildPlugin,
+    configureSharedContentScriptBuild,
+    configureExtensionUiChunks,
+};
 
 const packageJson = JSON.parse(fs.readFileSync(resolve(__dirname, 'package.json'), 'utf-8'));
 const firefoxRunnerBinary = process.env.FLUENTREAD_FIREFOX_RUNNER_BINARY;
 const firefoxRunnerProfile = process.env.FLUENTREAD_FIREFOX_RUNNER_PROFILE;
 const firefoxRunnerStartUrl = process.env.FLUENTREAD_FIREFOX_RUNNER_START_URL;
 
-/**
- * Edge 的扩展内容脚本加载器会拒绝产物中的 Unicode 非字符 U+FFFE/U+FFFF，
- * 并把它们误报成“不是 UTF-8 编码”。部分第三方解析器会把源码中的转义
- * 序列展开成这些字符，因此在最终 JavaScript chunk 中重新写成 ASCII 转义，
- * 保持运行时值不变，同时避免扩展加载失败。
- */
-function escapeExtensionNoncharacters() {
-    const escapeActualNoncharacters = (code: string) => code.replace(/[\uFFFE\uFFFF]/g, (character) => {
-        const codePoint = character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
-        return `\\u${codePoint}`;
-    });
-
-    return {
-        name: 'escape-extension-noncharacters',
-        generateBundle(_options: unknown, bundle: Record<string, {type: string; code?: string}>) {
-            // 部分构建阶段会在 renderChunk 之后再次序列化字符串，因此在
-            // 写入扩展目录前再检查一次最终 chunk，覆盖后台脚本等产物。
-            for (const chunk of Object.values(bundle)) {
-                if (chunk.type !== 'chunk' || chunk.code === undefined) continue;
-
-                const escaped = escapeActualNoncharacters(chunk.code);
-                if (escaped !== chunk.code) chunk.code = escaped;
-            }
-        },
-    };
-}
-
-/**
- * 内容脚本和扩展 UI 永远通过 runtime 代理读取后台权威配置。通用配置存储运行时同时
- * 装配后台加密 IndexedDB（Dexie、加密与旧存储迁移），这些非后台入口无需解析它们；
- * 只对明确不包含后台的构建组使用纯远程实现，MV2 background page 仍保留数据库端口。
- */
-export function remoteConfigStorageBuildPlugin() {
-    const runtimeModule = /\/src\/platform\/storage\/configStorageRuntime(?:\.ts)?$/u;
-    const remoteRuntime = resolve(__dirname, 'src/platform/storage/remoteConfigStorageRuntime.ts');
-    return {
-        name: 'fluentread-remote-config-storage',
-        enforce: 'pre' as const,
-        resolveId(source: string) {
-            return runtimeModule.test(source) ? remoteRuntime : null;
-        },
-    };
-}
-
-export function extendRemoteConfigBuildConfig(
-    entrypoints: readonly {type: string}[],
-    viteConfig: {plugins?: unknown[]},
-): void {
-    const remoteOnlyTypes = new Set(['content-script', 'popup', 'options', 'unlisted-page']);
-    if (entrypoints.length === 0 || !entrypoints.every((entrypoint) => remoteOnlyTypes.has(entrypoint.type))) return;
-    viteConfig.plugins = [...(viteConfig.plugins ?? []), remoteConfigStorageBuildPlugin()];
-}
-
-/** 这些入口都由 new Worker(..., {type: 'module'}) 启动，可共享一次 ESM 构建及依赖 chunk。 */
-export function groupModuleWorkers(groups: EntrypointGroup[]): void {
-    const moduleWorkers = new Set(['localTranslationWorker', 'localTtsWorker', 'videoTranscriptionWorker', 'mangaInferenceWorker', 'informationHighlightWorker']);
-    const workers = groups.filter((group): group is Entrypoint =>
-        !Array.isArray(group) && group.type === 'unlisted-script' && moduleWorkers.has(group.name));
-    if (workers.length < 2) return;
-    const index = groups.indexOf(workers[0]);
-    for (const worker of workers) groups.splice(groups.indexOf(worker), 1);
-    // 只组合明确使用模块加载的自有 Worker；内容脚本和 classic background 仍由 WXT 单独打包。
-    groups.splice(index, 0, workers);
-}
-
 /** 根据编译目标能力生成权限，避免 Firefox/MV2 产物声明不可用的 Offscreen API。 */
 export function createExtensionManifest(
     env: Pick<ConfigEnv, 'browser' | 'manifestVersion'>,
 ): UserManifest {
     const capabilities = resolveBrowserCapabilities(env);
-    // manifest 回调在 WXT 加载 .env 后执行；公开 Client ID 可随扩展发布。
-    const googleDriveManifest = env.browser === 'chrome' ? {
-        oauth2: {client_id: process.env.WXT_GOOGLE_CLIENT_ID?.trim() || GOOGLE_DRIVE_DEFAULT_CLIENT_ID, scopes: [...GOOGLE_DRIVE_SCOPES]},
-        key: process.env.WXT_EXTENSION_KEY?.trim() || GOOGLE_DRIVE_EXTENSION_PUBLIC_KEY,
-    } : {};
-    const firefoxManifest = env.browser === 'firefox' ? {
-        browser_specific_settings: {
-            gecko: {
-                id: '{3096bd53-3bda-4556-b076-ebf47442a5c1}',
-                // data_collection_permissions requires Firefox 140 or later.
-                strict_min_version: '140.0',
-                // Firefox taxonomy counts any transmission outside the add-on/browser.
-                // FluentRead sends page/image/subtitle text, user-supplied provider credentials,
-                // and may translate text/chat/social content through the selected provider.
-                data_collection_permissions: {
-                    required: ['websiteContent', 'authenticationInfo', 'personalCommunications'],
-                },
-            },
-        },
-    } : {};
     return {
+        name: '__MSG_extensionName__',
+        description: '__MSG_extensionDescription__',
+        default_locale: 'en',
+        ...(['chrome', 'edge', 'firefox'].includes(env.browser) ? {
+            commands: {'open-translation-window': {description: 'Open translation window'}},
+        } : {}),
         permissions: [
+            ...(env.manifestVersion === 3 ? ['scripting'] : []),
             'storage',
             'unlimitedStorage',
             'alarms',
             'contextMenus',
             'declarativeNetRequestWithHostAccess',
-            ...(env.browser === 'chrome' ? ['identity'] : []),
+            ...(env.browser === 'safari' ? ['activeTab'] : []),
+            ...(['chrome', 'edge', 'firefox'].includes(env.browser) ? ['identity'] : []),
             ...(capabilities.offscreenDocument ? ['offscreen'] : []),
         ],
         content_security_policy: {
@@ -123,35 +146,49 @@ export function createExtensionManifest(
             // 静态 MJS 与随包原始 CPU/WebGPU WASM（Edge 商店拒绝嵌套压缩文件），不放宽到 blob 脚本。
             extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';",
         },
-        host_permissions: [
-            '<all_urls>',
-            'https://translate.google.com/*',
-            'https://translate.google.co.uk/*',
-            'https://translate.googleapis.com/*',
-            'https://dev.microsofttranslator.com/*',
-            'https://*.tts.speech.microsoft.com/*',
-            'https://deeplx.1stg.me/*',
-            'https://freeapi.fanyimao.cn/*',
-            'https://api.deeplx.org/*',
-            'http://localhost/*',
-            'http://127.0.0.1/*',
-            'http://*/*',
-            'https://*/*',
-        ],
-        web_accessible_resources: [
-            {
-                // 界面语言资源包由内容脚本按需 fetch；use_dynamic_url 避免网页用固定地址探测扩展。
-                // 不要把需要 import() 执行的脚本放进这里：动态 ID 地址不满足内容脚本隔离环境的 script-src 'self'。
-                resources: ['icon/32.png', 'icon/48.png', 'icon/128.png', `${UI_LANGUAGE_BUNDLE_DIRECTORY}/*.json`],
-                matches: ['<all_urls>'],
-                use_dynamic_url: true,
-            },
-        ],
-        ...firefoxManifest,
-        ...googleDriveManifest,
+        host_permissions: env.browser === 'safari' ? [...SAFARI_HOST_PERMISSIONS] : [...EXTENSION_HOST_PERMISSIONS],
+        web_accessible_resources: createExtensionWebAccessibleResources(env),
+        ...createChromiumManifest(env),
+        ...createFirefoxManifest(env),
+        ...createSafariManifest(env),
+        ...createGoogleDriveManifest(env),
     } as UserManifest;
 }
 
+let cachedBuildStaticSetup: {
+    alias: ReturnType<typeof createReadingDictionaryAliases>;
+    plugins: PluginOption[];
+} | undefined;
+
+function getBuildStaticSetup() {
+    if (!cachedBuildStaticSetup) {
+        cachedBuildStaticSetup = {
+            alias: createReadingDictionaryAliases(__dirname),
+            plugins: [
+                dictionaryScriptBuildPlugin(),
+                createDeepLXRuntimeBuildPlugin(__dirname),
+                createPdfReaderBidiBuildPlugin(__dirname),
+                pdfjsModernBuildPlugin(__dirname),
+                pdfLibStandardFontsSlimBuildPlugin(),
+                pdfLibPakoDedupBuildPlugin(__dirname),
+                entitiesSlimBuildPlugin(__dirname),
+                tldtsLabelTextNoInlineBuildPlugin(),
+                extensionCspBuildPlugin(),
+                fontkitSlimBuildPlugin(),
+                defuddleEntityBuildPlugin(),
+                francRuntimeBuildPlugin(),
+                sharedOnnxBuildPlugin(),
+                kokoroTransformersBuildPlugin(),
+                transformersV3SlimBuildPlugin(),
+                kokoroPhonemizerBuildPlugin(),
+                aiSdkGatewayStubBuildPlugin(),
+                wllamaExtensionWorker(),
+                escapeExtensionNoncharacters(),
+            ],
+        };
+    }
+    return cachedBuildStaticSetup;
+}
 
 // WXT 配置参考：https://wxt.dev/api/config.html
 export default defineConfig({
@@ -181,84 +218,152 @@ export default defineConfig({
         },
     },
     imports: {
+        // Vue 模板不使用 WXT 自动导入；源文件的进一步过滤由 attachRolldownTransformFilters 在 Rolldown 原生侧执行。
         addons: {
-            vueTemplate: true,
+            vueTemplate: false,
         },
     },
     vite: (env) => {
         const isProductionBuild = env.command === 'build' && env.mode === 'production';
+        const browserTargets: Readonly<Record<string, string>> = {chrome: 'chrome137', edge: 'edge137', firefox: 'firefox140', safari: 'safari26'};
+        const staticSetup = getBuildStaticSetup();
         return {
-            plugins: [vue(), sharedOnnxBuildPlugin(), wllamaExtensionWorker(), tesseractSdkBuildPlugin(), escapeExtensionNoncharacters()],
+            // 固定版本的本地分词算法通过缓存适配器读取纯数据，不采用供应商自带的网络加载器。
+            resolve: {alias: staticSetup.alias},
+            plugins: [
+                ...staticSetup.plugins,
+                ...(env.browser === 'safari' ? [safariAboutImagesStubBuildPlugin()] : []),
+                vue(),
+            ],
             // WXT 默认在每个开发脚本中内联源码与 sourcemap；需要源码调试时显式开启。
-            build: env.command === 'serve' ? {sourcemap: process.env.FLUENTREAD_DEV_SOURCEMAPS === '1' ? 'inline' : false} : undefined,
+            build: {
+                // WXT 不展示 Vite 的 gzip 统计；实际产物和安装包继续由独立体积门禁校验。
+                reportCompressedSize: false,
+                // 各目标浏览器已在 manifest 明确最低版本（Chrome/Edge 137、Firefox 140、Safari 26）。
+                target: browserTargets[env.browser] ?? ['es2020', 'edge137', 'firefox140', 'chrome137', 'safari26'],
+                // 源码层脱敏之外，生产构建也移除 console 和 debugger。
+                ...(isProductionBuild ? {rolldownOptions: {output: {minify: {mangle: true, compress: {dropConsole: true, dropDebugger: true}}}}} : {}),
+                ...(env.command === 'serve' ? {sourcemap: process.env.FLUENTREAD_DEV_SOURCEMAPS === '1' ? 'inline' as const : false} : {}),
+            },
             define: {
                 'process.env.VUE_APP_VERSION': JSON.stringify(packageJson.version),
+                '__FLUENTREAD_ONNX_WASM_VARIANT__': JSON.stringify(resolveOnnxWasmVariant(env.browser)),
+                '__FLUENTREAD_GOOGLE_WEB_CLIENT_ID__': JSON.stringify(resolveGoogleDriveWebClientId()),
+                '__FLUENTREAD_ONEDRIVE_CLIENT_ID__': JSON.stringify(resolveOneDriveClientId()),
+                '__FLUENTREAD_DROPBOX_APP_KEY__': JSON.stringify(resolveDropboxAppKey()),
+                ...(isProductionBuild ? {
+                    '__VUE_OPTIONS_API__': 'false',
+                    '__VUE_PROD_DEVTOOLS__': 'false',
+                    '__VUE_PROD_HYDRATION_MISMATCH_DETAILS__': 'false',
+                } : {}),
             },
-            // 源码层脱敏是主要控制；生产构建再移除诊断输出，作为未来新增日志的纵深防护。
-            esbuild: isProductionBuild ? {drop: ['console', 'debugger']} : undefined,
         };
     },
     manifest: createExtensionManifest,
     zip: {
         name: 'fluent-read',
-        // 默认等级 9 的压缩耗时明显更长；6 保留标准 DEFLATE 和全部文件，平衡打包速度与体积。
-        compressionLevel: 6,
-        // AMO 源码包保留扩展源码、锁文件、构建脚本及字体/OCR 资产，
-        // 排除网站素材、测试证据和其他发布出口，避免超过 200 MB 上传限制。
+        // 发布包默认采用标准 DEFLATE 最高压缩等级；显式设置 FLUENTREAD_ZIP_FAST=1 时切换为快速本地打包。
+        compressionLevel: isFastZipEnabled() ? 1 : 9,
+        // WXT 0.21 将 includeSources 作为白名单。仅包含复现扩展和审核所需的
+        // 文件，点文件只明确允许 .nvmrc，避免带入 .env 等本地配置。
+        includeSources: [
+            '.nvmrc', 'LICENSE', 'README.md', 'PRIVACY.md', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.json', 'wxt.config.ts',
+            'entrypoints/**', 'src/**', 'assets/interface-fonts/manifest.json', 'assets/interface-font-previews/**', 'public/**', 'scripts/**',
+            'userscript/languages/*.json',
+            'docs/development/service-icons.md', 'docs/guide/deepseek-harness.md',
+        ],
         excludeSources: [
             'coverage/**',
-            'docs/**',
-            'marketing/**',
-            'userscript/**',
-            'storybook/**',
-            'integrations/**',
-            'examples/**',
+            'scripts/run-*.cjs',
+            'scripts/run-*.mjs',
+            'scripts/site-translation/**',
+            'scripts/quality/**',
+            'scripts/testing/image-format-fixtures/**',
+            'scripts/testing/run-*.cjs',
             'scripts/testing/evidence/**',
+            '**/.DS_Store',
         ],
-        // 保留源码中的第三方来源说明；includeSources 会覆盖上述排除规则。
-        includeSources: ['docs/development/service-icons.md', 'docs/guide/deepseek-harness.md'],
     },
     hooks: {
+        'build:manifestGenerated': (wxt, manifest) => {
+            configureSafariBackgroundPage(wxt.config, manifest);
+            configureSafariManifest(wxt.config, manifest);
+            configureStableContentUiResources(wxt.config, manifest);
+            // 保留 WXT 构建的侧边栏页面及权限，显示范围由打开操作注册。
+            if (wxt.config.browser === 'chrome' || wxt.config.browser === 'edge') delete manifest.side_panel;
+        },
+        'zip:extension:done': async (wxt, zipPath) => {
+            await finalizeExtensionZip(wxt.config.browser, zipPath);
+            if (isFastZipEnabled()) {
+                wxt.logger.warn('FLUENTREAD_ZIP_FAST=1 已启用：使用 DEFLATE 1 级且跳过 Zopfli WASM 压缩（仅限本地验证，请勿用于商店发布）');
+                return;
+            }
+            const compact = await compactExtensionZip(zipPath, __dirname);
+            wxt.logger.info(`WASM ZIP compression saved ${compact.savedBytes.toLocaleString('en-US')} bytes`);
+        },
         'build:done': async (wxt) => {
-            const dev = wxt.config.command === 'serve';
-            // 完整 CJK PDF 可复制文本使用 4.978 MB WOFF2 和按需 fontkit；
-            // 新预算为该本地资源预留空间；独立基线与实际体积见 docs/reports/reading-reliability-experience-20261010/。
-            const budget = dev ? (process.env.FLUENTREAD_DEV_SOURCEMAPS === '1' ? 170_000_000 : 70_000_000) : 68_000_000;
-            await checkExtensionSize(wxt.config.outDir, budget);
+            // 可选词典按需下载，不再为离线读音放宽安装包体积预算。
+            if (fs.existsSync(resolve(wxt.config.outDir, 'reading-annotation'))) throw new Error('读音离线数据不得随扩展打包');
+            assertNoSafariDisallowedOutputAssets(wxt.config.browser, wxt.config.outDir);
+            consolidateThirdPartyNotices(wxt.config.outDir, {filterOrtNotices: false});
+            const maxBytes = resolveExtensionBuildBudget(wxt.config.browser, wxt.config.command === 'serve');
+            await checkExtensionSize(wxt.config.outDir, maxBytes);
         },
         'entrypoints:grouped': (_wxt, groups) => {
             groupModuleWorkers(groups);
+            mergeModuleWorkersIntoExtensionPages(groups);
+            groupContentScriptRuntimes(groups);
         },
         'vite:build:extendConfig': (entrypoints, viteConfig) => {
             extendRemoteConfigBuildConfig(entrypoints, viteConfig as {plugins?: unknown[]});
-            // Vite 的动态导入预加载帮助器访问 document；模块 Worker 只能使用原生 import。
-            if (entrypoints.every(entrypoint => entrypoint.type === 'unlisted-script')) {
+            extendExtensionSharedContentBridgeConfig(entrypoints, viteConfig as {plugins?: unknown[]});
+            extendSubframePageContextBuildConfig(entrypoints, viteConfig as {plugins?: unknown[]});
+            extendSubframeSiteCatalogBuildConfig(entrypoints, viteConfig as {plugins?: unknown[]});
+            extendSubframeSiteRulesBuildConfig(entrypoints, viteConfig as {plugins?: unknown[]});
+            extendScopedChineseCatalogBuildConfig(entrypoints, viteConfig as {plugins?: unknown[]});
+            if (hasExtensionUiPages(entrypoints)) {
+                viteConfig.plugins = [...(viteConfig.plugins ?? []), compactChineseCatalogBuildPlugin()];
+            }
+            pruneEntrypointVitePlugins(entrypoints, viteConfig as {plugins?: unknown[]});
+            configureContentScriptVuePlugin(entrypoints, viteConfig as {plugins?: unknown[]});
+            attachRolldownTransformFilters(viteConfig as {plugins?: unknown[]});
+            configureSharedContentScriptBuild(entrypoints, viteConfig);
+            configureExtensionUiChunks(entrypoints, viteConfig);
+            // Vite 默认的动态导入预加载帮助器访问 window.dispatchEvent；合并了模块 Worker 与扩展 UI 页面的构建组改为双环境安全预加载器（Worker 零 DOM 透传、UI 页面按需去重注入异步 CSS）。
+            if (entrypoints.some(entrypoint =>
+                (entrypoint.type === 'unlisted-script' && entrypoint.name !== 'videoPcmWorklet')
+                || (entrypoint.type === 'background' && (entrypoint.options as {type?: unknown} | undefined)?.type === 'module'))) {
                 viteConfig.build = {...viteConfig.build, modulePreload: false};
+                viteConfig.plugins = [workerPreloadBuildPlugin(), ...(viteConfig.plugins ?? [])];
             }
         },
-        'build:publicAssets': (_wxt, files) => {
-            // 非中文界面文案只生成一份 JSON，由各运行上下文按当前语言加载，不再内联进每个 bundle。
-            files.push(...createUiLanguageBundleFiles());
-            files.push({absoluteSrc: resolve(__dirname, 'node_modules/@wllama/wllama/LICENCE'), relativeDest: 'third-party-notices/wllama-MIT.txt'});
-            files.push({absoluteSrc: resolve(__dirname, 'node_modules/@noble/hashes/LICENSE'), relativeDest: 'third-party-notices/noble-hashes-MIT.txt'});
-            files.push({absoluteSrc: resolve(__dirname, 'node_modules/ppu-paddle-ocr/LICENSE'), relativeDest: 'third-party-notices/ppu-paddle-ocr-MIT.txt'});
-            files.push({absoluteSrc: resolve(fs.realpathSync(resolve(__dirname, 'node_modules/ppu-paddle-ocr')), '../ppu-ocv/LICENSE'), relativeDest: 'third-party-notices/ppu-ocv-MIT.txt'});
-            // JS 和 WASM 来自同一锁定版本；模型数据继续按需下载，执行代码只用包内资源。
-            const ortDist = sharedOnnxDist();
-            files.push({absoluteSrc: packageWasmDiagnostics(__dirname, resolve(ortDist, 'ort-wasm-simd-threaded.asyncify.mjs'), 'ort-wasm-simd-threaded.asyncify.mjs', 'onnx'), relativeDest: 'fluent-read-ai/ort-wasm-simd-threaded.asyncify.mjs'});
-            files.push({absoluteSrc: resolve(ortDist, 'ort-wasm-simd-threaded.asyncify.wasm'), relativeDest: 'fluent-read-ai/ort-wasm-simd-threaded.asyncify.wasm'});
-            files.push({absoluteSrc: resolve(__dirname, 'node_modules/@wllama/wllama/esm/wasm/wllama.wasm'), relativeDest: 'fluent-read-ai/wllama.wasm'});
-            const ocrCore = files.find(file => file.relativeDest === 'fluent-read-ocr/core/tesseract-core-simd-lstm.wasm.js');
-            if (!ocrCore || !('absoluteSrc' in ocrCore)) throw new Error('Missing packaged OCR core');
-            const packagedOcr = packageTesseractWasm(__dirname, ocrCore.absoluteSrc);
-            ocrCore.absoluteSrc = packagedOcr.glue;
-            files.push({absoluteSrc: packagedOcr.wasm, relativeDest: 'fluent-read-ocr/core/tesseract-core-simd-lstm.wasm'});
-            const ocrWorker = files.find(file => file.relativeDest === 'fluent-read-ocr/worker/worker.min.js');
-            if (!ocrWorker || !('absoluteSrc' in ocrWorker)) throw new Error('Missing packaged OCR worker');
-            ocrWorker.absoluteSrc = packageTesseractWorker(__dirname, ocrWorker.absoluteSrc);
-            files.push({absoluteSrc: resolve(__dirname, 'node_modules/tesseract.js/dist/worker.min.js.LICENSE.txt'), relativeDest: 'fluent-read-ocr/worker/worker.min.js.LICENSE.txt'});
-            files.push({absoluteSrc: resolve(__dirname, 'node_modules/tesseract.js/LICENSE.md'), relativeDest: 'fluent-read-ocr/LICENSE.md'});
+        'build:publicAssets': (wxt, files) => {
+            pruneSafariDisallowedPublicAssets(wxt.config.browser, files);
+            const popupStartupIndex = files.findIndex((item) => item.relativeDest === 'popup-startup.js');
+            const minifiedPopupStartup = transformSync(
+                fs.readFileSync(resolve(__dirname, 'public/popup-startup.js'), 'utf8'),
+                {loader: 'js', minify: true, target: 'chrome137', legalComments: 'none'},
+            ).code;
+            if (popupStartupIndex >= 0) {
+                files[popupStartupIndex] = {relativeDest: 'popup-startup.js', contents: minifiedPopupStartup};
+            } else {
+                files.push({relativeDest: 'popup-startup.js', contents: minifiedPopupStartup});
+            }
+            files.push(...createSafariBackgroundPage(wxt.config));
+            files.push(...collectStaticExtensionPublicAssets(__dirname));
+            // JS 和 WASM 来自同一锁定版本（或通过 FLUENTREAD_MINIMAL_ORT_WASM_DIR 指定的同 ABI 最小化构建）；模型数据继续按需下载，执行代码只用包内资源。
+            const onnxVariant = resolveOnnxWasmVariant(wxt.config.browser);
+            const onnxMjs = `ort-wasm-simd-threaded.${onnxVariant}.mjs`;
+            const onnxWasm = `ort-wasm-simd-threaded.${onnxVariant}.wasm`;
+            const onnxOverride = resolveMinimalOnnxWasmPair(__dirname, onnxVariant);
+            if (onnxOverride) {
+                files.push({absoluteSrc: packageOverrideOnnxDiagnostics(__dirname, onnxOverride.mjsPath, onnxMjs), relativeDest: `fluent-read-ai/${onnxMjs}`});
+                files.push({absoluteSrc: prepareStrippedWasmFile(__dirname, onnxOverride.wasmPath, onnxWasm), relativeDest: `fluent-read-ai/${onnxWasm}`});
+            } else {
+                const ortDist = sharedOnnxDist();
+                files.push({absoluteSrc: packageWasmDiagnostics(__dirname, resolve(ortDist, onnxMjs), onnxMjs, 'onnx'), relativeDest: `fluent-read-ai/${onnxMjs}`});
+                files.push({absoluteSrc: prepareStrippedWasmFile(__dirname, resolve(ortDist, onnxWasm), onnxWasm), relativeDest: `fluent-read-ai/${onnxWasm}`});
+            }
         },
     },
-
 });

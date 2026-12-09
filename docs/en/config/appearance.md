@@ -1,50 +1,59 @@
-# Appearance & reading aids
+# Appearance & reading assistance
 
-Make translations easy to distinguish from the original and comfortable to read.
+Customize translation styles, popup skins, loading animations, menu layout, and interface fonts under **Settings → Basics → Appearance**.
 
-<GuideVisual kind="appearance" en />
+Switch presets below to compare styles live. Pick **Blur mask** and hover the translated line to preview the reveal effect.
 
-## Adjust the translation style
+<DocDiagram kind="appearance-styles" en />
 
-1. Open **Settings → Interface style → Translation style**.
-2. Choose a style card and compare its preview. Adjust colors and font size if needed.
-3. Appearance controls update existing translations immediately. A different base style applies to the next translation.
+## Five appearance panels
 
-Translation-only mode does not use bilingual styles. Switch to bilingual display first.
+| Sub-panel | What you can customize |
+| --- | --- |
+| **Translation style** | 30+ built-in presets (default **Bold**), light/dark previews, color/size/weight/opacity tuning, and saved profiles |
+| **Interface skin** | 16 popup skins across 4 series with fixed, random daily, or random-on-open modes |
+| **Animation** | Choose loading animations shown while translating |
+| **Menu layout** | Reorder or hide popup cards (hiding never disables features) and set sidebar scope (`tab` / `window`) |
+| **Interface font** | 10 built-in font stacks; downloaded font packs cache locally and can be cleared individually |
 
-<details class="guide-details">
-<summary>Translation style</summary>
+## Translation styles
 
-## Translation style
+1. Open **Basics → Appearance → Translation style**.
+2. Click any style card (default **Bold**) and compare legibility in **Light webpage** and **Dark webpage** previews.
+3. Expand **Customize appearance** to fine-tune color, font size (`50%–250%`), weight, opacity, and bilingual order. Micro-adjustments apply immediately; switching presets applies on the next translation.
 
-Choose how translations look in bilingual mode under **Settings → Interface style → Translation style**. Styles are grouped into **Text**, **Lines**, **Highlights**, and **Cards**, and every card shows the real effect. The preview beside them simulates a web page; switch between **Light page** and **Dark page** to check that translations stay readable on differently colored sites.
+| Style family | Best for |
+| --- | --- |
+| **Plain text / Lines (Bold, Quote bar)** | Minimal noise for technical docs, papers, and long reads |
+| **Markers / Adaptive cards** | Adapts to light and dark sections for fast scanning |
+| **Blur / Spoiler mask** | Hides translations until hovered or focused—ideal for reading practice |
 
-**Customize appearance** lets you fine-tune:
+> Blur and spoiler masks reveal automatically on touch devices without hover, and decorative backgrounds are stripped when printing.
 
-- **Text color**: give translations their own color, or keep **Default** to follow the page.
-- **Translation background**: set an independent background for plain translations or any preset; **Default** keeps that preset's background.
-- **Line color**: recolor underlines, wavy lines, borders, and quote bars.
-- **Highlight color**: recolor markers, study highlights, backgrounds, and cards; the strength adapts to each style.
-- **Font size, opacity, font weight, and font**: use the slider or enter an exact size from 50% to 250% relative to the original, or make translations bolder or softer.
+::: tip Readable font toggle (Aa)
+When a site uses a thin or hard-to-read font, click **Aa** in the popup translation card to switch translations to your browser's default readable typeface across sites. Click again to restore.
+:::
 
-Each color offers curated swatches, a picker, and direct input for a CSS color name, `rgb(r, g, b)`, or a hex value. Invalid values are not saved. **Reset** returns to the style's own look. Color and size changes apply immediately to translations on open pages without translating again, while a new style is used from the next translation. Translation-only mode does not use these styles; the page shows a notice with a button to switch back to bilingual mode.
+## Sentence highlight
 
-You can also enter declarations under **Enter CSS directly**, such as `color: rebeccapurple; background: rgb(255, 248, 204); font-size: 117%;`. Leave out the selector. Common appearance properties are supported; URLs, selectors, and positioning properties are ignored. Valid declarations override the matching controls above and appear in the live preview. Saved styles show their own effect on their cards.
+**Bilingual sentence highlight** is on by default. Hover any sentence (including inline math) on a bilingual page to highlight the matching original and translated lines together with zero extra requests.
 
-**Blur until hover** keeps translations blurred until you point at them, so you can read the original first and then check your understanding.
+1. Open **Settings → Translation & Interaction → Web translation → Reading assistance** to adjust the toggle and style.
+2. Pick from 8 built-in presets or save up to 12 custom profiles under **Sentence highlight style**. Choose **None** to turn it off while keeping custom settings. Active in bilingual mode only.
 
-</details>
+## Custom CSS
 
-<details class="guide-details">
-<summary>Bilingual sentence highlighting</summary>
+Write plain CSS property declarations (without selectors) directly under **Appearance → Translation style** or **Web translation → Reading assistance → Sentence highlight style**, then save for reuse.
 
-## Bilingual sentence highlighting
+**Custom translation CSS example:**
 
-Enable **Bilingual sentence highlighting** under **Settings → Translation settings → Reading assistance**, then hover over a sentence on either side to highlight its counterpart. No click or shortcut is needed. The reading preview next to it contains several sentence pairs to try.
+```css
+color: rebeccapurple;
+background: rgb(255, 248, 204);
+font-size: 117%;
+```
 
-Under **Settings → Interface style → Sentence highlight style**, choose from eight presets or customize the background and underline colors, their opacity, the line style, and thickness. Set background opacity to 0% for lines only, or choose **No underline** for background only. Solid, dotted, dashed, double, and wavy lines are available, with live previews on light and dark pages. Changes are saved automatically and apply to open pages without translating again. **Reset to preset** clears overrides; choosing a preset also restores its appearance. The enabled state is saved separately.
-
-You can also enter declarations under **Enter CSS directly**:
+**Custom sentence highlight CSS example** (supports standard browser `::highlight` paint properties):
 
 ```css
 background-color: rgba(255, 220, 100, 0.3);
@@ -52,18 +61,11 @@ text-decoration: underline wavy #9d4edd;
 text-decoration-thickness: 2px;
 ```
 
-Valid declarations override the matching controls and apply immediately to previews and open pages. Text colors, backgrounds, underlines, text shadows, and other [browser highlight paint properties](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Selectors/::highlight#allowable_properties) are supported. Leave out the selector; unsupported declarations are flagged and ignored.
-
-Enter a name and choose **Save as new style** to keep up to 12 independent sentence highlight profiles, each including its base preset, controls, and CSS. Cards show their actual appearance and let you switch profiles; saved profiles remain after reopening settings. Changes apply immediately, while **Update selected style** saves edits and a new name back to that profile. **Save as new style** keeps the old profile. **Delete selected style** removes the saved profile and keeps the current appearance available for editing. Built-in presets and the highlight switch remain independent.
-
-Equal sentence counts are paired in order. Split or merged sentences are grouped using order and relative length. This local approximation cannot verify translation accuracy and may not match heavily rewritten or reordered text. Hovering sends no translation requests and changes neither page text nor layout.
-
-This works in bilingual mode. Restoring the original, disabling the option, leaving the text or selecting text clears the highlight. Browsers without the CSS Custom Highlight API keep normal translation without the highlight.
-
-</details>
-
-## Related guides
-
-- [Smart Highlighting: keywords and local surprisal](/en/guide/information-highlight)
-- [Settings overview](/en/config/)
-- [Page translation](/en/guide/webpage-translation)
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/information-highlight">Smart Highlighting →</a>
+    <a href="/en/config/">Settings overview →</a>
+    <a href="/en/guide/webpage-translation">Page & section translation →</a>
+  </div>
+</div>

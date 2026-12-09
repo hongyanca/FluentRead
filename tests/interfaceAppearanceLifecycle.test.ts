@@ -42,15 +42,23 @@ beforeEach(async () => {
 afterEach(() => {for (const release of releases.splice(0)) release();vi.unstubAllGlobals()})
 
 describe('界面根节点和字体异步归属', () => {
+  it('明确设置一个根的字体时不把其他已注册根当成其所有者', async () => {
+    const a=root(),b=root();register(a);register(b);
+    appearance.applyInterfaceFont('system',a);await settle();
+    expect(a.dataset.interfaceFont).toBe('system');expect(b.dataset.interfaceFont).toBeUndefined();
+    appearance.applyInterfaceSkin('brutalist');expect(b.dataset.interfaceSkin).toBe('brutalist');
+  })
   it('旧页面释放自己的注册，不能清除新页面根节点；重复释放幂等', () => {
     const a = root(), b = root();const old = register(a);register(b);old();old()
-    appearance.applyInterfaceSkin('compact');appearance.applyInterfaceTheme(true)
-    expect(b.dataset.interfaceSkin).toBe('compact');expect(b.classList.contains('dark')).toBe(true)
+    appearance.applyInterfaceSkin('brutalist');appearance.applyInterfaceTheme(true)
+    expect(b.dataset.interfaceSkin).toBe('brutalist');expect(b.classList.contains('dark')).toBe(true)
     expect(doc.documentElement.dataset.interfaceSkin).toBeUndefined()
   })
-  it('最后页面释放后回到仍存在的上一页面，全部释放才使用文档根节点', () => {
+  it('最后页面释放后回到仍存在的上一页面，全部释放才使用文档根节点；旧皮肤回退默认', () => {
     const a = root(), b = root();const releaseA = register(a);const releaseB = register(b)
-    releaseB();appearance.applyInterfaceSkin('cheese');expect(a.dataset.interfaceSkin).toBe('xiangse')
+    releaseB();appearance.applyInterfaceSkin('cheese');expect(a.dataset.interfaceSkin).toBe('default')
+    appearance.applyInterfaceSkin('shuimo');expect(a.dataset.interfaceSkin).toBe('default')
+    appearance.applyInterfaceSkin('cyber');expect(a.dataset.interfaceSkin).toBe('cyber')
     releaseA();appearance.applyInterfaceSkin('unknown');expect(doc.documentElement.dataset.interfaceSkin).toBe('default')
   })
   it('同一 DOM 的新注册不被旧释放撤销，新的字体请求仍可以完成', async () => {
@@ -110,13 +118,108 @@ describe('界面根节点和字体异步归属', () => {
     expect(ports.load).not.toHaveBeenCalled();expect(ports.loadCached).not.toHaveBeenCalled()
   })
   it('皮肤、主题、未知字体只作用于指定节点，默认字体立即可用', async () => {
-    const a = root();appearance.applyInterfaceSkin('minimal', a);appearance.applyInterfaceTheme(true, a)
+    const a = root();appearance.applyInterfaceSkin('liquid-glass', a);appearance.applyInterfaceTheme(true, a)
     appearance.applyInterfaceTheme(false, a);appearance.applyInterfaceFont('invalid', a);await settle()
-    expect(a.dataset.interfaceSkin).toBe('minimal');expect(a.dataset.interfaceSkinKind).toBe('minimal')
+    expect(a.dataset.interfaceSkin).toBe('liquid-glass');expect(a.dataset.interfaceSkinKind).toBe('craft')
     expect(a.dataset.interfaceFont).toBe('system')
-    expect(a.style.getPropertyValue('--interface-popup-width')).toBe('310px')
+    expect(a.style.getPropertyValue('--interface-popup-width')).toBe('324px')
     expect(a.style.getPropertyValue('--interface-font-family')).toContain('system-ui');expect(a.classList.contains('dark')).toBe(false)
     expect(doc.documentElement.dataset.interfaceFont).toBeUndefined()
+  })
+
+  it('持久化非敏感 Popup 启动外观提示并在存储不可用或受限时安全跳过', () => {
+    const store = new Map<string, string>()
+    const localStorageStub = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: vi.fn((key: string, value: string) => {store.set(key, value)}),
+    }
+    vi.stubGlobal('localStorage', localStorageStub)
+    appearance.persistPopupStartupAppearance('tactile', 'light')
+    expect(JSON.parse(store.get(appearance.POPUP_STARTUP_APPEARANCE_KEY)!)).toMatchObject({
+      skin: 'tactile',
+      skinKind: 'craft',
+      theme: 'light',
+      mode: 'fixed',
+      darkOnly: false,
+    })
+    appearance.persistPopupStartupAppearance('cyber', 'dark', 'random-each')
+    expect(JSON.parse(store.get(appearance.POPUP_STARTUP_APPEARANCE_KEY)!)).toMatchObject({
+      skin: 'cyber',
+      skinKind: 'craft',
+      theme: 'dark',
+      mode: 'random-each',
+      darkOnly: true,
+    })
+    const fixedDate = new Date(2026, 10, 30, 12, 0, 0)
+    appearance.persistPopupStartupAppearance('default', 'auto', 'random-daily', fixedDate)
+    expect(JSON.parse(store.get(appearance.POPUP_STARTUP_APPEARANCE_KEY)!)).toMatchObject({
+      theme: 'auto',
+      mode: 'random-daily',
+      dailyDate: '2026-11-30',
+    })
+    appearance.persistPopupStartupAppearance('unknown', 'unexpected')
+    expect(JSON.parse(store.get(appearance.POPUP_STARTUP_APPEARANCE_KEY)!)).toMatchObject({
+      skin: 'default',
+      skinKind: 'default',
+      theme: 'auto',
+      mode: 'fixed',
+      darkOnly: false,
+    })
+    localStorageStub.setItem.mockImplementationOnce(() => {throw new Error('quota')})
+    expect(() => appearance.persistPopupStartupAppearance('tactile', 'auto')).not.toThrow()
+    vi.stubGlobal('localStorage', undefined)
+    expect(() => appearance.persistPopupStartupAppearance('tactile', 'auto')).not.toThrow()
+  })
+
+  it('按切换方式解析运行期皮肤，支持同会话稳定缓存、强制重抽、本地存储防重与受限降级', () => {
+    const store = new Map<string, string>()
+    const localStorageStub = {
+      getItem: vi.fn((key: string) => store.get(key) ?? null),
+      setItem: vi.fn((key: string, value: string) => {store.set(key, value)}),
+    }
+    vi.stubGlobal('localStorage', localStorageStub)
+
+    // 固定皮肤与每日随机
+    expect(appearance.resolveRuntimeInterfaceSkin('matcha', 'fixed')).toBe('matcha')
+    const day = new Date(2026, 10, 30, 12, 0, 0)
+    const dailySkin = appearance.resolveRuntimeInterfaceSkin('default', 'random-daily', {date: day})
+    expect(appearance.resolveRuntimeInterfaceSkin('cyber', 'random-daily', {date: day})).toBe(dailySkin)
+
+    // 每次随机读取 localStorage 上次皮肤并避免重复，同会话复用缓存，forceReroll 与 reset 可重新抽选
+    store.set(appearance.POPUP_RANDOM_LAST_SKIN_KEY, 'default')
+    const first = appearance.resolveRuntimeInterfaceSkin('default', 'random-each', {random: () => 0})
+    expect(first).toBe('liquid-glass')
+    expect(store.get(appearance.POPUP_RANDOM_LAST_SKIN_KEY)).toBe('liquid-glass')
+    expect(appearance.resolveRuntimeInterfaceSkin('default', 'random-each', {random: () => 0.9})).toBe('liquid-glass')
+
+    const rerolled = appearance.resolveRuntimeInterfaceSkin('default', 'random-each', {forceReroll: true, random: () => 0})
+    expect(rerolled).toBe('default')
+    expect(store.get(appearance.POPUP_RANDOM_LAST_SKIN_KEY)).toBe('default')
+
+    // 损坏存储值忽略后使用内存记忆
+    appearance.resetSessionInterfaceSkin()
+    store.set(appearance.POPUP_RANDOM_LAST_SKIN_KEY, 'retired-skin')
+    const afterInvalid = appearance.resolveRuntimeInterfaceSkin('default', 'random-each', {random: () => 0})
+    expect(afterInvalid).toBe('liquid-glass')
+
+    // 存储读写抛出异常时回退内存记录，不阻断解析
+    appearance.resetSessionInterfaceSkin()
+    localStorageStub.getItem.mockImplementationOnce(() => {throw new Error('blocked')})
+    localStorageStub.setItem.mockImplementationOnce(() => {throw new Error('quota')})
+    const fallback = appearance.resolveRuntimeInterfaceSkin('default', 'random-each', {random: () => 0})
+    expect(fallback).toBe('default')
+
+    // 无 localStorage 时退回内存记录
+    appearance.resetSessionInterfaceSkin()
+    vi.stubGlobal('localStorage', undefined)
+    const memoryOnly = appearance.resolveRuntimeInterfaceSkin('default', 'random-each', {random: () => 0})
+    expect(memoryOnly).toBe('liquid-glass')
+
+    // applyInterfaceSkin 支持直接传入 mode 参数
+    const target = root()
+    const applied = appearance.applyInterfaceSkin('aurora', target, 'fixed')
+    expect(applied).toBe('aurora')
+    expect(target.dataset.interfaceSkin).toBe('aurora')
   })
 })
 

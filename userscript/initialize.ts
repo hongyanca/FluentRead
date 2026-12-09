@@ -33,6 +33,8 @@ const supportedUserscriptServices = new Set([
     ...servicesType.AI,
 ]);
 supportedUserscriptServices.delete(services.chromeTranslator);
+supportedUserscriptServices.delete(services.chatgptPlan);
+supportedUserscriptServices.delete(services.localTranslation);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -45,6 +47,8 @@ function nonEmptyString(value: unknown): string {
 export function isUserscriptServiceSupported(service: unknown): service is string {
     return typeof service === 'string'
         && service !== services.chromeTranslator
+        && service !== services.chatgptPlan
+        && service !== services.localTranslation
         && (supportedUserscriptServices.has(service) || isCustomOpenAIProviderId(service));
 }
 
@@ -53,26 +57,30 @@ export function normalizeUserscriptConfig(value: unknown): Config {
     const rawService = isRecord(value) ? value.service : undefined;
     const rawVideoService = isRecord(value) ? value.videoService : undefined;
     const rawInputBoxTranslationService = isRecord(value) ? value.inputBoxTranslationService : undefined;
-    const next = normalizeConfig(value);
+    const normalizedInput = isRecord(value)
+        ? {...value, videoTranslationEnabled: false, videoSubtitleModeHotkeyEnabled: false}
+        : value;
+    const next = normalizeConfig(normalizedInput);
     if (typeof rawService === 'string' && !isUserscriptServiceSupported(rawService)) {
-        next.service = services.microsoft;
+        next.service = services.freeTranslation;
     } else if (!isUserscriptServiceSupported(next.service)) {
-        next.service = services.microsoft;
+        next.service = services.freeTranslation;
     }
     if (typeof rawVideoService === 'string' && !isUserscriptServiceSupported(rawVideoService)) {
-        next.videoService = services.microsoft;
+        next.videoService = services.freeTranslation;
     } else if (!isUserscriptServiceSupported(next.videoService)) {
-        next.videoService = services.microsoft;
+        next.videoService = services.freeTranslation;
     }
     if (typeof rawInputBoxTranslationService === 'string' && !isUserscriptServiceSupported(rawInputBoxTranslationService)) {
-        next.inputBoxTranslationService = services.microsoft;
+        next.inputBoxTranslationService = services.freeTranslation;
     } else if (!isUserscriptServiceSupported(next.inputBoxTranslationService)) {
-        next.inputBoxTranslationService = services.microsoft;
+        next.inputBoxTranslationService = services.freeTranslation;
     }
     next.contextMenuEnabled = false;
     next.selectionAreaEnabled = false;
     next.disableImageTranslator = true;
     next.videoTranslationEnabled = false;
+    next.videoSubtitleModeHotkeyEnabled = false;
     next.maxConcurrentTranslations = Math.min(20, Math.max(1, Number(next.maxConcurrentTranslations) || 6));
     return next;
 }
@@ -83,6 +91,20 @@ function comparableStoredConfig(value: unknown): unknown {
     delete comparable.__fluentConfigRevision;
     delete comparable.__fluentCountOperations;
     return comparable;
+}
+
+function preserveStoredConfigMetadata(existing: unknown, next: Config): Config | Record<string, unknown> {
+    if (!isRecord(existing)) return next;
+    const preserved: Record<string, unknown> = {...next};
+    const revision = Object.hasOwn(existing, '__fluentConfigRevision') ? existing.__fluentConfigRevision : undefined;
+    if (typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0) {
+        preserved.__fluentConfigRevision = revision;
+    }
+    const countOperations = Object.hasOwn(existing, '__fluentCountOperations') ? existing.__fluentCountOperations : undefined;
+    if (Array.isArray(countOperations)) {
+        preserved.__fluentCountOperations = countOperations;
+    }
+    return preserved;
 }
 
 function migrateLegacyModel(next: Config, legacyName: string, service: string, selectedModel: string): void {
@@ -128,9 +150,10 @@ async function migrateLegacyConfig(): Promise<Config> {
     next.disableImageTranslator = true;
     next.selectionAreaEnabled = false;
     next.videoTranslationEnabled = false;
+    next.videoSubtitleModeHotkeyEnabled = false;
 
     const legacyService = String(await getStoredValue('model') || '');
-    if (legacyService) next.service = legacyServiceMap[legacyService] || services.microsoft;
+    if (legacyService) next.service = legacyServiceMap[legacyService] || services.freeTranslation;
     const from = await getStoredValue<string>('from');
     const to = await getStoredValue<string>('to');
     const hotkey = await getStoredValue<string>('hotkey');
@@ -199,6 +222,6 @@ export async function ensureUserscriptConfig(): Promise<void> {
     if (existing === null
         || existing === undefined
         || JSON.stringify(comparableStoredConfig(existing)) !== JSON.stringify(safe)) {
-        await setStoredValue(CONFIG_STORAGE_KEY, safe);
+        await setStoredValue(CONFIG_STORAGE_KEY, preserveStoredConfigMetadata(existing, safe));
     }
 }

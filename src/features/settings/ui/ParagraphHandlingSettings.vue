@@ -1,11 +1,11 @@
 <!--
  * @file src/features/settings/ui/ParagraphHandlingSettings.vue
- * 文件职责：在高级选项中集中呈现段落级翻译设置，包括参与翻译的最少字符数、免滚动预翻译字符数、长段落换行与译文位置。
- * 主要内容：把四项配置绑定到共享 config 对象，数值输入使用设置页统一的紧凑数值框，在变更时按公共范围函数归一化，开关直接写回布尔字段，说明文案全部走稳定 message key。
+ * 文件职责：在网页翻译的进阶识别策略中呈现段落级翻译设置，包括参与翻译的最少字符数、免滚动预翻译字符数与长段落换行。
+ * 主要内容：把三项段落识别配置绑定到共享 config 对象，数值输入按公共范围函数归一化；说明文案全部走稳定 message key。双语上下顺序已归入外观与界面的译文样式预览旁。
  * 模块边界：本组件只做绑定与取值约束，不自行持久化、不决定候选发现算法，也不渲染网页译文；阈值语义由 core 配置模块统一提供。
  -->
 <template>
-  <SettingsGroup :title="t('settings.paragraph.title')" :description="t('settings.paragraph.description')">
+  <div class="paragraph-handling-settings">
     <SettingsItem :label="t('settings.paragraph.minLength')" :description="t('settings.paragraph.minLengthDescription')">
       <SettingsNumberInput
         v-model="props.config.minTranslationTextLength"
@@ -30,11 +30,7 @@
       <el-switch v-model="props.config.longParagraphLineBreakEnabled" class="settings-toggle"
         :aria-label="t('settings.paragraph.lineBreak')" />
     </SettingsItem>
-    <SettingsItem :label="t('settings.paragraph.translationFirst')" :description="t('settings.paragraph.translationFirstDescription')">
-      <el-switch v-model="props.config.translationBeforeOriginal" class="settings-toggle"
-        :aria-label="t('settings.paragraph.translationFirst')" />
-    </SettingsItem>
-  </SettingsGroup>
+  </div>
 </template>
 
 <script lang="ts" setup>
@@ -48,7 +44,6 @@ import {
   normalizeMinTranslationTextLength,
 } from '@/src/core/config/pageTranslation';
 import {useUiI18n} from '@/src/ui/i18n';
-import SettingsGroup from './components/SettingsGroup.vue';
 import SettingsItem from './components/SettingsItem.vue';
 import SettingsNumberInput from './components/SettingsNumberInput.vue';
 
@@ -63,3 +58,8 @@ const changeEagerCharacters = (value: number | undefined): void => {
   props.config.eagerTranslationCharacters = normalizeEagerTranslationCharacters(value);
 };
 </script>
+<style scoped>
+.paragraph-handling-settings > :deep(.settings-item) {
+  border-top: 1px solid var(--line);
+}
+</style>

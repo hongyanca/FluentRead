@@ -33,14 +33,14 @@ const instructions = computed(
       ],
       'first-translation': [
         t('打开外语文章并点击流畅阅读图标', 'Open an article and click FluentRead'),
-        t('首次使用时点击“设置界面语言”', 'Click “Set interface language” on first use'),
+        t('首次打开时，直接选择界面语言', 'On first use, choose your interface language'),
         t('选择界面语言并点击“确认”', 'Choose your language and click “Confirm”'),
         t('确认目标语言和翻译服务', 'Check your target language and translation provider'),
-        t('点击“翻译当前网页”', 'Click “Translate this page”'),
+        t('点击“翻译”按钮', 'Click Translate'),
         t('译文会显示在每段原文下方', 'Read the translation below each original paragraph'),
         t(
-          '需要回到原文时点击“恢复当前网页”',
-          'Choose “Restore this page” to return to the original'
+          '需要回到原文时，打开菜单点击“还原”',
+          'Open the menu and choose Restore to return to the original'
         ),
         t('网页已恢复为原文', 'The original webpage is restored'),
       ],
@@ -77,7 +77,7 @@ const { step, playing, running, reduced, select, replay } = useDemoPlayback(
   root,
   instructions.value.length,
   true,
-  2400
+  4000
 )
 const title = computed(
   () =>
@@ -144,7 +144,7 @@ const pinned = computed(() => props.kind !== 'install' && (props.kind !== 'pin' 
 const menuVisible = computed(
   () =>
     (props.kind === 'pin' && step.value === 3) ||
-    (props.kind === 'first-translation' && [3, 4, 6].includes(step.value)) ||
+    (props.kind === 'first-translation' && [3, 4].includes(step.value)) ||
     (['hover', 'selection'].includes(props.kind) && step.value < 2)
 )
 const translated = computed(
@@ -240,7 +240,7 @@ const translation = computed(() =>
               (kind === 'first-translation' && step === 0),
           }"
         >
-          <img :src="withBase('/brand-icon.webp')" width="22" height="22" alt="FluentRead" />
+          <img :src="withBase('/brand-icon.webp')" width="22" height="22" :alt="t('流畅阅读', 'FluentRead')" />
           <StepCallout
             v-if="kind === 'pin' && [2, 3].includes(step)"
             :number="step + 1"
@@ -421,7 +421,7 @@ const translation = computed(() =>
                 />
               </span>
               <span v-if="kind === 'selection' && step === 3" class="bg-selection-icon bg-target">
-                <img :src="withBase('/brand-icon.webp')" width="24" height="24" alt="FluentRead" />
+                <img :src="withBase('/brand-icon.webp')" width="24" height="24" :alt="t('流畅阅读', 'FluentRead')" />
                 <StepCallout
                   :number="4"
                   :text="t('点击图标查看译文', 'Click to see the translation')"
@@ -493,11 +493,12 @@ const translation = computed(() =>
                 : undefined
             "
             :number="step + 1"
-            :restore="kind === 'first-translation' && step === 6"
           />
           <div v-if="kind === 'selection' && step === 4" class="bg-selection-result">
+            <small>{{ t('原文', 'Original') }}</small>
+            <p>{{ original }}</p>
             <small>{{ t('译文', 'Translation') }}</small>
-            <p>{{ translation }}</p>
+            <p class="bg-selection-result-translation">{{ translation }}</p>
             <span>{{ t('朗读原文 · 朗读译文', 'Read original · Read translation') }}</span>
           </div>
         </template>
@@ -533,7 +534,7 @@ const translation = computed(() =>
   border: 1px solid var(--fr-line);
   border-radius: 12px;
   overflow: hidden;
-  background: white;
+  background: var(--fr-docs-surface);
   color: var(--fr-ink);
   font-size: 12px;
   line-height: 1.6;
@@ -551,7 +552,7 @@ const translation = computed(() =>
 }
 .bg-heading small {
   color: var(--fr-muted);
-  font-size: 10px;
+  font-size: 11px;
   white-space: nowrap;
 }
 .bg-instruction {
@@ -565,14 +566,14 @@ const translation = computed(() =>
 .bg-instruction > span {
   flex: none;
   border-radius: 5px;
-  background: #fff1f5;
+  background: var(--fr-docs-brand-soft);
   color: var(--vp-c-brand-1);
   padding: 2px 7px;
-  font-size: 10px;
+  font-size: 11px;
 }
 .bg-browser {
   margin: 0 18px 18px;
-  border: 1px solid #dedde4;
+  border: 1px solid var(--fr-docs-line);
   border-radius: 9px;
   overflow: hidden;
   box-shadow: 0 4px 12px #26232c08;
@@ -583,8 +584,8 @@ const translation = computed(() =>
   gap: 14px;
   height: 36px;
   padding: 0 12px;
-  background: #ececf0;
-  font-size: 10px;
+  background: var(--fr-docs-surface-soft);
+  font-size: 11px;
 }
 .bg-tabs > span:nth-child(2) {
   display: flex;
@@ -593,7 +594,7 @@ const translation = computed(() =>
   align-self: end;
   padding: 7px 12px;
   border-radius: 7px 7px 0 0;
-  background: #fafafa;
+  background: var(--fr-docs-surface-soft);
 }
 .bg-tabs i {
   font-style: normal;
@@ -605,8 +606,8 @@ const translation = computed(() =>
   height: 42px;
   padding: 6px 12px;
   border-bottom: 1px solid var(--fr-line);
-  background: #fafafa;
-  color: #77717e;
+  background: var(--fr-docs-surface-soft);
+  color: var(--fr-docs-muted);
 }
 .bg-navigation {
   white-space: nowrap;
@@ -618,8 +619,8 @@ const translation = computed(() =>
   overflow: hidden;
   padding: 4px 10px;
   border-radius: 20px;
-  background: #eeeef1;
-  font-size: 10px;
+  background: var(--fr-docs-surface-soft);
+  font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -639,7 +640,7 @@ const translation = computed(() =>
   width: 20px;
   height: 20px;
   fill: none;
-  stroke: #65616e;
+  stroke: var(--fr-docs-muted);
   stroke-width: 1.6;
   stroke-linejoin: round;
 }
@@ -647,10 +648,10 @@ const translation = computed(() =>
   position: relative;
   height: 380px;
   overflow: hidden;
-  background: white;
+  background: var(--fr-docs-surface);
 }
 .bg-first-translation .bg-viewport {
-  height: 500px;
+  height: 360px;
 }
 .bg-hover .bg-viewport,
 .bg-selection .bg-viewport {
@@ -659,7 +660,7 @@ const translation = computed(() =>
 .bg-target {
   position: relative;
   z-index: 2;
-  outline: 2px solid #b92252;
+  outline: 2px solid var(--vp-c-brand-1);
   outline-offset: 4px;
 }
 .bg-action :deep(.sc-end),
@@ -673,7 +674,7 @@ const translation = computed(() =>
 }
 .bg-store > small {
   font-size: 12px;
-  color: #66616d;
+  color: var(--fr-docs-muted);
 }
 .bg-store-product {
   display: flex;
@@ -726,7 +727,7 @@ const translation = computed(() =>
   margin-top: 10px;
   padding: 12px 16px;
   border-left: 2px solid var(--vp-c-brand-1);
-  background: #fcf6f8;
+  background: var(--fr-docs-brand-soft);
   font-size: 11px;
 }
 .bg-store-preview > span:last-child {
@@ -738,9 +739,9 @@ const translation = computed(() =>
   right: 14px;
   width: min(300px, calc(100% - 28px));
   padding: 18px 18px 64px;
-  border: 1px solid #dedde4;
+  border: 1px solid var(--fr-docs-line);
   border-radius: 10px;
-  background: white;
+  background: var(--fr-docs-surface);
   box-shadow: 0 10px 40px #26232c20;
 }
 .bg-dialog p {
@@ -772,16 +773,16 @@ const translation = computed(() =>
   top: 10px;
   right: 14px;
   padding: 10px 16px;
-  border: 1px solid #cce0d8;
+  border: 1px solid var(--fr-docs-success-border);
   border-radius: 8px;
-  background: #f0faf5;
-  color: #39796c;
+  background: var(--fr-docs-success-soft);
+  color: var(--fr-docs-success);
 }
 .bg .bg-article {
   padding: 28px 32px;
 }
 .bg-article > small {
-  font-size: 8px;
+  font-size: 11px;
   color: var(--fr-muted);
   letter-spacing: 1.5px;
 }
@@ -805,7 +806,7 @@ const translation = computed(() =>
 }
 .bg-paragraph mark.bg-selected {
   display: inline-block;
-  background: #dbe6ff;
+  background: var(--fr-docs-info-soft);
 }
 .bg-hover .bg-paragraph:first-of-type {
   margin-bottom: 60px;
@@ -823,8 +824,8 @@ const translation = computed(() =>
   margin-inline: -10px;
   padding-inline: 10px;
   border-radius: 4px;
-  outline: 1px dashed #b92252;
-  background: #fff9fb;
+  outline: 1px dashed var(--vp-c-brand-1);
+  background: var(--fr-docs-brand-soft);
 }
 .bg-pointer {
   position: absolute;
@@ -837,15 +838,15 @@ const translation = computed(() =>
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--fr-muted);
 }
 .bg-keypress kbd {
   padding: 4px 9px;
-  border: 1px solid #b92252;
+  border: 1px solid var(--vp-c-brand-1);
   border-bottom-width: 3px;
   border-radius: 5px;
-  background: #fff1f5;
+  background: var(--fr-docs-brand-soft);
   color: var(--vp-c-brand-1);
   font-size: 11px;
 }
@@ -856,9 +857,9 @@ const translation = computed(() =>
   width: 270px;
   max-width: calc(100% - 20px);
   padding: 16px;
-  border: 1px solid #dedde4;
+  border: 1px solid var(--fr-docs-line);
   border-radius: 0 0 8px 8px;
-  background: white;
+  background: var(--fr-docs-surface);
   box-shadow: 0 8px 32px #26232c1a;
 }
 .bg-extension-menu > div {
@@ -889,9 +890,9 @@ const translation = computed(() =>
   width: 252px;
   max-width: calc(100% - 20px);
   padding: 16px 16px 64px;
-  border: 1px solid #dedde4;
+  border: 1px solid var(--fr-docs-line);
   border-radius: 0 0 9px 9px;
-  background: white;
+  background: var(--fr-docs-surface);
   box-shadow: 0 8px 32px #26232c1a;
 }
 .bg-popup > strong {
@@ -908,7 +909,7 @@ const translation = computed(() =>
   flex: 1;
   flex-direction: column;
   gap: 4px;
-  font-size: 9px;
+  font-size: 11px;
   color: var(--fr-muted);
 }
 .bg-popup-languages b {
@@ -926,10 +927,10 @@ const translation = computed(() =>
   justify-content: space-between;
   gap: 8px;
   padding: 6px 0;
-  font-size: 10px;
+  font-size: 11px;
 }
 .bg-popup-service b {
-  font-size: 10px;
+  font-size: 11px;
 }
 .bg-feature-switch {
   display: flex;
@@ -937,7 +938,7 @@ const translation = computed(() =>
   justify-content: space-between;
   padding: 7px 9px;
   border-radius: 5px;
-  background: #faf7f9;
+  background: var(--fr-docs-surface-soft);
 }
 .bg-feature-switch b {
   font-size: 11px;
@@ -957,7 +958,7 @@ const translation = computed(() =>
   width: 12px;
   height: 12px;
   border-radius: 50%;
-  background: white;
+  background: var(--fr-docs-surface);
 }
 .bg-welcome {
   align-items: center;
@@ -966,9 +967,9 @@ const translation = computed(() =>
 .bg-language-choice {
   width: 100%;
   padding: 8px 10px;
-  border: 1px solid #ecc2cf;
+  border: 1px solid var(--fr-docs-brand-border);
   border-radius: 5px;
-  background: #fff5f8;
+  background: var(--fr-docs-brand-soft);
   font-size: 11px;
 }
 .bg-welcome .bg-action {
@@ -983,7 +984,7 @@ const translation = computed(() =>
   width: 28px;
   height: 28px;
   border-radius: 4px;
-  background: white;
+  background: var(--fr-docs-surface);
   box-shadow: 0 2px 8px #26232c20;
 }
 .bg-selection-result {
@@ -994,19 +995,21 @@ const translation = computed(() =>
   padding: 16px;
   border: 1px solid var(--fr-line);
   border-radius: 8px;
-  background: white;
+  background: var(--fr-docs-surface);
   box-shadow: 0 6px 24px #26232c15;
 }
 .bg-selection-result small {
   color: var(--fr-muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 .bg-selection-result p {
-  margin-block: 8px 14px;
+  margin-block: 4px 8px;
+}
+.bg-selection-result p.bg-selection-result-translation {
   color: var(--vp-c-brand-1);
 }
 .bg-selection-result > span {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--fr-muted);
 }
 .bg-settings {
@@ -1021,15 +1024,15 @@ const translation = computed(() =>
   width: 110px;
   padding: 20px 12px;
   border-right: 1px solid var(--fr-line);
-  background: #fafafa;
+  background: var(--fr-docs-surface-soft);
 }
 .bg-settings aside > span {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--fr-muted);
 }
 .bg-settings aside > .active {
   color: var(--vp-c-brand-1);
-  font-weight: 650;
+  font-weight: 600;
 }
 .bg-settings-content {
   flex: 1;
@@ -1053,10 +1056,10 @@ const translation = computed(() =>
   padding: 12px 0;
   margin-top: 14px;
   border-bottom: 1px solid var(--fr-line);
-  font-size: 10px;
+  font-size: 11px;
 }
 .bg-setting-row b {
-  font-size: 10px;
+  font-size: 11px;
 }
 .bg-provider-list {
   display: flex;
@@ -1076,12 +1079,12 @@ const translation = computed(() =>
 }
 .bg-provider-selected {
   color: var(--vp-c-brand-1);
-  background: #fff1f5;
+  background: var(--fr-docs-brand-soft);
 }
 .bg-local-badge {
   display: inline-block;
-  color: #39796c;
-  font-size: 10px;
+  color: var(--fr-docs-success);
+  font-size: 11px;
 }
 .bg-prepare {
   display: inline-block;
@@ -1092,24 +1095,24 @@ const translation = computed(() =>
 }
 .bg-download {
   margin-top: 18px;
-  font-size: 10px;
+  font-size: 11px;
 }
 .bg-download > i {
   display: block;
   height: 5px;
   margin-top: 8px;
   border-radius: 8px;
-  background: #eceaee;
+  background: var(--fr-docs-surface-soft);
   overflow: hidden;
 }
 .bg-download b {
   display: block;
   width: 62%;
   height: 100%;
-  background: #b92252;
+  background: var(--fr-docs-brand-action);
 }
 .bg .bg-ready {
-  color: #39796c;
+  color: var(--fr-docs-success);
 }
 .bg-controls {
   display: flex;
@@ -1121,7 +1124,7 @@ const translation = computed(() =>
 }
 .bg-controls small {
   color: var(--fr-muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 .bg-controls > div {
   display: flex;
@@ -1137,6 +1140,9 @@ const translation = computed(() =>
   outline-offset: 3px;
 }
 @container (max-width: 480px) {
+  .bg-first-translation .bg-viewport {
+    height: 340px;
+  }
   .bg-viewport {
     height: 420px;
   }
@@ -1204,7 +1210,7 @@ const translation = computed(() =>
     max-width: 100%;
   }
   .bg-provider-list {
-    font-size: 10px;
+    font-size: 11px;
   }
   .bg-controls {
     padding-inline: 12px;

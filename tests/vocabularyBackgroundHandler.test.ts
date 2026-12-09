@@ -11,7 +11,8 @@ import {
     VOCABULARY_BOOK_CHANGED_ACK_RESPONSE,
     type VocabularyBookBackgroundDependencies,
 } from '@/src/features/vocabulary/background';
-import {createBackgroundMessageRouter} from '@/src/app/background/messageRouter';
+import {createBackgroundMessageRouter} from '@/src/services/messaging/backgroundRouter';
+import {isTrustedSettingsSender} from '@/src/app/background/handlers/trustedSettingsSender';
 import {
     VOCABULARY_BOOK_CHANGED_MESSAGE,
     VOCABULARY_BOOK_MESSAGE,
@@ -92,7 +93,10 @@ function createRepository() {
         relearn: vi.fn(async (entryId: string) => ({method: 'relearn', entryId})),
         getReviewLogs: vi.fn(async (entryId: string) => ({method: 'getReviewLogs', entryId})),
         remove: vi.fn(async (entryId: string): Promise<unknown> => ({id: entryId, removed: true})),
-        removeWithSnapshot: vi.fn(async (entryId: string): Promise<unknown> => ({id: entryId, snapshot: true})),
+        removeWithUndo: vi.fn(async (entryId: string): Promise<unknown> => ({id:'00000000-0000-4000-8000-000000000001',term:entryId})),
+        listUndo: vi.fn(async () => []),
+        restoreUndo: vi.fn(async () => 'restored' as const),
+        discardUndo: vi.fn(async () => undefined),
         clear: vi.fn(async () => undefined),
         exportData: vi.fn(async (options) => ({method: 'exportData', options})),
         importData: vi.fn(async (data) => ({method: 'importData', data})),
@@ -105,6 +109,7 @@ function createDependencies(overrides: Partial<VocabularyBookBackgroundDependenc
         configReady: Promise.resolve(),
         isVocabularyBookEnabled: () => true,
         vocabularyBook: repository as unknown as VocabularyBookBackgroundDependencies['vocabularyBook'],
+        vocabularyUndo: repository,
         broadcastChanged: vi.fn(),
         logOperationFailure: vi.fn(),
         ...overrides,
@@ -113,13 +118,78 @@ function createDependencies(overrides: Partial<VocabularyBookBackgroundDependenc
 }
 
 describe('vocabulary background message handlers', () => {
+    it('userscript rejects extension-only durable undo operations before reading any recovery record', async () => {
+        vi.stubEnv('BROWSER', 'userscript');
+        const {dependencies, repository} = createDependencies({isTrustedUndoSender: () => true});
+        try {
+            const handler = createVocabularyBookHandler(dependencies);
+            expect(await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'listUndo'}, {}))
+                .toMatchObject({success: false, error: {code: 'invalid-input', message: '操作不支持'}});
+            expect(repository.listUndo).not.toHaveBeenCalled();
+        } finally {vi.unstubAllEnvs();}
+    });
+    it('only lets the same extension settings page access durable deletion recovery', async () => {
+        const {dependencies, repository} = createDependencies({isTrustedUndoSender: sender =>
+            isTrustedSettingsSender(sender, 'fixture-id', 'chrome-extension://fixture-id/options.html')});
+        const handler = createVocabularyBookHandler(dependencies);
+        const id = '00000000-0000-4000-8000-000000000001';
+        const actions = [
+            {type:VOCABULARY_BOOK_MESSAGE,action:'listUndo'},
+            {type:VOCABULARY_BOOK_MESSAGE,action:'removeWithUndo',entryId:'entry'},
+            {type:VOCABULARY_BOOK_MESSAGE,action:'restoreUndo',undoId:id},
+            {type:VOCABULARY_BOOK_MESSAGE,action:'discardUndo',undoId:id},
+        ];
+        for (const sender of [undefined, {id:'fixture-id',url:'https://example.test/'},
+            {id:'other',url:'chrome-extension://fixture-id/options.html'},
+            {id:'fixture-id',url:'chrome-extension://fixture-id/popup.html'},
+            {id:'fixture-id',url:'chrome-extension://fixture-id/options.html',tab:{incognito:true}}]) {
+            for (const message of actions) expect(await handler.handle(message, {sender})).toMatchObject({success:false,error:{code:'invalid-input'}});
+        }
+        const missingPolicy=createDependencies();
+        expect(await createVocabularyBookHandler(missingPolicy.dependencies).handle(actions[0],{sender:{id:'fixture-id',url:'chrome-extension://fixture-id/options.html'}})).toMatchObject({success:false});
+        expect(missingPolicy.repository.listUndo).not.toHaveBeenCalled();
+        expect(repository.listUndo).not.toHaveBeenCalled(); expect(repository.removeWithUndo).not.toHaveBeenCalled();
+        expect(repository.restoreUndo).not.toHaveBeenCalled(); expect(repository.discardUndo).not.toHaveBeenCalled();
+        const sender = {id:'fixture-id',url:'chrome-extension://fixture-id/options.html#settings-vocabulary'};
+        for (const message of actions) expect(await handler.handle(message, {sender})).toMatchObject({success:true});
+        expect(await handler.handle({...actions[2],undoId:'not-a-ticket'}, {sender})).toMatchObject({success:false,error:{code:'invalid-input'}});
+        expect(repository.restoreUndo).toHaveBeenCalledOnce();
+        expect(dependencies.logOperationFailure).not.toHaveBeenCalled();
+    });
+    it.each(['invalid-input','limit-exceeded','unknown-storage-code'])('maps confirmed undo errors to fixed safe messages: %s',async code=>{
+        const {dependencies,repository}=createDependencies({isTrustedUndoSender:()=>true});
+        repository.listUndo.mockRejectedValueOnce(Object.assign(new Error('private secret'),{name:'VocabularyBookError',code}));
+        const result=await createVocabularyBookHandler(dependencies).handle({type:VOCABULARY_BOOK_MESSAGE,action:'listUndo'},{});
+        expect(result).toMatchObject({success:false,error:{code:code==='unknown-storage-code'?'storage-error':code}});expect(JSON.stringify(result)).not.toContain('private secret');
+        expect(dependencies.logOperationFailure).not.toHaveBeenCalled();
+    });
+    it('does not announce a collection change when removal or undo confirms no mutation',async()=>{
+        const {dependencies,repository}=createDependencies({isTrustedUndoSender:()=>true}),handler=createVocabularyBookHandler(dependencies);
+        repository.removeWithUndo.mockResolvedValueOnce(null);repository.restoreUndo.mockResolvedValueOnce('expired' as never);
+        expect(await handler.handle({type:VOCABULARY_BOOK_MESSAGE,action:'removeWithUndo',entryId:'entry'},{})).toMatchObject({success:true,data:null});
+        expect(await handler.handle({type:VOCABULARY_BOOK_MESSAGE,action:'restoreUndo',undoId:'00000000-0000-4000-8000-000000000001'},{})).toMatchObject({success:true,data:'expired'});
+        expect(dependencies.broadcastChanged).not.toHaveBeenCalled();
+    });
+    it('does not leak private text through clear failure diagnostics',async()=>{
+        const {dependencies,repository}=createDependencies();repository.clear.mockRejectedValueOnce(new Error('private reading https://secret.test'));
+        const result=await createVocabularyBookHandler(dependencies).handle({type:VOCABULARY_BOOK_MESSAGE,action:'clear'},{});
+        expect(result).toMatchObject({success:false,error:{code:'storage-error'}});
+        expect(JSON.stringify(result)).not.toContain('private');expect(dependencies.logOperationFailure).not.toHaveBeenCalled();
+    });
+    it('never logs or returns undo storage exceptions containing private text',async()=>{
+        const {dependencies,repository}=createDependencies({isTrustedUndoSender:()=>true});
+        repository.listUndo.mockRejectedValueOnce(new Error('private text https://example.test/secret'));
+        const result=await createVocabularyBookHandler(dependencies).handle({type:VOCABULARY_BOOK_MESSAGE,action:'listUndo'},{});
+        expect(result).toMatchObject({success:false,error:{code:'storage-error'}});
+        expect(JSON.stringify(result)).not.toContain('private');expect(dependencies.logOperationFailure).not.toHaveBeenCalled();
+    });
     it('再次遇见只返回最小表达列表，并在主动打开后才返回对应收藏原句', async () => {
         const {dependencies, repository} = createDependencies({isReencounterEnabled: () => true});
         const entry = {id: 'art', term: 'art', sourceLanguage: 'en', contexts: [{text: 'Art matters.', capturedAt: 1}], translations: {zh: {text: '艺术', updatedAt: 1}}, reviewCount: 7};
         repository.list.mockResolvedValue([entry] as never); repository.get.mockResolvedValue(entry as never);
         const handler = createVocabularyBookHandler(dependencies);
         const result = await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'reencounterList'}, {});
-        expect(result).toEqual({success: true, data: [{id: 'art', term: 'art', sourceLanguage: 'en', reference: '', savedSentence: '', savedTitle: ''}]});
+        expect(result).toEqual({success: true, data: [{id: 'art', term: 'art', sourceLanguage: 'en', reference: '', savedSentence: '', savedTitle: '', status: 'new', masteryLevel: 0, nextReviewAt: null, due: false}]});
         expect(repository.get).not.toHaveBeenCalled();
         expect(await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'reencounterGet', entryId: 'art'}, {})).toMatchObject({success: true, data: {savedSentence: 'Art matters.', reference: '艺术'}});
         expect(repository.review).not.toHaveBeenCalled(); expect(dependencies.broadcastChanged).not.toHaveBeenCalled(); expect(entry.reviewCount).toBe(7);
@@ -242,16 +312,12 @@ describe('vocabulary background message handlers', () => {
         await expect(handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'remove', entryId: 'entry-missing'}, {}))
             .resolves.toEqual({success: true, data: false});
         await expect(handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'removeWithSnapshot', entryId: 'entry-2'}, {}))
-            .resolves.toEqual({success: true, data: {id: 'entry-2', snapshot: true}});
-        repository.removeWithSnapshot.mockResolvedValueOnce(null);
-        await expect(handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'removeWithSnapshot', entryId: 'entry-missing'}, {}))
-            .resolves.toEqual({success: true, data: null});
+            .resolves.toMatchObject({success:false});
         await expect(handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'exportData', options: {format: 'anki'}}, {}))
             .resolves.toEqual({success: true, data: {method: 'exportData', options: {format: 'anki'}}});
 
         expect(dependencies.broadcastChanged).toHaveBeenCalledWith('remove', 'entry-1');
-        expect(dependencies.broadcastChanged).toHaveBeenCalledWith('remove', 'entry-2');
-        expect(dependencies.broadcastChanged).toHaveBeenCalledTimes(2);
+        expect(dependencies.broadcastChanged).toHaveBeenCalledTimes(1);
     });
 
     it('功能未启用、无痕窗口和非法 entryId 都返回词书业务错误', async () => {
@@ -412,5 +478,73 @@ describe('vocabulary browser changed broadcaster', () => {
         expect(() => broadcaster('import')).not.toThrow();
         await flushMicrotasks();
         expect(sendTabMessage).toHaveBeenCalledWith(1, {type: VOCABULARY_BOOK_CHANGED_MESSAGE, reason: 'import'});
+    });
+
+    it('tracks monotonic revision on mutations and resolves getBatch via repository or get fallback', async () => {
+        const {dependencies, repository} = createDependencies();
+        const handler = createVocabularyBookHandler(dependencies);
+
+        expect(await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'getRevision'}, {})).toEqual({
+            success: true,
+            data: {revision: 0},
+        });
+        await handler.handle({
+            type: VOCABULARY_BOOK_MESSAGE,
+            action: 'upsert',
+            input: {sourceLanguage: 'en', targetLanguage: 'zh-CN', term: 'art', translation: '艺术'},
+        }, {});
+        expect(await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'getRevision'}, {})).toEqual({
+            success: true,
+            data: {revision: 1},
+        });
+        await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'clear'}, {});
+        expect(await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'getRevision'}, {})).toEqual({
+            success: true,
+            data: {revision: 2},
+        });
+
+        // Empty batch returns empty map without hitting storage
+        expect(await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'getBatch', ids: []}, {})).toEqual({
+            success: true,
+            data: {entries: {}},
+        });
+        expect(repository.get).not.toHaveBeenCalled();
+
+        // Fallback via get() when repository.getBatch is absent; deduplicates IDs and skips missing entries
+        repository.get
+            .mockResolvedValueOnce({id: 'a', term: 'alpha'} as never)
+            .mockResolvedValueOnce(null as never);
+        expect(await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'getBatch', ids: ['a', 'a', 'missing']}, {})).toEqual({
+            success: true,
+            data: {entries: {a: {id: 'a', term: 'alpha'}}},
+        });
+        expect(repository.get).toHaveBeenCalledTimes(2);
+
+        // Uses repository.getBatch directly when available
+        const getBatch = vi.fn(async (ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, {id}])));
+        const withBatch = createVocabularyBookHandler({
+            ...dependencies,
+            vocabularyBook: {...dependencies.vocabularyBook, getBatch},
+        });
+        expect(await withBatch.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'getBatch', ids: ['x', 'y', 'x']}, {})).toEqual({
+            success: true,
+            data: {entries: {x: {id: 'x'}, y: {id: 'y'}}},
+        });
+        expect(getBatch).toHaveBeenCalledWith(['x', 'y']);
+
+        // Rejects non-array, empty-string IDs, and over-limit batches
+        expect(await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'getBatch', ids: 'bad'}, {})).toMatchObject({
+            success: false,
+            error: {code: 'invalid-input'},
+        });
+        expect(await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'getBatch', ids: ['']}, {})).toMatchObject({
+            success: false,
+            error: {code: 'invalid-input'},
+        });
+        const tooMany = Array.from({length: 101}, (_, i) => `id-${i}`);
+        expect(await handler.handle({type: VOCABULARY_BOOK_MESSAGE, action: 'getBatch', ids: tooMany}, {})).toMatchObject({
+            success: false,
+            error: {code: 'invalid-input'},
+        });
     });
 });

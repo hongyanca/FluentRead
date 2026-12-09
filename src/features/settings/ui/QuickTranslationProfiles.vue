@@ -1,7 +1,7 @@
 <!--
  * @file src/features/settings/ui/QuickTranslationProfiles.vue
  * 文件职责：提供悬浮、全文与局部容器翻译的多方案设置界面，让每个额外快捷键独立选择翻译服务、模型、目标语言和展示策略。
- * 主要内容：按动作筛选并编辑快捷翻译方案，复用快捷键录制与服务图标组件，聚合内置和自定义模型，并在新增、启停、删除及跨方案热键去重后发出最新配置快照；按活跃配置、方案生命周期、字段版本与录制会话限定旧事件，确认复验容量与全部旧入口冲突。
+ * 主要内容：按动作筛选并编辑快捷翻译方案，复用快捷键录制与服务图标组件，聚合内置和自定义模型，并在新增、启停、删除及跨方案热键去重后发出最新配置快照；关闭的翻译服务显示为禁选项并阻止保存为新选择；按活跃配置、方案生命周期、字段版本与录制会话限定旧事件。
  * 模块边界：组件只编辑父级传入的 QuickTranslationProfile 列表，不直接保存 Config、不注册网页快捷键或执行翻译；配置归一化与运行时路由仍由 core 和对应 feature 负责。
  -->
 <template>
@@ -22,13 +22,12 @@
         </span>
         <button
           type="button"
-          class="add-button"
+          class="settings-add-button add-button"
           :disabled="!active || isAtCapacity"
           :title="isAtCapacity ? t('quickTranslation.capacityLimit', {count: MAX_QUICK_TRANSLATION_PROFILES}) : ''"
           :data-testid="`quick-profile-add-${action}`"
           :onClick="addAction"
         >
-          <span aria-hidden="true">＋</span>
           {{ translateLegacy('添加') }}
         </button>
       </div>
@@ -108,7 +107,7 @@
             >
               <el-option :label="t('quickTranslation.followDefault', {value: serviceLabel(config.service)})" value="" />
               <el-option
-                v-if="row.profile.service && !isProfileAvailable(row.profile)"
+                v-if="row.profile.service && !isProfileAvailable(row.profile) && !serviceOptions.some(option => option.value === row.profile.service)"
                 :label="t('quickTranslation.serviceUnavailable', {service: serviceLabel(row.profile.service)})"
                 :value="row.profile.service"
                 disabled
@@ -118,6 +117,7 @@
                 :key="option.value"
                 :label="option.label"
                 :value="option.value"
+                :disabled="option.disabled"
               />
             </el-select>
           </label>
@@ -175,15 +175,15 @@
           <label class="editor-field">
             <span>{{ translateLegacy('显示方式') }}</span>
             <el-select
-              :model-value="displaySelectValue(row.profile)"
-              :disabled="!active || isGoogleProfile(row.profile)"
+              :model-value="row.profile.displayMode"
+              :disabled="!active"
               :aria-label="t('quickTranslation.displayModeAria', {hotkey: hotkeyLabel(row.profile.hotkey)})"
               :data-testid="`quick-profile-display-${row.profile.id}`"
               :onUpdate:modelValue="row.display"
             >
               <el-option :label="t('quickTranslation.followDefault', {value: defaultDisplayModeLabel})" value="inherit" />
               <el-option :label="translateLegacy('双语对照')" value="bilingual" />
-              <el-option :label="translateLegacy('仅译文')" value="translation-only" :disabled="!active || isGoogleProfile(row.profile)" />
+              <el-option :label="translateLegacy('仅译文')" value="translation-only" />
             </el-select>
           </label>
 
@@ -237,31 +237,36 @@ import {
   models,
   options,
   resolveConfiguredModel,
-  services,
   servicesType,
 } from '@/src/core/config/catalog'
 import {
   getCustomOpenAIProvider,
   withCustomOpenAIServiceOptions,
 } from '@/src/core/config/customOpenAI'
+import {withCompositeTranslationServiceOptions} from '@/src/core/config/compositeTranslation'
 import type {Config} from '@/src/core/config/model'
 import {resolveParagraphCopyHotkey} from '@/src/core/config/paragraphCopy'
 import {normalizeGlossaryIds} from '@/src/core/glossary'
 import {useSettingsActionContext} from '../model/useSettingsActionContext'
 import {useQuickProfileDraft} from '../model/useQuickProfileDraft'
 import {resolveAreaTranslationHotkey} from '@/src/core/config/areaTranslation'
+import {resolveCommandPaletteHotkey} from '@/src/core/config/commandPalette'
+import {resolveWholePageTranslateHotkey} from '@/src/core/config/wholePageTranslate'
 import {resolveSectionTranslationHotkey} from '@/src/core/config/sectionTranslation'
+import {resolveReservedVideoSubtitleModeHotkey} from '@/src/core/config/videoSubtitleShortcut'
+import {resolveWritingHotkey} from '@/src/core/config/writing'
+import {resolveReservedClickSelectionHotkey} from '@/src/core/config/clickSelection'
 import {
   createQuickTranslationProfile,
   quickTranslationActionKey,
   type QuickTranslationAction,
   inputBoxTranslationTriggerHotkey,
   MAX_QUICK_TRANSLATION_PROFILES,
-  type QuickTranslationDisplayMode,
   type QuickTranslationProfile,
 } from '@/src/core/config/quickTranslation'
 import {canonicalizeHotkey, parseHotkey, resolveConfiguredHotkey, validateHotkeyConflicts} from '@/src/core/hotkey'
 import {filterAvailableTranslationServices, isTranslationServiceAvailable, supportsTranslationGlossary} from '@/src/services/translation/capabilities'
+import {markDisabledTranslationServices} from '@/src/core/config/serviceAvailability'
 import GlossaryLibrarySelect from '@/src/ui/components/GlossaryLibrarySelect.vue'
 import ServiceIcon from '@/src/ui/components/ServiceIcon.vue'
 import {useUiI18n} from '@/src/ui/i18n'
@@ -271,6 +276,7 @@ const CustomHotkeyInput = defineAsyncComponent(() => import('@/src/ui/components
 interface ServiceOption {
   value: string
   label: string
+  disabled?: boolean
 }
 
 interface LanguageOption {
@@ -305,9 +311,11 @@ const visibleProfiles = computed(() => profileDraft.profiles.value.filter(profil
 const profileIndex = computed(() => new Map(visibleProfiles.value.map(profile => [profile.id, profile])))
 const isAtCapacity = computed(() => visibleProfiles.value.length >= MAX_QUICK_TRANSLATION_PROFILES)
 const showCapacity = computed(() => visibleProfiles.value.length >= MAX_QUICK_TRANSLATION_PROFILES - 1)
-const allServiceOptions = computed<ServiceOption[]>(() => withCustomOpenAIServiceOptions(options.services, props.config.customOpenAIProviders)
+const allServiceOptions = computed<ServiceOption[]>(() => withCompositeTranslationServiceOptions(withCustomOpenAIServiceOptions(options.services, props.config.customOpenAIProviders), props.config.compositeTranslationProviders)
   .filter(option => !option.disabled).map(option => ({value: option.value, label: translateLegacy(option.label)})))
-const serviceOptions = computed<ServiceOption[]>(() => filterAvailableTranslationServices(allServiceOptions.value))
+const serviceOptions = computed<ServiceOption[]>(() => markDisabledTranslationServices(
+  filterAvailableTranslationServices(allServiceOptions.value), props.config.disabledTranslationServices,
+))
 const serviceLabels = computed(() => new Map(allServiceOptions.value.map(option => [option.value, option.label])))
 const defaultDisplayModeLabel = computed(() => translateLegacy(props.config.display === 0 ? '仅译文' : '双语对照'))
 const defaultFullPageModeLabel = computed(() => props.config.fullPageTranslationMode === 'all' ? translateLegacy('翻译到页底') : translateLegacy('按阅读进度'))
@@ -401,14 +409,21 @@ const rows = computed(() => visibleProfiles.value.map(profile => {
 function hotkeyIdentity(hotkey: string): string {return (canonicalizeHotkey(hotkey) || hotkey.trim()).toLocaleLowerCase()}
 function legacyHotkeyEntries(): Array<{hotkey: string; label: string}> {
   const entries = [
+    {hotkey: resolveReservedClickSelectionHotkey(props.config), label: translateLegacy('两点选取')},
     {hotkey: resolveConfiguredHotkey(props.config.hotkey, props.config.customHotkey), label: t('quickTranslation.defaultHover')},
     {hotkey: resolveConfiguredHotkey(props.config.floatingBallHotkey, props.config.customFloatingBallHotkey), label: t('quickTranslation.defaultFullPage')},
   ]
   if (props.config.selectionAreaEnabled) entries.push({hotkey: resolveAreaTranslationHotkey(props.config.selectionAreaHotkey, props.config.customSelectionAreaHotkey), label: translateLegacy('圈选翻译')})
   if (props.config.paragraphCopyEnabled) entries.push({hotkey: resolveParagraphCopyHotkey(props.config.paragraphCopyHotkey, props.config.customParagraphCopyHotkey), label: t('paragraphCopy.settings.title')})
   if (props.config.sectionTranslationHotkeyEnabled) entries.push({hotkey: resolveSectionTranslationHotkey(props.config.sectionTranslationHotkey, props.config.customSectionTranslationHotkey), label: t('sectionTranslation.settings.title')})
-  const input = inputBoxTranslationTriggerHotkey(props.config.inputBoxTranslationTrigger)
+  const videoSubtitle = resolveReservedVideoSubtitleModeHotkey(props.config)
+  if (videoSubtitle) entries.push({hotkey: videoSubtitle, label: t('video.modeShortcut.title')})
+  if (props.config.commandPaletteEnabled) entries.push({hotkey: resolveCommandPaletteHotkey(props.config.commandPaletteHotkey, props.config.customCommandPaletteHotkey), label: translateLegacy('全局命令面板')})
+  if (props.config.wholePageTranslateEnabled) entries.push({hotkey: resolveWholePageTranslateHotkey(props.config.wholePageTranslateHotkey, props.config.customWholePageTranslateHotkey), label: t('wholePageTranslate.conflicts.owner')})
+  const input = inputBoxTranslationTriggerHotkey(props.config.inputBoxTranslationTrigger, props.config.customInputBoxTranslationHotkey)
   if (input) entries.push({hotkey: input, label: translateLegacy('输入框翻译')})
+  const writing = resolveWritingHotkey(props.config.writing)
+  if (writing) entries.push({hotkey: writing, label: translateLegacy('写作助手')})
   return entries.filter(entry => Boolean(canonicalizeHotkey(entry.hotkey)))
 }
 function selectionHotkey(): string {
@@ -451,9 +466,8 @@ function setEnabled(profile: QuickTranslationProfile, value: unknown): void {
   if (profile.enabled !== value) updateProfile(profile, {enabled: value})
 }
 function setService(profile: QuickTranslationProfile, value: unknown): void {
-  if (typeof value !== 'string' || (value && !serviceOptions.value.some(option => option.value === value)) || profile.service === value) return
+  if (typeof value !== 'string' || (value && !serviceOptions.value.some(option => option.value === value && !option.disabled)) || profile.service === value) return
   updateProfile(profile, {service: value, model: ''})
-  if ((value || props.config.service) === services.google && profile.displayMode !== 'bilingual') ElMessage.info(t('quickTranslation.googleNotice'))
 }
 function setModel(profile: QuickTranslationProfile, value: unknown): void {
   if (typeof value !== 'string' || !usesModel(profile) || !isProfileAvailable(profile) || (value && !modelOptions(profile).includes(value)) || value === profile.model) return
@@ -471,7 +485,7 @@ function setGlossary(profile: QuickTranslationProfile, value: unknown): void {
   updateProfile(profile, {glossaryIds: normalized})
 }
 function setDisplayMode(profile: QuickTranslationProfile, value: unknown): void {
-  if (isGoogleProfile(profile) || (value !== 'inherit' && value !== 'bilingual' && value !== 'translation-only') || value === profile.displayMode) return
+  if ((value !== 'inherit' && value !== 'bilingual' && value !== 'translation-only') || value === profile.displayMode) return
   updateProfile(profile, {displayMode: value})
 }
 function setFullPageMode(profile: QuickTranslationProfile, value: unknown): void {
@@ -483,12 +497,8 @@ function effectiveService(profile: QuickTranslationProfile): string {
   return profile.service || props.config.service
 }
 
-function isGoogleProfile(profile: QuickTranslationProfile): boolean {
-  return effectiveService(profile) === services.google
-}
-
 function isProfileAvailable(profile: QuickTranslationProfile): boolean {
-  return serviceOptions.value.some(option => option.value === effectiveService(profile)) && isTranslationServiceAvailable(effectiveService(profile))
+  return serviceOptions.value.some(option => option.value === effectiveService(profile) && !option.disabled) && isTranslationServiceAvailable(effectiveService(profile))
 }
 
 function serviceLabel(service: string): string {
@@ -559,14 +569,9 @@ function targetLanguageLabel(profile: QuickTranslationProfile): string {
 }
 
 function displayModeLabel(profile: QuickTranslationProfile): string {
-  if (isGoogleProfile(profile)) return `${translateLegacy('双语对照')} · ${t('quickTranslation.serviceRestriction')}`
   if (profile.displayMode === 'bilingual') return translateLegacy('双语对照')
   if (profile.displayMode === 'translation-only') return translateLegacy('仅译文')
   return defaultDisplayModeLabel.value
-}
-
-function displaySelectValue(profile: QuickTranslationProfile): QuickTranslationDisplayMode {
-  return isGoogleProfile(profile) ? 'bilingual' : profile.displayMode
 }
 
 function fullPageModeLabel(profile: QuickTranslationProfile): string {
@@ -648,11 +653,20 @@ function profileSwitchLabel(profile: QuickTranslationProfile): string {
   color: var(--ink, #172033);
 }
 
+.quick-translation-profiles[data-action="section"] {
+  padding: var(--fr-settings-row-padding-block, 14px) var(--fr-card-padding-inline, 20px);
+  border-color: var(--fr-card-border, var(--line));
+}
+
+.quick-translation-profiles[data-action="section"] .profiles-toolbar {
+  align-items: center;
+  min-height: calc(var(--fr-settings-row-min-height, 66px) - 2 * var(--fr-settings-row-padding-block, 14px));
+}
+
 .profiles-toolbar,
 .toolbar-actions,
 .profile-summary-row,
 .profile-summary,
-.add-button,
 .hotkey-button {
   display: flex;
   align-items: center;
@@ -739,7 +753,6 @@ function profileSwitchLabel(profile: QuickTranslationProfile): string {
 
 .profile-summary:focus-visible,
 .delete-button:focus-visible,
-.add-button:focus-visible,
 .hotkey-button:focus-visible {
   outline: 2px solid rgba(239, 71, 118, .35);
   outline-offset: 2px;
@@ -916,34 +929,6 @@ kbd {
   font-size: 9px;
 }
 
-.add-button {
-  justify-content: center;
-  gap: 4px;
-  min-height: 32px;
-  padding: 5px 12px;
-  border: 1px solid rgba(239, 71, 118, .28);
-  border-radius: 8px;
-  color: var(--brand-strong, #dc315f);
-  background: var(--brand-soft, #fff0f4);
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 650;
-}
-
-.add-button:hover:not(:disabled) {
-  border-color: rgba(239, 71, 118, .48);
-  background: rgba(239, 71, 118, .12);
-}
-
-.add-button > span {
-  font-size: 13px;
-}
-
-.add-button:disabled {
-  cursor: not-allowed;
-  opacity: .5;
-}
-
 @media (max-width: 900px) {
   .profile-editor {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -959,7 +944,7 @@ kbd {
     align-items: flex-start;
   }
 
-  .profiles-copy p {
+  .quick-translation-profiles:not([data-action="section"]) .profiles-copy p {
     max-width: 210px;
   }
 
@@ -983,7 +968,7 @@ kbd {
     gap: 10px;
   }
 
-  .profiles-copy p {
+  .quick-translation-profiles:not([data-action="section"]) .profiles-copy p {
     display: none;
   }
 

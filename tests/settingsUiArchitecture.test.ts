@@ -43,89 +43,17 @@ function settingsGroupTitles(content: string): string[] {
     .map((match) => match[1])
 }
 
-function minimalPopupSpacing(viewportWidth: number, skin: string, dark: boolean, footerLast: boolean) {
-  const { document } = parseHTML(`<html data-interface-skin="${skin}" class="${dark ? 'dark' : ''}">
-    <head><style>${source('src/ui/styles/interface-skins/minimal.css')}</style></head>
-    <body><main class="popup-shell"><div class="popup-content">
-      <footer data-popup-module-last="${footerLast}"></footer>
-    </div></main></body></html>`)
-  const rules = document.querySelector('style')!.sheet!.cssRules
-
-  // 解析真实 CSS 的像素间距与媒体覆盖，不模拟浏览器布局；渲染后的边界另由生产 UI 套件验证。
-  function spacingFor(selector: string) {
-    const element = document.querySelector(selector)!
-    const spacing = { 'padding-left': 0, 'padding-right': 0, 'margin-left': 0, 'margin-right': 0 }
-    function applyRules(cssRules: CSSRuleList) {
-      for (const rule of Array.from(cssRules)) {
-        if (rule.type === 4) {
-          const media = rule as CSSMediaRule
-          const maxWidth = media.conditionText.match(/^\(max-width:\s*(\d+)px\)$/u)
-          if (!maxWidth) throw new Error(`Unsupported spacing media query: ${media.conditionText}`)
-          if (viewportWidth <= Number(maxWidth[1])) applyRules(media.cssRules)
-          continue
-        }
-        if (rule.type !== 1) continue
-        const styleRule = rule as CSSStyleRule
-        if (!element.matches(styleRule.selectorText)) continue
-        for (let index = 0; index < styleRule.style.length; index += 1) {
-          const property = styleRule.style[index]
-          if (!(property in spacing) && property !== 'padding' && property !== 'margin') continue
-          const values = styleRule.style.getPropertyValue(property).trim().split(/\s+/u).map(value => {
-            if (!/^(?:-?\d+(?:\.\d+)?px|0)$/u.test(value)) throw new Error(`Unsupported spacing: ${value}`)
-            return Number.parseFloat(value)
-          })
-          if (property === 'padding' || property === 'margin') {
-            spacing[`${property}-left`] = values[3] ?? values[1] ?? values[0]
-            spacing[`${property}-right`] = values[1] ?? values[0]
-          } else {
-            spacing[property as keyof typeof spacing] = values[0]
-          }
-        }
-      }
-    }
-    applyRules(rules)
-    return spacing
-  }
-  return { shell: spacingFor('.popup-shell'), footer: spacingFor('footer') }
-}
-
 describe('options UI composition architecture', () => {
-  it('keeps persistent all-node recognition in advanced settings using the shared config and localized switch', () => {
+  it('keeps persistent all-node recognition in webpage translation strategy using the shared config and localized switch', () => {
     const sections = source('src/features/settings/ui/SettingsSections.vue')
-    const advanced = activeSectionSource(sections, 'settings-advanced')
-    expect(advanced).toContain('<SettingsGroup :title="t(\'settings.pageRecognition.title\')">')
-    expect(advanced).toContain(':label="t(\'settings.pageRecognition.allNodes\')"')
-    expect(advanced).toContain(':description="t(\'settings.pageRecognition.description\')"')
-    expect(advanced).toContain('v-model="config.translationScope" active-value="all" inactive-value="content"')
-    expect(advanced).toContain(':aria-label="t(\'settings.pageRecognition.allNodes\')"')
+    const translation = activeSectionSource(sections, 'settings-translation')
+    expect(translation).toContain('id="page-recognition-settings"')
+    expect(translation).toContain(':label="t(\'settings.pageRecognition.allNodes\')"')
+    expect(translation).toContain(':description="t(\'settings.pageRecognition.description\')"')
+    expect(translation).toContain('v-model="config.translationScope" active-value="all" inactive-value="content"')
+    expect(translation).toContain(':aria-label="t(\'settings.pageRecognition.allNodes\')"')
     expect(sections.match(/v-model="config\.translationScope"/gu)).toHaveLength(1)
     expect(source('src/app/popup/PopupApp.vue')).not.toContain('translationScope')
-  })
-
-  it.each([380, 400, 420, 421, 900])('keeps the minimal last footer inside its shell at a %ipx viewport', viewportWidth => {
-    for (const dark of [false, true]) {
-      const { shell, footer } = minimalPopupSpacing(viewportWidth, 'minimal', dark, true)
-      const shellWidth = 380
-      const left = shell['padding-left'] + footer['margin-left']
-      const right = shellWidth - shell['padding-right'] - footer['margin-right']
-
-      expect(left).toBe(0)
-      expect(right).toBe(shellWidth)
-      expect(shell['padding-left']).toBe(viewportWidth <= 420 ? 12 : 16)
-      expect(shell['padding-right']).toBe(viewportWidth <= 420 ? 12 : 16)
-    }
-  })
-
-  it.each([400, 900])('preserves inset footers and does not apply minimal spacing to the default skin at %ipx', viewportWidth => {
-    const { shell, footer } = minimalPopupSpacing(viewportWidth, 'minimal', false, false)
-    expect(footer['margin-left']).toBe(0)
-    expect(footer['margin-right']).toBe(0)
-    expect(shell['padding-left']).toBe(viewportWidth <= 420 ? 12 : 16)
-    for (const dark of [false, true]) {
-      const defaultSpacing = minimalPopupSpacing(viewportWidth, 'default', dark, true)
-      expect(Object.values(defaultSpacing.shell)).toEqual([0, 0, 0, 0])
-      expect(Object.values(defaultSpacing.footer)).toEqual([0, 0, 0, 0])
-    }
   })
 
   it('keeps cache management inside advanced settings without another navigation or popup surface', () => {
@@ -135,7 +63,7 @@ describe('options UI composition architecture', () => {
     const popup = source('src/app/popup/PopupApp.vue')
 
     expect(activeSectionSource(sections, 'settings-advanced')).toContain('<TranslationCacheSettings')
-    expect(sections).toContain('<TranslationCacheSettings :config="config" />')
+    expect(sections).toContain('<TranslationCacheSettings :config="config" :active="viewActive && props.activeSection === \'settings-advanced\' && (!props.activePanel || props.activePanel === \'cache\')" />')
     expect(sections).toContain("v-if=\"hasVisitedSection('settings-advanced')\"")
     expect(navigation).toContain('缓存容量、存储大小、缓存条数、缓存上限、缓存阈值、清空缓存、清除缓存、LRU')
     expect(navigation).not.toContain("id: 'settings-cache'")
@@ -147,22 +75,33 @@ describe('options UI composition architecture', () => {
     expect(cache).toContain('role="alert"')
     expect(cache).toContain('@submit.prevent="saveLimits"')
     expect(cache).toContain('requestConfigPatch(patch, browser.runtime.sendMessage.bind(browser.runtime))')
-    expect(cache).toContain('getTranslationCacheStats()')
-    expect(cache).toContain('clearManagedTranslationCache()')
+    expect(cache).toContain('getTranslationCacheStats(options)')
+    expect(cache).toContain('clearManagedTranslationCache(options)')
     expect(cache).not.toContain('indexedDB')
     expect(cache).not.toContain('v-model="props.config.')
     expect(cache).not.toContain(':disabled="!props.config.useCache"')
-    expect(cache).toContain("onUnmounted(() => { disposed = true; });")
+    expect(cache).toContain("useSettingsActionContext(() => props.active !== false, () => [])")
+    expect(cache).toContain('controller?.abort()')
     expect(cache).toContain('@media (max-width: 480px)')
     const advanced = activeSectionSource(sections, 'settings-advanced')
     expect(advanced).toContain('data-testid="api-key-recovery-setting"')
     expect(advanced).toContain("t('settings.requestLimits.apiKeyRecovery')")
-    expect(advanced).toContain('@change="handleApiKeyRecoveryChange"')
+    expect(advanced).toContain(':onChange="requestSettingsActions.keyRecovery"')
   })
 
   it('keeps the WXT options entrypoint as a thin app composition shell', () => {
     const entrypoint = sourceBody('entrypoints/options/main.ts')
-    expect(entrypoint).toBe("import { mountOptionsApp } from '@/src/app/options'\n\nmountOptionsApp('#app')\n")
+    expect(entrypoint).toBe("import { mountOptionsApp } from '@/src/app/options'\nimport { createPopupStartupFeedback } from '@/src/app/popup/startupFeedback'\n\nconst feedback = createPopupStartupFeedback('#app')\nvoid mountOptionsApp('#app').then(feedback.dispose, feedback.fail)\n")
+    const optionsEntry = sourceBody('src/app/options/index.ts')
+    const shadowPlatform = sourceBody('src/platform/shadow-ui/vue.ts')
+    expect(optionsEntry).toMatch(/uiRoot\?:\s*HTMLElement\s*\|\s*null;/u)
+    expect(optionsEntry).toMatch(/uiRoot:\s*installOptions\.uiRoot/u)
+    expect(shadowPlatform).toMatch(/configureApp\?:\s*\(app:\s*VueApp,\s*container:\s*HTMLElement\)\s*=>\s*void/u)
+    for (const path of ['src/app/options/index.ts', 'src/platform/shadow-ui/vue.ts', 'src/ui/i18n.ts']) {
+      const header = source(path).match(/^\/\*\*[\s\S]*?\*\//u)?.[0]
+      expect(header).toContain(`@file ${path}`)
+      expect(header).toMatch(/[\u4e00-\u9fff]/u)
+    }
   })
 
   it('defers options sections without dropping visited editing state and waits for hydrated UI resources', () => {
@@ -178,8 +117,14 @@ describe('options UI composition architecture', () => {
     expect(optionsApp).toContain('defineAsyncComponent(() => import(\'@/src/features/settings/ui/SettingsSections.vue\'))')
     expect(optionsApp).toContain('defineAsyncComponent(() => import(\'@/src/features/settings/ui/LearningCenter.vue\'))')
     expect(optionsEntry).toContain('await configReady')
-    expect(optionsEntry).toContain('ensureUiLanguageBundle(config.uiLanguage)')
-    expect(optionsEntry).toContain('prepareInterfaceFont(config.interfaceFont)')
+    // Startup captures both configuration values for the same preparation round,
+    // awaits the selected resources and rechecks them before mounting. Detailed
+    // timing, exit and hydration behavior is exercised in popupBootstrap.test.ts.
+    expect(optionsEntry).toMatch(/const language = config\.uiLanguage,\s*font = config\.interfaceFont/u)
+    expect(optionsEntry).toContain('language === preparedLanguage ? undefined : prepareUiLanguageBundleForBoot(language)')
+    expect(optionsEntry).toContain('font === preparedFont ? undefined : prepareInterfaceFont(font)')
+    expect(optionsEntry).toMatch(/await Promise\.all\(\[[\s\S]*?prepareUiLanguageBundleForBoot\(language\)[\s\S]*?prepareInterfaceFont\(font\)[\s\S]*?\]\)/u)
+    expect(optionsEntry).toMatch(/\} while \(preparedLanguage !== config\.uiLanguage \|\| preparedFont !== config\.interfaceFont\)[\s\S]*?app\.mount\(selector\)/u)
     expect(optionsEntry).not.toContain('element-plus/dist/index.css')
     expect(sections).toContain('const visitedSections = ref(new Set<string>())')
     expect(sections).toContain('const hasVisitedSection = (section: string): boolean => visitedSections.value.has(section)')
@@ -188,10 +133,16 @@ describe('options UI composition architecture', () => {
     expect(sections).toContain('if (attempts < 20) pendingScroll = window.requestAnimationFrame(scrollWhenMounted)')
     expect(sections).toContain('window.cancelAnimationFrame(pendingScroll)')
     for (const component of [
-      'ServiceCatalog', 'ServiceConfiguration', 'InterfaceSettings', 'VideoLocalModelSettings',
-      'LocalTtsSettings', 'ModelUsageDashboard', 'TranslationStatsDashboard', 'ConfigManagement', 'TranslationCenter',
+      'ServiceCatalog', 'ServiceConfiguration', 'InterfaceSettings',
+      'LocalTtsSettings', 'ConfigManagement', 'TranslationCenter',
     ]) {
       expect(sections).toContain(`const ${component} = defineAsyncComponent(`)
+    }
+    for (const component of [
+      'WritingSettings', 'MangaSettings', 'VideoLocalModelSettings',
+      'VideoSubtitleAppearanceSettings', 'ModelUsageDashboard', 'TranslationStatsDashboard', 'AreaTranslationSettings',
+    ]) {
+      expect(sections).toContain(`const ${component} = import.meta.env.BROWSER === 'userscript' ? null : defineAsyncComponent(`)
     }
   })
 
@@ -199,9 +150,8 @@ describe('options UI composition architecture', () => {
     const popupEntry = source('src/app/popup/index.ts')
     const optionsEntry = source('src/app/options/index.ts')
     const requiredOptionsStyles = [
-      'base', 'button', 'collapse', 'col', 'dialog', 'divider', 'empty', 'icon', 'input',
-      'input-number', 'link', 'option', 'option-group', 'popover', 'row', 'select', 'switch',
-      'text', 'tooltip', 'message', 'message-box', 'color-picker',
+      'base', 'button', 'dialog', 'icon', 'input', 'input-number', 'option', 'option-group',
+      'popover', 'select', 'switch', 'tooltip', 'message', 'message-box',
     ]
 
     expect(popupEntry).not.toContain('element-plus/dist/index.css')
@@ -209,6 +159,7 @@ describe('options UI composition architecture', () => {
     for (const component of requiredOptionsStyles) {
       expect(optionsEntry).toContain(`element-plus/es/components/${component}/style/css`)
     }
+    expect(source('src/features/settings/ui/components/TranslationColorField.vue')).toContain('element-plus/es/components/color-picker/style/css')
     for (const component of ['base']) {
       expect(popupEntry).toContain(`element-plus/es/components/${component}/style/css`)
     }
@@ -227,14 +178,14 @@ describe('options UI composition architecture', () => {
     const dashboard = source('src/features/translation-stats/ui/TranslationStatsDashboard.vue')
     const dashboardBody = dashboard.replace(/^<!--[\s\S]*?-->\s*/u, '')
 
-    expect(settingsSections).toContain("const TranslationStatsDashboard = defineAsyncComponent(() => import('@/src/features/translation-stats/public').then(module => module.TranslationStatsDashboard))")
+    expect(settingsSections).toContain("const TranslationStatsDashboard = import.meta.env.BROWSER === 'userscript' ? null : defineAsyncComponent(() => import('@/src/features/translation-stats/public').then(module => module.TranslationStatsDashboard))")
     expect(settingsSections).toContain("v-if=\"hasVisitedSection('settings-translation-stats')\"")
     expect(settingsSections).toContain(":active=\"viewActive && props.activeSection === 'settings-translation-stats' && props.activePanel !== 'usage'\"")
     expect(statsPublic).toContain("from './ui/TranslationStatsDashboard.vue'")
     expect(dashboard).toContain('id="settings-translation-stats"')
     expect(dashboard).toContain("type: 'translationStats'")
     for (const action of ['query', 'list', 'reset']) expect(dashboard).toContain(`action: '${action}'`)
-    expect(dashboard).toContain('<style scoped src="./translation-stats-dashboard.css"></style>')
+    expect(dashboard).toContain('<style src="./translation-stats-dashboard.css"></style>')
     // 面板只经后台消息读取数值快照；界面文案全部走 message key，避免遗漏其他界面语言。
     expect(dashboardBody).not.toMatch(/from 'dexie'|platform\/storage|indexedDB/u)
     const template = dashboardBody.match(/^<template>([\s\S]*)<\/template>/u)?.[1] ?? ''
@@ -259,8 +210,8 @@ describe('options UI composition architecture', () => {
     const popupEntry = source('src/app/popup/index.ts')
     const optionsEntry = source('src/app/options/index.ts')
     const skinStyles = source('src/ui/styles/interface-skins.css')
-    const minimalSkinStyles = source('src/ui/styles/interface-skins/minimal.css')
-    const paletteSkinStyles = source('src/ui/styles/interface-skins/palette.css')
+    const baseSkinStyles = source('src/ui/styles/interface-skins/popup-skins-base.css')
+    const themeSkinStyles = source('src/ui/styles/interface-skins/popup-skins-themes.css')
     const interfaceAppearance = source('src/ui/interfaceAppearance.ts')
     const popupHtml = source('entrypoints/popup/index.html')
     const configManagement = source('src/features/settings/ui/ConfigManagement.vue')
@@ -271,6 +222,7 @@ describe('options UI composition architecture', () => {
     const popupStyles = source('src/app/popup/popup.css')
     const imageSettings = source('src/features/image-translation/ui/ImageOcrSettings.vue')
     const imagePublic = source('src/features/image-translation/public.ts')
+    const imageUiPublic = source('src/features/image-translation/ui/public.ts')
     const modelUsageDashboard = source('src/features/model-usage/ui/ModelUsageDashboard.vue')
     const modelUsagePublic = source('src/features/model-usage/public.ts')
     const quickTranslationProfiles = source('src/features/settings/ui/QuickTranslationProfiles.vue')
@@ -285,7 +237,9 @@ describe('options UI composition architecture', () => {
     expect(optionsApp).toContain("window.removeEventListener('hashchange', syncSectionFromHash)")
     const learningCenter = source('src/features/settings/ui/LearningCenter.vue')
     expect(learningCenter).toContain("@/src/features/vocabulary/ui/public")
-    expect(learningCenter).toContain("@/src/features/reading-assistant/public")
+    expect(learningCenter).toContain("@/src/features/reading-assistant/ui/public")
+    expect(source('src/features/reading-assistant/public.ts')).not.toContain("from './ui/HarnessReadingHistory.vue'")
+    expect(source('src/features/reading-assistant/ui/public.ts')).toContain("from './HarnessReadingHistory.vue'")
     expect(source('src/features/vocabulary/public.ts')).not.toContain("from './ui/VocabularyBook.vue'")
     expect(source('src/features/vocabulary/ui/public.ts')).toContain("from './VocabularyBook.vue'")
     expect(settingsSections).not.toContain('@/entrypoints/')
@@ -298,11 +252,10 @@ describe('options UI composition architecture', () => {
     expect(settingsGroupTitles(interfaceSettings)).toEqual([
       "translateLegacy('界面与弹窗')",
       "t('settings.interface.popupLayout.label')",
-      "t('settings.interface.popupLayout.label')",
       "t('settings.interface.font.label')",
     ])
     expect(interfaceSettings).toContain("v-if=\"browserCapabilities.browser !== 'userscript'\"")
-    expect(interfaceSettings).toContain('data-userscript-unavailable="popup-layout"')
+    expect(interfaceSettings).not.toContain('data-userscript-unavailable="popup-layout"')
     expect(interfaceSettings).not.toContain('interface-font-advanced')
     expect(interfaceSettings).toContain('interface-font-card-status')
     expect(interfaceSettings).toContain('clearInterfaceFont')
@@ -313,7 +266,7 @@ describe('options UI composition architecture', () => {
     expect(writingSettings).not.toContain('writing.demo.')
     expect(interfaceSettings).toContain('<TranslationLoadingStyleSettings :config="props.config" />')
     expect(interfaceSettings.indexOf('<TranslationLoadingStyleSettings')).toBeLessThan(interfaceSettings.indexOf('t(\'settings.interface.popupLayout.label\')'))
-    expect(source('src/features/settings/ui/TranslationLoadingStyleSettings.vue')).toContain("t('settings.interface.animationLoading.label')")
+    expect(source('src/features/settings/ui/TranslationLoadingStyleSettings.vue')).toContain("t('settings.advanced.translationLoadingStyle')")
     expect(interfaceSettings).toContain('interfaceSkinOptions')
     expect(interfaceSettings).toContain('interfaceSkinGroups')
     expect(interfaceSettings).toContain('groupedSkinOptions')
@@ -329,17 +282,24 @@ describe('options UI composition architecture', () => {
     expect(interfaceSettings).toContain('withPopupQuickFeatureVisibility(')
     expect(interfaceSettings).toContain('popupModuleOptions.map')
     expect(interfaceSettings).toContain('popupQuickFeatureOptions.map')
+    expect(optionsApp).not.toContain('applyInterfaceSkin')
+    expect(interfaceSettings).toContain('class="popup-skin-studio"')
     expect(interfaceSettings).toContain('class="interface-skin-option"')
-    expect(interfaceSettings).toContain('<template #copy>')
     expect(interfaceSettings).toContain('<InterfaceSkinPreview')
     expect(interfaceSettings).toContain('selectedSkinOption')
+    expect(interfaceSettings).toContain('activePreviewSkin')
     expect(interfaceSettings).toContain(':aria-label="translateLegacy(\'弹窗风格\')"')
     expect(interfaceSettings).toContain('const {t, translateLegacy} = useUiI18n()')
     expect(settingsItem).toContain('<slot name="copy">')
-    expect(interfaceSkinPreview).toContain('class="interface-skin-live-preview"')
+    expect(interfaceSkinPreview).toContain('class="interface-skin-live-preview popup-skin-scope"')
+    expect(interfaceSkinPreview).toContain(':data-interface-skin="skin.value"')
+    expect(interfaceSkinPreview).toContain(':data-popup-theme="effectiveTheme"')
     expect(interfaceSkinPreview).toContain(':data-preview-skin="skin.value"')
-    // 风格预览和菜单栏布局预览共用同一份真实 DOM 的菜单栏还原，两处不会再各画一套。
+    // 风格预览和菜单栏布局预览共用同一份真实 DOM 的菜单栏还原，并通过 .popup-skin-scope 与 Options 彻底隔离。
     expect(interfaceSkinPreview).toContain('<PopupPreview :skin="skin"')
+    expect(popupLayoutPreview).toContain('class="popup-layout-live-preview popup-skin-scope"')
+    expect(popupLayoutPreview).toContain(':data-interface-skin="skin.value"')
+    expect(popupLayoutPreview).toContain(':data-popup-theme="effectiveTheme"')
     expect(popupLayoutPreview).toContain('<PopupPreview')
     expect(popupLayoutPreview).toContain(':modules="visibleModules"')
     expect(popupLayoutPreview).toContain(':quick-features="visibleQuickFeatures"')
@@ -347,7 +307,8 @@ describe('options UI composition architecture', () => {
     expect(popupLayoutPreview).toContain('usePopupLayoutReorder')
     expect(popupPreview).toContain('class="preview-language-pair"')
     expect(popupPreview).toContain('class="preview-service"')
-    expect(popupPreview).toContain(":src=\"'/icon/128.png'\"")
+    expect(popupPreview).toContain(':src="iconUrl"')
+    expect(popupPreview).toContain("const iconUrl = globalThis.__FLUENTREAD_ICON_DATA__ || '/icon/128.png'")
     expect(popupPreview).toContain('data-preview-popup-module="translation"')
     expect(popupPreview).toContain(':data-preview-quick-feature="feature.id"')
     expect(popupPreview).toContain('siteModuleNestedInTranslation')
@@ -382,45 +343,38 @@ describe('options UI composition architecture', () => {
     expect(popupLayoutReorder).toContain('event.dataTransfer')
     expect(popupSiteRule).toContain('data-popup-module="siteRule"')
     expect(popupEntry).toContain("@/src/ui/styles/interface-skins.css")
-    expect(optionsEntry).toContain("@/src/ui/styles/interface-skins.css")
+    expect(optionsEntry).toContain("@/src/ui/styles/interface-font.css")
+    expect(optionsEntry).not.toContain("@/src/ui/styles/interface-skins.css")
+    expect(interfaceSettings).toContain("@/src/ui/styles/interface-skins.css")
+    expect(popupHtml).toContain('data-popup-root')
     expect(popupHtml).toContain('class="popup-page"')
     expect(skinStyles).toContain('body.popup-page')
     expect(skinStyles).toContain('data-popup-height="content"')
     expect(skinStyles).toContain('min-height: 0')
-    const nonDefaultSkins = ['minimal', 'compact', 'contrast', 'qinghua', 'zhusha', 'shuimo', 'zhuqing', 'ouhe', 'xiangse', 'qinglv', 'yuebai', 'xuanqing', 'wujin']
-    for (const skin of nonDefaultSkins) {
-      expect(skinStyles).toContain(`./interface-skins/${skin}.css`)
-      expect(source(`src/ui/styles/interface-skins/${skin}.css`)).toContain(`data-interface-skin="${skin}"`)
+    expect(skinStyles).toContain('./interface-skins/popup-skins-base.css')
+    expect(skinStyles).toContain('./interface-skins/popup-skins-themes.css')
+    const craftSkins = ['liquid-glass', 'aurora', 'tactile', 'brutalist', 'cyber', 'retro-os', 'terminal', 'editorial', 'sakura', 'matcha', 'midnight-gold', 'swiss-minimal', 'golden-hour', 'blueprint', 'starlight']
+    for (const skin of craftSkins) {
+      expect(themeSkinStyles).toContain(`data-interface-skin="${skin}"`)
     }
-    expect(skinStyles).toContain('./interface-skins/palette.css')
-    expect(skinStyles).not.toContain('./interface-skins/plain.css')
-    expect(skinStyles).not.toContain('./interface-skins/soft.css')
-    expect(minimalSkinStyles).toContain('data-interface-skin="minimal"')
-    expect(minimalSkinStyles).toContain('overflow-wrap: anywhere')
-    expect(minimalSkinStyles).not.toContain('.beta-badge')
-    expect(paletteSkinStyles).not.toContain('.beta-badge')
-    // 品牌图标在任何风格下都保持原样：简约风格只调整它的尺寸，不再降低不透明度。
-    expect(minimalSkinStyles).not.toMatch(/\.brand img \{[^}]*(?:opacity|filter)/)
-    expect(minimalSkinStyles).not.toContain('saturate(')
-    expect(minimalSkinStyles).toContain('background: color-mix(in srgb, var(--brand) 16%, var(--surface-soft))')
-    // 简约风格的主操作是中性浅灰，不带品牌色底。
-    expect(minimalSkinStyles).not.toContain('background: color-mix(in srgb, var(--brand) 5%, var(--surface-soft))')
-    expect(minimalSkinStyles).toContain('.translate-button.translated .translate-hotkey')
-    expect(paletteSkinStyles).toContain('data-interface-skin-kind="palette"')
-    expect(paletteSkinStyles).toContain('.settings-card .service-catalog')
-    expect(paletteSkinStyles).toContain('.image-ocr-recommendation')
-    expect(paletteSkinStyles).toContain('.settings-card.vocabulary-view .vocabulary-book')
-    expect(paletteSkinStyles).toContain('--el-bg-color: var(--surface)')
+    expect(baseSkinStyles).toContain('data-interface-skin-kind="craft"')
+    expect(baseSkinStyles).toContain('--el-bg-color: var(--skin-surface)')
+    expect(baseSkinStyles).not.toContain('.settings-card')
+    expect(baseSkinStyles).not.toMatch(/\.sidebar(?:\s|\{|,|\.)/u)
+    expect(baseSkinStyles).not.toContain('.vocabulary-book')
+    expect(themeSkinStyles).not.toContain('.settings-card')
     expect(interfaceAppearance).toContain('dataset.interfaceSkinKind = skin.kind')
     expect(interfaceAppearance).toContain("style.setProperty('--interface-popup-width'")
-    expect(settingsSections).toContain('<ImageOcrSettings v-if="viewActive && props.activeSection === \'settings-image-translation\'" compact embedded :active="config.imageTranslationOcrEngine === \'tesseract\'" v-model:source-language="config.from" />')
+    expect(settingsSections).not.toContain('<ImageOcrSettings')
     expect(source('src/features/image-translation/ui/MangaSettings.vue')).toContain('data-settings-anchor="resources"')
+    expect(source('src/features/image-translation/ui/MangaSettings.vue')).toContain('status="PaddleOCR"')
+    expect(source('src/features/image-translation/ui/MangaSettings.vue')).not.toContain('Tesseract')
     expect(settingsSections).toContain("v-if=\"hasVisitedSection('settings-image-translation')\"")
     expect(settingsSections).toContain('<AreaTranslationSettings')
     expect(settingsSections).toContain('id="settings-area-translation"')
     const areaSettings = source('src/features/settings/ui/AreaTranslationSettings.vue')
     const sharedOcrSettings = source('src/features/image-translation/ui/ImageOcrSettings.vue')
-    expect(areaSettings).toContain('<ImageOcrSettings v-if="hotkeyEditorActive" id-prefix="area" v-model:source-language="props.config.from" />')
+    expect(areaSettings).not.toContain('ImageOcrSettings')
     // 圈选快捷键在圈选设置内选择或录制，冲突提示读取共享的解析与占用规则。
     expect(areaSettings).toContain(':model-value="props.config.selectionAreaHotkey"')
     expect(areaSettings).toContain('v-for="item in AREA_TRANSLATION_HOTKEY_OPTIONS"')
@@ -430,7 +384,7 @@ describe('options UI composition architecture', () => {
     expect(sharedOcrSettings).toContain(':id="`${props.idPrefix}-ocr-pack-title`"')
     expect(sharedOcrSettings).toContain(':aria-labelledby="`${props.idPrefix}-ocr-pack-title`"')
     expect(sharedOcrSettings).not.toContain('id="image-ocr-pack-title"')
-    expect(settingsSections).toContain("const ModelUsageDashboard = defineAsyncComponent(() => import('@/src/features/model-usage/public').then(module => module.ModelUsageDashboard))")
+    expect(settingsSections).toContain("const ModelUsageDashboard = import.meta.env.BROWSER === 'userscript' ? null : defineAsyncComponent(() => import('@/src/features/model-usage/public').then(module => module.ModelUsageDashboard))")
     expect(settingsSections).toContain('<SettingsPanel name="usage" :active="props.activePanel">')
     expect(settingsSections).toContain(":active=\"viewActive && props.activeSection === 'settings-translation-stats' && props.activePanel === 'usage'\"")
     expect(modelUsagePublic).toContain("from './ui/ModelUsageDashboard.vue'")
@@ -441,60 +395,36 @@ describe('options UI composition architecture', () => {
     expect(modelUsageDashboard).not.toContain("action: 'export'")
     expect(modelUsageDashboard).not.toContain("action: 'import'")
     expect(modelUsageDashboard).toContain("action: 'reset'")
-    expect(modelUsageDashboard).toContain('完整备份与恢复统一在“备份与恢复”中管理')
+    expect(modelUsageDashboard).toContain("t('modelUsage.info.speedNote')")
     expect(modelUsageDashboard).not.toContain('导出全部数据')
     expect(modelUsageDashboard).not.toContain('导入模型用量数据')
     expect(modelUsageDashboard).not.toContain('type="file"')
-    expect(modelUsageDashboard).toContain('<style scoped src="./model-usage-dashboard.css"></style>')
-    expect(modelUsageDashboard).toContain('snapshot.value?.selected.filter')
-    expect(modelUsageDashboard).toContain('{{ appliedRangeLabel }} · {{ appliedScopeLabel }}')
-    expect(modelUsageDashboard).toContain('<em v-if="loading">正在更新…</em>')
-    expect(modelUsageDashboard).toContain('<el-select v-model="selectedService"')
-    expect(modelUsageDashboard).toContain('averageUncachedInputTokensPerCacheReportedRequest')
-    expect(modelUsageDashboard).toContain('averageCachedInputTokensPerCacheReportedRequest')
-    expect(modelUsageDashboard).toContain('averageOutputTokensPerCacheReportedRequest')
-    expect(modelUsageDashboard).toContain('输入（无缓存）')
-    expect(modelUsageDashboard).toContain('<em><span>占比</span> {{ formatUsageRate(selectedTotals.cachedInputTokenShare) }}</em>')
-    expect(modelUsageDashboard).toContain('usage-average-grid')
-    expect(modelUsageDashboard).toContain('按${option.label}排序')
-    expect(modelUsageDashboard).toContain("{key: 'requests', label: '次数'}")
-    expect(modelUsageDashboard).toContain("{key: 'cache', label: '缓存'}")
-    expect(modelUsageDashboard).toContain('usage-breakdown-requests')
-    expect(modelUsageDashboard).toContain('usage-breakdown-total')
-    expect(modelUsageDashboard).toContain(':class="{ active: appliedFilter.serviceId === row.serviceId && appliedFilter.model === row.model }"')
-    expect(modelUsageDashboard).toContain('if (totalTokens <= 0) return 0')
-    expect(modelUsageDashboard).not.toContain('<span>模型缓存</span>')
-    expect(modelUsageDashboard).not.toContain('缓存明细覆盖')
-    expect(modelUsageDashboard).toContain('次{{ selectedTotals.cacheReportedRequests < selectedTotals.reportedTokenRequests ? \'可计算\' : \'\' }}请求命中')
-    expect(modelUsageDashboard).toContain('usage-composition-card')
-    expect(modelUsageDashboard).toContain(':data-segment="segment.key"')
-    expect(modelUsageDashboard).toContain('<section class="usage-average-card"')
-    expect(modelUsageDashboard).toContain('<section v-if="hasSelectedUsage" class="usage-card usage-request-log-card"')
-    expect(modelUsageDashboard).toContain('<strong id="usage-request-log-title">模型调用记录</strong>')
-    expect(modelUsageDashboard).toContain('class="usage-refresh-button"')
-    expect(modelUsageDashboard).toContain('aria-label="趋势指标"')
-    expect(modelUsageDashboard).toContain(':aria-pressed="trendMetric === \'tokens\'"')
-    expect(modelUsageDashboard).toContain(':aria-pressed="trendMetric === \'requests\'"')
-    expect(modelUsageDashboard).toContain('class="usage-trend-inspector" aria-live="polite"')
-    expect(modelUsageDashboard).toContain('@keydown="handleTrendKeydown($event, index)"')
-    expect(modelUsageDashboard).toContain('输入命中率 ${formatUsageRate(requestCacheRate(item))}')
-    expect(modelUsageDashboard).toContain('缓存创建（服务商上报）')
-    expect(modelUsageDashboard).toContain('requestPageSizeOptions')
-    expect(modelUsageDashboard).toContain('第 {{ requestPageIndex + 1 }} / {{ requestPageCount }} 页')
-    expect(modelUsageDashboard).toContain('jumpToRequestPage')
-    expect(modelUsageDashboard).toContain('@click="loadRequestPage(requestLogRetryPageIndex)"')
+    expect(modelUsageDashboard).toContain('<style src="./model-usage-dashboard.css"></style>')
+    expect(modelUsageDashboard).toContain('snapshot.value?.filter')
+    expect(modelUsageDashboard).toContain('<UiSelect')
+    expect(modelUsageDashboard).toContain('StatsDisclosureCard')
+    expect(modelUsageDashboard).toContain('heading-id="usage-request-log-title"')
+    expect(modelUsageDashboard).toContain('ModelTokenComposition')
+    expect(modelUsageDashboard).toContain('ModelBreakdownList')
+    expect(modelUsageDashboard).toContain('ModelRequestLog')
     expect(modelUsageDashboard).toContain('requestLogRetryPageIndex.value = pageIndex')
-    expect(modelUsageDashboard).toContain('asOf: snapshot.value.generatedAt')
-    expect(modelUsageDashboard).toContain('不保存原文、译文、提示词、网页地址、API Key、请求体或响应正文')
+    expect(modelUsageDashboard).toContain('asOf: snapshot.value.updatedAt')
     expect(modelUsageDashboard).not.toContain('MODEL_USAGE_TRANSFER_FORMAT')
-    expect(modelUsageDashboard).toContain('handleRangeKeydown')
-    expect(modelUsageDashboard).toContain(':tabindex="range === option.value ? 0 : -1"')
-    expect(modelUsageDashboard).toContain("if (event.key === 'Home') nextIndex = 0")
-    expect(modelUsageDashboard).toContain('<Teleport to="body">')
-    expect(modelUsageDashboard).toContain('ref="resetCancelButton"')
-    expect(modelUsageDashboard).toContain("settingsApp.hasAttribute('inert')")
-    expect(modelUsageDashboard).toContain("inertSettingsApp?.removeAttribute('inert')")
-    expect(modelUsageDashboard).toContain("querySelectorAll<HTMLButtonElement>('button:not(:disabled)')")
+    const modelUsageBody = modelUsageDashboard.replace(/^<!--[\s\S]*?-->\s*/u, '')
+    const modelUsageTemplate = modelUsageBody.match(/^<template>([\s\S]*)<\/template>/u)?.[1] ?? ''
+    const modelUsageScript = modelUsageBody.match(/<script setup lang="ts">([\s\S]*)<\/script>/u)?.[1] ?? ''
+    expect(modelUsageTemplate).not.toMatch(/[\u3400-\u9fff]/u)
+    expect(modelUsageScript).not.toMatch(/['"`][^'"`\n]*[\u3400-\u9fff][^'"`\n]*['"`]/u)
+    const statsToolbar = source('src/ui/components/stats/StatsToolbar.vue')
+    const statsResetDialog = source('src/ui/components/stats/StatsResetDialog.vue')
+    const statsBackgroundInert = source('src/ui/components/stats/useStatsBackgroundInert.ts')
+    expect(statsToolbar).toContain(':tabindex="range === option.value ? 0 : -1"')
+    expect(statsToolbar).toContain("event.key === 'Home'")
+    expect(statsResetDialog).toContain('<Teleport to="body">')
+    expect(statsResetDialog).toContain('ref="cancelButton"')
+    expect(statsResetDialog).toContain("querySelectorAll<HTMLButtonElement>('button:not(:disabled)')")
+    expect(statsBackgroundInert).toContain("settingsApp.hasAttribute('inert')")
+    expect(statsBackgroundInert).toContain("inertTarget?.removeAttribute('inert')")
     expect(modelUsageDashboard).toContain("document.addEventListener('visibilitychange', handleVisibilityChange)")
     expect(modelUsageDashboard).toContain("watch(() => props.active")
     expect(settingsSections).toContain('id="settings-translation"')
@@ -516,7 +446,7 @@ describe('options UI composition architecture', () => {
     expect(quickTranslationProfiles).not.toContain(':disabled="!profile.service"')
     expect(quickTranslationProfiles).toContain(":placeholder=\"t('quickTranslation.followDefault', {value: languageLabel(config.to)})\"")
     expect(quickTranslationProfiles).toContain('const {language, t, translateLegacy} = useUiI18n()')
-    expect(translationShortcutSettings).toContain("t('quickTranslation.conflictProfile', {group: t(`quickTranslation.heading.${quickTranslationActionKey(conflict.action)}`)})")
+    expect(translationShortcutSettings).toContain("t('quickTranslation.conflictProfile', {group: t(`quickTranslation.heading.${conflict.profileActionKey}`)})")
     expect(customHotkeyInput).toContain("if (event.key === 'Escape')")
     expect(customHotkeyInput.indexOf("if (event.key === 'Escape')"))
       .toBeLessThan(customHotkeyInput.indexOf('if (!isRecording.value) return;'))
@@ -535,13 +465,13 @@ describe('options UI composition architecture', () => {
     expect(settingsSections).toContain('quickTranslationConflictMessage(resolveAreaTranslationHotkey(config.value.selectionAreaHotkey, config.value.customSelectionAreaHotkey))')
     expect(settingsSections).not.toContain("'Shift+Z'")
     expect(settingsSections).toMatch(/useTranslationShortcutSettings\(config,\s*kind => viewActive\.value && props\.activeSection/u)
-    expect(settingsSections).toMatch(/\(\) => applyingExternalConfig\);/u)
-    expect(translationShortcutSettings).toContain('inputBoxTranslationTriggerHotkey(value)')
-    expect(quickTranslationProfiles).toContain('inputBoxTranslationTriggerHotkey(props.config.inputBoxTranslationTrigger)')
+    expect(settingsSections).toMatch(/\(\) => configEditor\.applying\);/u)
+    expect(translationShortcutSettings).toContain('inputBoxTranslationTriggerHotkey(value, config.value.customInputBoxTranslationHotkey)')
+    expect(quickTranslationProfiles).toContain('inputBoxTranslationTriggerHotkey(props.config.inputBoxTranslationTrigger, props.config.customInputBoxTranslationHotkey)')
     expect(translationShortcutSettings).toContain('previousFullPageHotkey')
     expect(translationShortcutSettings).toContain('previousSelectionTrigger')
-    expect(configManagement).toContain('<LocalDataManagement :config="config" />')
-    expect(configManagement.indexOf('<LocalDataManagement :config="config" />'))
+    expect(configManagement).toContain('<LocalDataManagement :config="config" :active="props.active && (!props.activePanel || props.activePanel === \'backup\')" />')
+    expect(configManagement.indexOf('<LocalDataManagement :config="config" :active="props.active && (!props.activePanel || props.activePanel === \'backup\')" />'))
       .toBeLessThan(configManagement.indexOf('<header class="history-heading">'))
     expect(configManagement).toContain('<h2>设置历史</h2>')
     expect(configManagement).toContain('<h2 id="automatic-backup-title">自动设置快照</h2>')
@@ -567,13 +497,14 @@ describe('options UI composition architecture', () => {
     expect(localDataManagement).toContain('粘贴旧版配置 JSON')
     expect(localDataManagement).toContain('previewPastedImport')
     expect(localDataManagement).toContain('@click="exportCompleteBackup($event)"')
-    expect(localDataManagement).toContain('@click="chooseImport($event)"')
-    expect(localDataManagement).toContain('@click="previewPastedImport($event)"')
-    expect(localDataManagement).toContain('await focusTriggerAfterBusy(trigger)')
+    expect(localDataManagement).toContain('@click="restoreSourceActions.chooseFile"')
+    expect(localDataManagement).toContain('@click="restoreSourceActions.preview"')
+    expect(localDataManagement).toContain('await focusTriggerAfterBusy(trigger, isCurrent)')
     expect(localDataManagement).toContain('restoreSourceVisible.value && !importPreviewVisible.value')
     expect(localDataManagement).toContain('activeElement === document.body || activeElement === document.documentElement')
     expect(localDataManagement).toContain('chooseBackupContext')
-    expect(localDataManagement).toContain("confirmButtonText: '不包含并导出'")
+    expect(localDataManagement).toContain("confirmExport({title: translateLegacy('导出备份')")
+    expect(localDataManagement).toContain("cancel: t('common.cancel')")
     expect(localDataManagement).toContain('prepareHydratedConfigForExport()')
     expect(localDataManagement).toContain('credentialMode: resolveBackupConfigCredentialMode(target.backup)')
     expect(localDataManagement).toContain("credentialIntent: target.kind === 'complete' && usesExactCredentialReplacement(target.backup)")
@@ -596,7 +527,11 @@ describe('options UI composition architecture', () => {
     expect(inputTranslationMessages).toContain('"inputTranslation.triggerDescription"')
     expect(inputTranslationMessages).toContain('支持普通输入框和富文本编辑器；密码框和代码编辑器不会参与')
     expect(settingsSections).not.toContain('任何文本输入框')
-    expect(imagePublic).toContain("from './ui/ImageOcrSettings.vue'")
+    expect(imagePublic).not.toMatch(/from ['"]\.\/ui\/.*\.vue['"]/u)
+    expect(imageUiPublic).toContain("from './ImageOcrSettings.vue'")
+    expect(imageUiPublic).toContain("from './MangaSettings.vue'")
+    expect(settingsSections).toContain("import('@/src/features/image-translation/ui/public')")
+    expect(source('src/features/settings/ui/AreaTranslationSettings.vue')).not.toContain("from '@/src/features/image-translation/ui/public'")
     expect(imageSettings).toContain('当前浏览器暂不支持图片翻译与 OCR')
     expect(imageSettings).toContain("type: 'fluentReadImageOcrDownload'")
     expect(imageSettings).toContain('<style scoped src="./image-ocr-settings.css"></style>')
@@ -612,7 +547,7 @@ describe('options UI composition architecture', () => {
     expect(drawerSections).toBeDefined()
     expect(Object.fromEntries([...drawerSections!.matchAll(/(\w+):\s*'([^']+)'/gu)]
       .map(([, drawer, section]) => [drawer, section]))).toEqual({
-      services: 'settings-services', aiContext: 'settings-general', hover: 'settings-translation',
+      services: 'settings-services', aiContext: 'settings-translation', hover: 'settings-translation',
       selection: 'settings-selection', appearance: 'settings-interface', image: 'settings-image-translation',
     })
     const popupTemplate = popup.match(/^<template>([\s\S]*?)^<\/template>/mu)?.[1]
@@ -623,15 +558,17 @@ describe('options UI composition architecture', () => {
     expect(drawerSettings!.getAttribute('@click')).toBeNull()
     expect(videoRuntime).toContain("import {browserCapabilities} from '@/src/platform/browser/capabilities'")
     const playerMenu = source('src/features/video-subtitle/content/playerMenu.ts')
-    expect(videoRuntime).toContain('available: isXVideoPage() && browserCapabilities.extensionDom')
-    expect(videoRuntime).toContain('renderVideoAiMenu(menu,')
+    const runtimeMenuControls = source('src/features/video-subtitle/content/runtimeMenuControls.ts')
+    expect(runtimeMenuControls).toContain('available: ports.isMediaSubtitlePage() && browserCapabilities.extensionDom')
+    expect(videoRuntime).toContain('const isMediaSubtitlePage = () => isXVideoPage() || isHtmlMediaPage()')
+    expect(runtimeMenuControls).toContain('renderVideoAiMenu(menu,')
     expect(playerMenu).toContain('button.disabled = !state.available || state.checking || downloading')
     expect(playerMenu).toContain("!state.available ? 'video.aiUnavailable'")
     const navigation = source('src/features/settings/model/navigation.ts')
-    expect(navigation).toContain("description: 'YouTube/X 边看边译'")
+    expect(navigation).toContain("description: 'YouTube/X 边看边译与外观'")
     expect(navigation).toContain('视频与网页会议的双语字幕')
-    expect(navigation).toContain('YouTube、X、Twitter、视频字幕、本地 AI、Whisper')
-    expect(videoModelSettings).toContain('.capability-warning { margin: 6px 0 0; color: var(--el-color-danger);')
+    expect(navigation).toContain('YouTube、X、Twitter、Bilibili、Udemy、edX、视频字幕')
+    expect(videoModelSettings).toMatch(/\.capability-warning\s*\{[^}]*color:\s*var\(--el-color-danger\)/u)
     expect(settingsSections).toContain('VIDEO_SOURCE_LANGUAGE_OPTIONS')
     // Resource guidance is localized; assert the live key and its Chinese catalog entry.
     expect(videoModelSettings).toContain("t('video.modelDeviceHint')")
@@ -642,12 +579,12 @@ describe('options UI composition architecture', () => {
     expect(videoModelSettings).toContain('最多保留 32 个视频、7 天')
     expect(videoModelSettings).toContain('video-model-management')
     expect(videoModelSettings).toContain('当前模型已下载，可直接生成')
-    expect(source('src/core/i18n/messages/zh-CN.ts')).toMatch(/['"]video\.modelDeviceHint['"]:.*支持桌面版 Chrome、Edge 和 Firefox/u)
+    expect(source('src/core/i18n/messages/zh-CN.ts')).toMatch(/['"]video\.modelDeviceHint['"]:.*支持桌面端现代浏览器/u)
     expect(videoAppearanceSettings).toContain('VIDEO_SUBTITLE_SKINS')
     expect(videoAppearanceSettings).toContain('data-video-subtitle-preview')
     expect(videoAppearanceSettings).toContain('subtitle-appearance-advanced')
     expect(videoAppearanceSettings).toContain('恢复默认')
-    expect(settingsSections).toContain('<SettingsGroup title="X 本地 AI 字幕"')
+    expect(settingsSections).toContain(":title=\"t('settings.video.localAiSummary')\"")
     expect(settingsSections).toContain('<VideoSubtitleAppearanceSettings :config="config" />')
     expect(settingsSections).toContain('config.videoSourceLanguage')
     expect(videoAppearanceSettings).toContain('config.videoSubtitleAppearance.fontScale')
@@ -677,9 +614,10 @@ describe('options UI composition architecture', () => {
     expect(popup).toContain("import PopupSiteRule from './PopupSiteRule.vue'")
     expect(popupStyles).toContain('.popup-content > [data-popup-module] + .hero-card')
     expect(popupStyles).toContain('footer[data-popup-module-last="false"]')
-    expect(minimalSkinStyles).toContain('.popup-content > footer[data-popup-module-last="true"]')
+    expect(baseSkinStyles).toContain(':root[data-popup-root][data-interface-skin-kind="craft"][data-interface-skin] footer')
+    expect(themeSkinStyles).toContain('[data-interface-skin="liquid-glass"]')
     expect(popup).toContain('popupUsesContentHeight')
-    expect(popup).toContain('interfaceSkinUsesContentHeight(config.value.interfaceSkin)')
+    expect(popup).toContain('interfaceSkinUsesContentHeight(activeInterfaceSkin.value)')
     expect(popup).not.toContain("config.value.interfaceSkin === 'minimal'")
     expect(popup).toContain('dataset.popupHeight')
     expect(popup).toContain('applyInterfaceSkin')
@@ -709,16 +647,16 @@ describe('options UI composition architecture', () => {
     expect(settings).toContain('filterAvailableTranslationServices(serviceOptionsWithCustomProviders.value)')
     expect(settings).toContain('selectedTextServiceUnavailableMessage')
     expect(settings).toContain('selectedVideoServiceUnavailableMessage')
-    expect(settings).toContain('Chrome内置AI翻译（当前浏览器不可用）')
-    expect(document).toContain('filterAvailableTranslationServices(withCustomOpenAIServiceOptions(')
+    expect(settings).toContain('<el-option v-if="selectedTextServiceUnavailableMessage" :label="defaultTextServiceLabel" :value="config.service" disabled />')
+    expect(document).toContain('filterAvailableTranslationServices(withCompositeTranslationServiceOptions(withCustomOpenAIServiceOptions(')
     expect(document).toContain('config.customOpenAIProviders')
     expect(document).toContain('requestConfigPatch')
     expect(document).toContain('subscribeConfig')
     expect(document).not.toMatch(/\bsaveConfig\b/u)
     expect(document).toContain('documentServiceUnavailableMessage')
-    expect(translationCenter).toContain('filterAvailableTranslationServices(withCustomOpenAIServiceOptions(')
+    expect(translationCenter).toContain('filterAvailableTranslationServices(withCompositeTranslationServiceOptions(withCustomOpenAIServiceOptions(')
     expect(translationCenter).toContain('getCustomOpenAIProviderModels(customOpenAIProviders.value')
-    expect(translationCenter).toContain('原配置会保留')
+    expect(translationCenter).toContain('部分对比服务在当前环境不可用')
     expect(translationCenter).toContain('if (!isTranslationServiceAvailable(service)) return [service]')
   })
 
@@ -729,47 +667,24 @@ describe('options UI composition architecture', () => {
     const modelUsageDashboard = source('src/features/model-usage/ui/ModelUsageDashboard.vue')
     const serviceIcon = source('src/ui/components/ServiceIcon.vue')
 
-    expect(document).toContain('return selectedCustomOpenAIProvider.value.models')
-    expect(document).toContain('config.customModels[effectiveDocumentService.value]')
+    expect(document).toContain('getAvailableServiceModels(config, service')
     expect(document).toContain('管理模型 ↗')
     expect(document).not.toContain('aria-label="文档自定义模型名称"')
     expect(document).toContain("'这个自定义服务尚未保存模型，请先前往服务设置添加模型。'")
     expect(translationCenter).toContain('isConfiguredCustomOpenAIProvider(customOpenAIProviders.value, service)')
     expect(configManagement).toContain('getCustomOpenAIProviderLabel(value.customOpenAIProviders, value.service)')
     expect(modelUsageDashboard).toContain('getCustomOpenAIProviderLabel(customOpenAIProviders.value, serviceId)')
-    expect(modelUsageDashboard).toContain('const unsubscribeConfig = subscribeConfig(nextConfig =>')
+    expect(modelUsageDashboard).toContain('const unsubscribeConfig = subscribeConfig((nextConfig) =>')
     expect(serviceIcon).toContain('isCustomOpenAIProviderId(props.service)')
     expect(serviceIcon).toContain('v-else-if="isCustomOpenAIService"')
   })
 
-  it('keeps dynamic OpenAI-compatible profiles editable in userscript settings', () => {
-    const userscriptSettings = source('userscript/SettingsPanel.vue')
+  it('keeps dynamic OpenAI-compatible profiles selectable in userscript QuickPanel', () => {
+    const quickPanel = source('userscript/QuickPanel.vue')
 
-    expect(userscriptSettings).toContain('withCustomOpenAIServiceOptions(')
-    expect(userscriptSettings).toContain('draft.value.customOpenAIProviders')
-    expect(userscriptSettings).toContain('selectedCustomOpenAIProvider.value?.models')
-    expect(userscriptSettings).toContain('isCustomOpenAIService.value || servicesType.isUseModel')
-    expect(userscriptSettings).toContain('v-model.trim="customOpenAIEndpoint"')
-    expect(userscriptSettings).toContain('provider.id === service ? {...provider, endpoint} : provider')
-    expect(userscriptSettings).toContain('if (service === services.custom) draft.value.custom = endpoint')
-    expect(userscriptSettings).toContain('draft.value.customModels[service] = normalizeCustomOpenAIModels')
-    expect(userscriptSettings).toContain('function removeSelectedCustomModel()')
-    expect(userscriptSettings).toContain('删除当前自定义模型')
-    expect(userscriptSettings).not.toContain('v-model.trim="draft.custom" inputmode="url"')
-    const serviceFieldsetStart = userscriptSettings.indexOf('<legend>翻译服务</legend>')
-    const serviceFieldsetEnd = userscriptSettings.indexOf('</fieldset>', serviceFieldsetStart)
-    const serviceFieldsetSource = userscriptSettings.slice(serviceFieldsetStart, serviceFieldsetEnd)
-    const advancedRequestStart = userscriptSettings.indexOf('<summary>高级 AI 请求设置</summary>')
-    const advancedRequestEnd = userscriptSettings.indexOf('</details>', advancedRequestStart)
-    const advancedRequestSource = userscriptSettings.slice(advancedRequestStart, advancedRequestEnd)
-    expect(serviceFieldsetStart).toBeGreaterThanOrEqual(0)
-    expect(serviceFieldsetEnd).toBeGreaterThan(serviceFieldsetStart)
-    expect(serviceFieldsetSource).not.toContain('Thinking')
-    expect(advancedRequestStart).toBeGreaterThanOrEqual(0)
-    expect(advancedRequestEnd).toBeGreaterThan(advancedRequestStart)
-    expect(advancedRequestSource).toContain('aria-label="当前模型是否启用 Thinking"')
-    expect(advancedRequestSource).toContain('v-model="selectedModelThinking"')
-    expect(userscriptSettings).not.toContain('customModelThinking')
+    expect(quickPanel).toContain('withCustomOpenAIServiceOptions(')
+    expect(quickPanel).toContain('draft.customOpenAIProviders')
+    expect(quickPanel).toContain('filterAvailableTranslationServices(')
   })
 
   it('offers selectable paragraph loading animations with true runtime previews', () => {
@@ -779,12 +694,11 @@ describe('options UI composition architecture', () => {
     const preview = source('src/ui/components/TranslationLoadingPreview.vue')
     const indicator = source('src/ui/translationLoadingIndicator.ts')
     const pageStyles = source('src/app/content/page.css')
-    const userscriptSettings = source('userscript/SettingsPanel.vue')
     const userscriptSmoke = source('scripts/run-userscript-smoke-test.cjs')
 
     expect(settings).not.toContain('<TranslationLoadingStyleSettings :config="config" />')
     expect(interfaceSettings).toContain('<TranslationLoadingStyleSettings :config="props.config" />')
-    expect(picker).toContain('v-for="option in translationLoadingStyleOptions"')
+    expect(picker).toContain('v-for="option in translationLoadingStyleChoices"')
     expect(picker).toContain('role="radiogroup"')
     expect(picker).toContain('<TranslationLoadingPreview')
     expect(picker).toContain(':animated="props.config.animations"')
@@ -792,21 +706,21 @@ describe('options UI composition architecture', () => {
     expect(picker).toContain('const { t } = useUiI18n()')
     expect(picker).toContain('t(option.labelKey)')
     expect(picker).toContain('t(option.descriptionKey)')
-    expect(picker).toContain("settings.interface.animationLoading.label")
+    expect(picker).toContain("settings.advanced.translationLoadingStyle")
     expect(picker).not.toContain('{{ option.label }}')
     expect(picker).not.toContain('{{ option.description }}')
     expect(preview).toContain('createTranslationLoadingIndicator(document')
     expect(indicator).toContain("attachShadow({mode: 'closed'})")
     expect(indicator).toContain("['animation', 'none']")
     expect(indicator).toContain("['all', 'initial']")
-    expect(indicator).toContain(':host::before')
-    expect(indicator).toContain('content: none !important')
+    const indicatorStyles = source('src/ui/styles/translation-loading-indicator.css')
+    expect(indicatorStyles).toContain(':host::before')
+    expect(indicatorStyles).toContain('content: none !important')
+    expect(indicator).toContain("from './styles/translation-loading-indicator.css?inline'")
     expect(indicator).not.toContain("classList.add('static')")
     expect(pageStyles).not.toMatch(/@keyframes\s+spin\b/u)
-    expect(userscriptSettings).toContain('v-model="draft.translationLoadingStyle"')
-    expect(userscriptSettings).toContain(':disabled="!draft.animations"')
-    expect(userscriptSettings).toContain('<TranslationLoadingPreview :loading-style="draft.translationLoadingStyle"')
-    expect(userscriptSettings).toContain('aria-label="当前动画参考"')
+    expect(picker).not.toContain('<el-switch')
+    expect(picker).not.toContain(':disabled="!props.config.animations"')
     expect(userscriptSmoke).toContain("translationLoadingStyle: 'orbit'")
     expect(userscriptSmoke).toContain('userscriptLoadingStyle')
     expect(userscriptSmoke).toContain('HOST PAGE')
@@ -824,10 +738,9 @@ describe('options UI composition architecture', () => {
     expect(document).toContain('runtimeConfig.documentCustomModel')
     expect(document).not.toContain('documentModel: value.documentModel')
     expect(document).not.toContain('documentCustomModel: value.documentCustomModel')
-    expect(document).toContain('config.documentModel[service] = value')
-    expect(document).toContain('config.documentCustomModel[service] = value')
-    expect(document).toContain('config.documentModel[service] = customModelString')
-    expect(document).toContain("{deep: true, flush: 'post'}")
+    expect(document).toContain('mergeChangedDocumentFeatureModels(')
+    expect(document).toContain('setFeatureModelOverride(config, documentFeatureDefinition, value')
+    expect(document).toContain("flush: 'post'")
 
     expect(translationCenter).toContain("persistTranslationCenterConfig('source')")
     expect(translationCenter).toContain("persistTranslationCenterConfig('target')")
@@ -843,7 +756,8 @@ describe('options UI composition architecture', () => {
 
     for (const content of [popup, settings]) {
       expect(content).toContain('requestConfigPatch')
-      expect(content).toContain('persistConfigPatch(snapshot)')
+      expect(content).toContain('saveDraft: snapshot => persistConfigPatch(snapshot)')
+      expect(content).toContain('useConfigEditor({')
       expect(content).not.toContain('replace 作为队列 flush/barrier')
     }
     expect(settings).not.toContain('requestConfigSave')
@@ -861,8 +775,9 @@ describe('options UI composition architecture', () => {
   it('hydrates settings drafts through normalizeConfig so nested edits cannot mutate the runtime baseline', () => {
     const settings = source('src/features/settings/ui/SettingsSections.vue')
 
-    expect(settings).toContain('Object.assign(config.value, normalizeConfig(nextConfig));')
-    expect(settings).toContain('Object.assign(config.value, normalizeConfig(runtimeConfig));')
+    expect(settings).toContain('copySnapshot: normalizeConfig')
+    expect(settings).toContain('subscribe: subscribeConfig')
+    expect(settings).toContain('readAuthority: () => runtimeConfig')
     expect(settings).not.toContain('Object.assign(config.value, nextConfig);')
     expect(settings).not.toContain('Object.assign(config.value, runtimeConfig);')
   })
@@ -889,11 +804,11 @@ describe('options UI composition architecture', () => {
     expect(testConnection).toContain('service: testedService')
   })
 
-  it('uses the configured language pair and exposes official Chrome help', () => {
+  it('presents browser translation in one status row for the active language pair', () => {
     const serviceConfiguration = source('src/features/settings/ui/services/ServiceConfiguration.vue')
     const chromePreparation = source('src/features/settings/model/chromeTranslationPreparation.ts')
 
-    expect(serviceConfiguration).toContain("t('settings.services.keys.checkConnection')")
+    expect(serviceConfiguration).toContain("'settings.services.chromePreparation.check' : 'settings.services.chromePreparation.action'")
     expect(serviceConfiguration).toContain("t('settings.services.chromePreparation.titleReady')")
     expect(serviceConfiguration).not.toContain('class="setup-status"')
     expect(serviceConfiguration).toContain("const { language, t, translateLegacy } = useUiI18n()")
@@ -901,16 +816,15 @@ describe('options UI composition architecture', () => {
     expect(serviceConfiguration).not.toContain('chromePreparationSourceLanguage')
     expect(serviceConfiguration).toContain('from: pair.sourceLanguage')
     expect(serviceConfiguration).toContain('chromeTranslationPreparationStore')
-    expect(serviceConfiguration).toContain('data-chrome-preparation-help')
-    expect(serviceConfiguration).toContain('helpSummary')
-    expect(serviceConfiguration).toContain("t('settings.services.chromePreparation.sourceDescription')")
+    expect(serviceConfiguration).toContain('data-chrome-preparation-language-pair')
+    expect(serviceConfiguration).toContain('chromePreparationHint')
+    expect(serviceConfiguration).not.toContain('data-chrome-preparation-help')
     expect(serviceConfiguration).toContain('CHROME_PREPARATION_TIMEOUT_MS = 300_000')
     expect(serviceConfiguration).toContain('activeConnection?.abort()')
-    expect(serviceConfiguration).toContain("'settings.services.chromePreparation.success'")
     expect(serviceConfiguration).toContain('ChromeTranslationPreparationError')
     expect(serviceConfiguration).toContain('CHROME_PREPARATION_ERROR_KEYS[error.code]')
     expect(serviceConfiguration).not.toContain('Chrome 本地翻译已全部准备')
-    expect(chromePreparation).toContain('再次点击“准备 Chrome 本地翻译”继续准备')
+    expect(chromePreparation).toContain('再次点击「准备语言包」继续准备')
     expect(chromePreparation).toContain("'user-activation-required'")
   })
 
@@ -958,6 +872,9 @@ describe('options UI composition architecture', () => {
       const attributeStart = serviceConfiguration.indexOf(`data-configuration-group="${group}"`)
       expect(attributeStart).toBeGreaterThanOrEqual(0)
       const start = serviceConfiguration.lastIndexOf('<', attributeStart)
+      if (serviceConfiguration.startsWith('<component', start)) {
+        return serviceConfiguration.slice(start, serviceConfiguration.indexOf('</component>', start) + '</component>'.length)
+      }
       return sectionAt(serviceConfiguration, start)
     }
     const connectionGroup = configurationGroup('connection')
@@ -977,21 +894,24 @@ describe('options UI composition architecture', () => {
     expect(customRequestGroup).toContain('data-api-key-auth-policy')
     expect(promptsGroup).toContain('data-testid="prompt-sync-all"')
     expect(translationGroup).toContain('data-testid="model-thinking-control"')
-    expect(promptsGroup).toContain('<PromptTemplateEditor v-model="config.system_role[service]" role="system" :active="active && activeSettingsTab === \'prompts\'" :context="config" :context-key="service" />')
-    expect(promptsGroup).toContain('<PromptTemplateEditor v-model="config.user_role[service]" role="user" :active="active && activeSettingsTab === \'prompts\'" :context="config" :context-key="service" />')
+    for (const [field, role] of [['system_role', 'system'], ['user_role', 'user']]) {
+      expect(promptsGroup).toContain(`<PromptTemplateEditor :model-value="config.${field}[service]" :onUpdate:modelValue="fieldActions.${field}" role="${role}" :active="active && activeSettingsTab === 'prompts'" :context="config" :context-key="service" />`)
+    }
     expect(requestsGroup).toContain('<RequestLimitSettings')
     expect(customRequestGroup).toContain('v-if="compute.showDeepseekApiType"')
     expect(customRequestGroup).toContain('v-if="customProvider"')
     expect(customRequestGroup).toContain('v-if="compute.showCustomBody"')
     expect(serviceConfiguration).not.toContain('data-configuration-group="advanced"')
     expect(serviceConfiguration).not.toContain('class="advanced-groups"')
+    expect(requestsGroup).toMatch(/^<component\b/u)
+    expect(requestsGroup).toContain(':is="singleSettingsTab ? SettingsDisclosure : \'section\'"')
     for (const group of [translationGroup, promptsGroup, requestsGroup, customRequestGroup]) {
-      expect(group).toMatch(/^<section\b/u)
+      if (group !== requestsGroup) expect(group).toMatch(/^<section\b/u)
       expect(group).toContain('class="service-settings-panel"')
       expect(group.match(/data-configuration-group=/gu)).toHaveLength(1)
       expect(connectionGroup).not.toContain(group)
     }
-    expect(serviceConfiguration).toContain('<Teleport v-if="connectionActionTarget" :to="connectionActionTarget">')
+    expect(serviceConfiguration).toContain('<Teleport v-if="connectionActionTarget && !publicPlanBlocked && !browserTranslationUnavailable && service !== services.localTranslation" :to="connectionActionTarget">')
     expect(catalog).toContain('class="hero-connection-action"')
     expect(apiKeyList).not.toContain('data-connection-test-button')
     expect(serviceConfiguration).toContain(':disabled="connectionTestDisabled"')
@@ -1005,8 +925,8 @@ describe('options UI composition architecture', () => {
     expect(apiKeyList).not.toContain("settings.services.keys.singleHelp")
     expect(apiKeyList).toContain('const multiple = computed(() => props.keys.length > 1)')
     expect(apiKeyList).not.toContain('allowMultiple')
-    expect(translationGroup).toContain(':model-value="selectedModelThinking"')
-    expect(translationGroup).toContain("$emit('update:model-thinking', Boolean($event))")
+    expect(translationGroup).toContain(':model-value="modelThinkingView.selectedValue"')
+    expect(translationGroup).toContain(':onUpdate:modelValue="fieldActions.modelThinking"')
     expect(modelPicker).toContain('model === CUSTOM_OPENAI_RESERVED_MODEL_ID')
     expect(providerDialog).toContain('data-testid="custom-service-dialog"')
     expect(providerDialog).not.toContain('data-testid="custom-service-model-thinking"')
@@ -1014,24 +934,23 @@ describe('options UI composition architecture', () => {
     expect(providerDialog).toContain('const draft = reactive<CustomOpenAIProviderDraft>')
     expect(providerDialog).toContain("emit('submit', value)")
     expect(providerDialog).toContain('value.model === CUSTOM_OPENAI_RESERVED_MODEL_ID')
-    expect(settings).toContain('createNextCustomOpenAIProviderId(')
-    expect(settings).toContain('configurationService.value = id')
+    const serviceCatalogActions = source('src/features/settings/ui/useServiceCatalogActions.ts')
+    expect(serviceCatalogActions).toContain('createNextCustomOpenAIProviderId(')
+    expect(serviceCatalogActions).toContain('configurationService.value = id')
     expect(settings).toContain('configurationService.value = null')
-    expect(settings).toContain('!getCustomOpenAIProvider(config.value.customOpenAIProviders, service)')
-    expect(settings).toContain('removeCustomOpenAIProvider(')
-    expect(settings).toContain('updateConfigAtomically((next) =>')
+    expect(serviceCatalogActions).toContain('!getCustomOpenAIProvider(config.value.customOpenAIProviders, service)')
+    expect(serviceCatalogActions).toContain('removeCustomOpenAIProvider(')
+    expect(serviceCatalogActions).toContain('updateConfigAtomically((next) =>')
     expect(settings).toContain(':selected-model-thinking="selectedConfigurationModelThinking"')
     expect(settings).toContain('@update:model-thinking="updateSelectedConfigurationModelThinking"')
-    expect(settings).toContain('withoutModelThinkingPreference(next.modelThinking, service, model)')
+    expect(serviceCatalogActions).toContain('removeConfiguredModel(')
     expect(serviceConfiguration).not.toContain('v-model="config.customModel[service]"')
     expect(serviceConfiguration).not.toContain('v-show="compute.')
     expect(serviceConfiguration).toContain('v-if="compute.showMiniMaxRegion"')
     expect(serviceConfiguration).toContain('<el-tab-pane v-if="settingsTabs.translation" name="translation"')
-    expect(serviceConfiguration).toContain('translation: Boolean(compute.value.showAI && compute.value.showModel)')
+    expect(serviceConfiguration).toContain('translation: !publicPlanBlocked.value && Boolean(compute.value.showAI && compute.value.showModel)')
     expect(serviceConfiguration).toContain('<el-tab-pane v-if="settingsTabs.prompts" name="prompts"')
-    expect(serviceConfiguration).toContain('prompts: Boolean(compute.value.showAI)')
-    expect(serviceConfiguration).toContain('<PromptTemplateEditor v-model="config.system_role[service]" role="system" :active="active && activeSettingsTab === \'prompts\'" :context="config" :context-key="service" />')
-    expect(serviceConfiguration).toContain('<PromptTemplateEditor v-model="config.user_role[service]" role="user" :active="active && activeSettingsTab === \'prompts\'" :context="config" :context-key="service" />')
+    expect(serviceConfiguration).toContain('prompts: !publicPlanBlocked.value && Boolean(compute.value.showAI)')
     expect(promptEditor).toContain('data-prompt-token')
     expect(promptEditor).toContain("{value: '{{to}}', label: '目标语言'}")
     expect(promptEditor).toContain("{value: '{{origin}}', label: '待翻译原文'}")
@@ -1040,18 +959,15 @@ describe('options UI composition architecture', () => {
     expect(promptEditor).toContain('@mousedown.prevent')
   })
 
-  it('prioritizes basic configuration before webpage assistance and basic preferences in General', () => {
+  it('prioritizes basic configuration before basic preferences and feature services in General', () => {
     const settings = source('src/features/settings/ui/SettingsSections.vue')
     const general = activeSectionSource(settings, 'settings-general')
     const services = activeSectionSource(settings, 'settings-services')
     const styles = sourceBody('src/features/settings/ui/settings-sections.css')
 
-    expect(settingsGroupTitles(general)).toEqual(['基础配置', '网页辅助', '基本偏好'])
+    expect(settingsGroupTitles(general)).toEqual(['基础配置', "t('settings.general.preferences')"])
     expect(general).not.toContain('class="settings-subgroup-heading"')
     expect(general).not.toContain('id="translated-display-heading"')
-    expect(general).toContain('data-testid="open-translation-settings"')
-    expect(general).toContain('data-testid="open-floating-ball-settings"')
-    expect(general).toContain("openSettingsSection('settings-translation', 'floating-ball-settings')")
     expect(general).toContain('data-testid="default-translation-service-card"')
     expect(general).toContain(':data-default-service="config.service"')
     expect(general).toContain('data-testid="translation-language-setting"')
@@ -1065,19 +981,10 @@ describe('options UI composition architecture', () => {
     expect(general).toContain('<template #prefix><ServiceIcon :service="config.service" :label="defaultTextServiceLabel" size="small"')
     expect(general).toContain('aria-label="默认网页翻译服务"')
     expect(general).toContain('defaultTextServiceLabel')
-    expect(general).toContain(":aria-label=\"t('popup.aiContext.settingsTitle')\"")
-    const aiContextSwitch = general.match(/<el-switch\b[^>]*v-model="config.enableAIContext"[^>]*\/>/u)?.[0]
-    expect(aiContextSwitch).toBeDefined()
-    expect(aiContextSwitch).not.toContain(':disabled')
     expect(general).toContain('label="翻译模式"')
-    // 译文样式、逐句高亮和预览已迁到界面风格页第一组，通用设置只保留跳转入口。
     expect(general).not.toContain('aria-label="译文样式"')
     expect(general).not.toContain('v-model="config.bilingualSentenceHighlightEnabled"')
     expect(general).not.toContain('data-testid="bilingual-highlight-preview"')
-    expect(general).toContain('data-testid="open-translation-style-settings"')
-    expect(general).toContain("openSettingsSection('settings-interface')")
-    expect(general).toContain(":label=\"t('settings.translationStyle.title')\"")
-    expect(general).toContain("t('settings.translationStyle.openFromGeneral')")
     expect(settings).not.toContain('highlightPreviewSentence')
     expect(settings).not.toContain('styleGroups')
     expect(styles).not.toContain('.style-preview-text')
@@ -1115,12 +1022,11 @@ describe('options UI composition architecture', () => {
     expect(styleSettings).toContain(':class="preset.className"')
     expect(styleSettings).toContain('getTranslationAppearanceStyle(appearance.value)')
     for (const field of ['textColor', 'lineColor', 'fillColor']) expect(styleSettings).toContain(`v-model="appearance.${field}"`)
-    expect(source('src/features/settings/ui/ReadingAssistanceSettings.vue')).toContain('v-model="config.bilingualSentenceHighlightEnabled"')
     expect(styleSettings).toContain("t('settings.translationStyle.bilingualOnly')")
     expect(styleSettings).toContain('@click="config.display = 1"')
     expect(styleSettings).toContain('container-type: inline-size')
     // 设置搜索的控件直达目标必须指向真实元素。
-    expect(source('src/features/settings/ui/ReadingAssistanceSettings.vue')).toContain('id="translation-sentence-highlight"')
+    expect(source('src/features/settings/ui/SentenceHighlightStyleSettings.vue')).toContain('id="translation-sentence-highlight"')
     expect(styleSettings).toContain('id="translation-appearance-panel"')
     for (const testId of ['bilingual-highlight-preview', 'bilingual-highlight-preview-source', 'bilingual-highlight-preview-translation']) {
       expect(preview).toContain(`data-testid="${testId}"`)
@@ -1138,6 +1044,17 @@ describe('options UI composition architecture', () => {
     expect(displayCss.indexOf('.fluent-read-bilingual-content {')).toBeGreaterThanOrEqual(0)
     expect(displayCss.indexOf('.fluent-read-bilingual-content {')).toBeLessThan(displayCss.indexOf('.fluent-display-'))
     expect(displayCss).toContain('var(--fluent-read-translation-line, #409eff)')
+    // 朴素模式不需要规则；其余预设都必须在共享样式表中有对应类，逐行绘制的预设还要有行内译文规则。
+    const presetSource = source('src/core/config/translationAppearance.ts')
+    const presetClasses = [...presetSource.matchAll(/className: '(fluent-display-[a-z-]+)'[^\n]*/gu)]
+    expect(presetClasses).toHaveLength(71)
+    for (const [line, className] of presetClasses) {
+      if (className === 'fluent-display-default') continue
+      expect(displayCss, className).toMatch(new RegExp(`\\.${className}[\\s\\[:>{]`, 'u'))
+      if (line.includes('inlineText: true')) expect(displayCss, className).toContain(`.${className} > .fluent-read-translation-text`)
+    }
+    // 新预设的线条与底色跟随网页文字颜色，不能写死只适合浅色网页的配色。
+    expect(displayCss).toContain('color-mix(in srgb, currentColor')
     expect(popup).toContain("appearance: 'settings-interface'")
   })
 
@@ -1153,7 +1070,7 @@ describe('options UI composition architecture', () => {
     expect(catalog).toContain('data-testid="custom-service-add"')
     expect(catalog).not.toContain('service-add-dialog')
     expect(catalog).toContain('v-for="group in visibleDirectoryGroups"')
-    expect(catalog).toContain('<nav v-if="directoryGroups.length > 1" class="service-group-navigation"')
+    expect(catalog).toContain('class="service-group-navigation settings-subnavigation"')
     expect(catalog).toContain(':data-service-group-link="group.id"')
     expect(catalog).toContain(':aria-expanded="isGroupOpen(group.id)"')
     expect(catalog).toContain('v-show="isGroupOpen(group.id)"')
@@ -1166,68 +1083,59 @@ describe('options UI composition architecture', () => {
     expect(item).toContain(':data-service-value="item.value"')
     expect(item).not.toContain('library-favorite')
     expect(item).toContain('<ServiceIcon')
+    expect(item).toContain('.library-item:has(> .library-select:focus-visible)')
+    expect(item).toContain('.library-select:focus-visible { outline: none; }')
+    expect(source('src/ui/styles/interface-skins/popup-skins-base.css')).not.toContain('.library-item')
+    expect(source('src/ui/styles/interface-skins/popup-skins-themes.css')).not.toContain('.library-item')
   })
 
-  it('keeps translation interactions together in the requested order', () => {
+  it('keeps webpage translation and interactions organized in clear layers', () => {
     const settings = source('src/features/settings/ui/SettingsSections.vue')
     const translation = activeSectionSource(settings, 'settings-translation')
+    const interactions = activeSectionSource(settings, 'settings-interactions')
+    const writing = activeSectionSource(settings, 'settings-writing')
     const inputTranslation = source('src/features/settings/ui/InputTranslationSettings.vue')
     const paragraphCopySettings = source('src/features/settings/ui/ParagraphCopySettings.vue')
+    const aiMultiSegmentSettings = source('src/features/settings/ui/AiMultiSegmentSettings.vue')
 
     expect(settingsGroupTitles(translation)).toEqual([
-      '鼠标悬浮翻译',
       '全文翻译',
-      "t('contextMenuSettings.title')",
+      '鼠标悬浮翻译',
     ])
-    expect(translation).toContain("v-if=\"browserCapabilities.browser === 'userscript'\"")
-    expect(translation).toContain('data-userscript-unavailable="context-menu"')
+    expect(interactions).toContain("browserCapabilities.browser !== 'userscript'")
+    expect(interactions).not.toContain('data-userscript-unavailable="context-menu"')
+    expect(interactions).toContain('<FloatingBallSettings :config="config"')
+    expect(interactions).toContain('id="floating-ball-settings"')
     expect(translation).toContain('aria-label="鼠标悬浮快捷键"')
     expect(translation).not.toContain("openSettingsSection('settings-selection')")
     expect(activeSectionSource(settings, 'settings-selection')).toContain('label="划词显示内容"')
-    expect(translation).toContain('<InputTranslationSettings')
+    expect(writing).toContain('<InputTranslationSettings')
     expect(inputTranslation.indexOf('data-testid="input-translation-trigger"')).toBeLessThan(inputTranslation.indexOf('data-testid="input-translation-target"'))
-    expect(inputTranslation.indexOf('data-testid="input-translation-target"')).toBeLessThan(inputTranslation.indexOf('data-testid="input-translation-service"'))
     expect(inputTranslation).not.toContain('<el-dialog')
-    expect(inputTranslation).toContain('class="input-translation-service-control"')
-    expect(inputTranslation).toContain('<ServiceIcon')
     expect(translation).toContain('label="全文翻译范围"')
-    expect(translation).toContain('aria-label="AI 多段翻译"')
-    expect(translation).toContain('v-model="config.enableAIMultiSegment"')
+    expect(translation).toContain('<AiMultiSegmentSettings :config="config"')
+    expect(aiMultiSegmentSettings).toContain(":aria-label=\"t('settings.fullPage.multiSegmentTitle')\"")
+    expect(aiMultiSegmentSettings).toContain(':model-value="config.enableAIMultiSegment"')
+    expect(aiMultiSegmentSettings).toContain('data-testid="ai-multi-segment-limits"')
     expect(translation.match(/<QuickTranslationProfiles\b/gu)).toHaveLength(2)
     expect(translation).toContain('action="hover"')
     expect(translation).toContain('action="full-page"')
     expect(translation.match(/:profiles="config\.quickTranslationProfiles"/gu)).toHaveLength(2)
     expect(translation.match(/@update:profiles="config\.quickTranslationProfiles = \$event"/gu)).toHaveLength(2)
 
-    // 悬浮球详细设置属于全文翻译入口，段落复制紧随其后，形成翻译设置的末尾操作区。
-    expect(translation).toContain("<ParagraphCopySettings :config=\"config\" :active=\"viewActive && props.activeSection === 'settings-translation' && (!props.activePanel || props.activePanel === 'paragraph-copy')\" />")
-    expect(translation).toContain('<FloatingBallSettings :config="config" />')
-    expect(translation).toContain('id="floating-ball-settings"')
+    expect(translation).toContain("<ParagraphCopySettings :config=\"config\" :active=\"viewActive && props.activeSection === 'settings-translation' && (!props.activePanel || props.activePanel === 'reading')\" />")
     expect(settingsGroupTitles(paragraphCopySettings)).toEqual(["t('paragraphCopy.settings.title')"])
     expect(paragraphCopySettings).toContain('data-testid="paragraph-copy-hotkey"')
     expect(paragraphCopySettings).toContain('data-testid="paragraph-copy-content"')
-    expect(translation.indexOf('<FloatingBallSettings'))
-      .toBeGreaterThan(translation.indexOf('title="全文翻译"'))
-    expect(translation.indexOf('<ParagraphCopySettings'))
-      .toBeGreaterThan(translation.indexOf('<FloatingBallSettings'))
-    // 局部翻译紧跟段落复制：两者都是“对网页某一块内容”的操作，快捷键冲突提示也相互覆盖。
     const sectionTranslationSettings = source('src/features/settings/ui/SectionTranslationSettings.vue')
-    expect(translation.indexOf('<SectionTranslationSettings :config="config" :active="viewActive && props.activeSection === \'settings-translation\' && (!props.activePanel || props.activePanel === \'section-translation\')" />'))
-      .toBeGreaterThan(translation.indexOf('<ParagraphCopySettings'))
+    expect(translation).toContain("<SectionTranslationSettings :config=\"config\" :active=\"viewActive && props.activeSection === 'settings-translation' && (!props.activePanel || props.activePanel === 'hover')\" />")
     expect(settingsGroupTitles(sectionTranslationSettings)).toEqual(["t('sectionTranslation.settings.title')"])
     expect(sectionTranslationSettings).toContain('data-testid="section-translation-hotkey"')
     expect(sectionTranslationSettings).toContain('v-model="props.config.sectionTranslationHotkeyEnabled"')
     expect(paragraphCopySettings).toContain("feature: t('sectionTranslation.settings.title')")
 
-    const hoverProfiles = translation.indexOf('action="hover"')
-    const fullPageProfiles = translation.indexOf('action="full-page"')
-    const inputTranslationSection = translation.indexOf('<InputTranslationSettings')
-    expect(hoverProfiles).toBeGreaterThan(translation.indexOf('aria-label="悬浮翻译延迟"'))
-    expect(hoverProfiles).toBeLessThan(inputTranslationSection)
-    expect(inputTranslationSection).toBeGreaterThan(hoverProfiles)
-    expect(inputTranslationSection).toBeLessThan(translation.indexOf('title="全文翻译"'))
-    expect(fullPageProfiles).toBeGreaterThan(translation.indexOf('label="全文翻译范围"'))
-    expect(fullPageProfiles).toBeGreaterThan(translation.indexOf('aria-label="右键全文翻译"'))
+    expect(translation.indexOf('action="hover"')).toBeGreaterThan(translation.indexOf('aria-label="悬浮翻译延迟"'))
+    expect(translation.indexOf('action="full-page"')).toBeGreaterThan(translation.indexOf('label="全文翻译范围"'))
   })
 
   it('loads shared tokens before the unchanged settings page rules', () => {
@@ -1237,6 +1145,14 @@ describe('options UI composition architecture', () => {
     expect(pageStyles.startsWith('@import "../../../ui/styles/tokens.css";')).toBe(true)
     expect(tokens).toContain('--fr-color-brand: #ef4776;')
     expect(tokens).toContain('--surface-soft: var(--fr-color-surface-soft);')
+  })
+
+  it('keeps the off switch neutral instead of reusing a foreground text token', () => {
+    const controls = sourceBody('src/features/settings/ui/components/settings-controls.css')
+    const switchRule = controls.match(/:is\([^)]*\) \.el-switch \{([^}]*)\}/u)?.[1] ?? ''
+
+    expect(switchRule).toContain('--el-switch-on-color: var(--brand);')
+    expect(switchRule).not.toMatch(/--el-switch-off-color:\s*var\(--(?:muted|ink|brand)/u)
   })
 
   it('keeps the desktop navigation scroll boundary stable while hovering its final item', () => {
@@ -1265,8 +1181,8 @@ describe('options UI composition architecture', () => {
     expect(item).toContain('<FieldHelp v-if="help" :content="help" />')
     expect(item).toContain('<slot name="description"><small v-if="description">{{ description }}</small></slot>')
     expect(settings).toContain(`label="划词触发方式" :help="t('selectionTrigger.modeDescription')">`)
-    expect(settings).toContain('<SettingsItem id="floating-ball-toggle" label="全文翻译悬浮球">')
-    expect(settings).toContain(`:description="t('settings.fullPage.multiSegmentDescription')" :help="t('settings.fullPage.multiSegmentHelp')"`)
+    expect(source('src/features/settings/ui/FloatingBallSettings.vue')).toContain('id="floating-ball-toggle"')
+    expect(source('src/features/settings/ui/AiMultiSegmentSettings.vue')).toContain(`:description="t('settings.fullPage.multiSegmentDescription')" :help="t('settings.fullPage.multiSegmentHelp')"`)
   })
 
   it('uses one compact number field for delays, lengths and limits', () => {
@@ -1276,6 +1192,7 @@ describe('options UI composition architecture', () => {
       'src/features/settings/ui/FloatingBallSettings.vue',
       'src/features/settings/ui/ParagraphHandlingSettings.vue',
       'src/features/settings/ui/HarnessSettings.vue',
+      'src/features/settings/ui/InputTranslationSettings.vue',
     ]
 
     expect(field).toContain('<el-input-number v-bind="$attrs" :controls="false" />')
@@ -1325,17 +1242,55 @@ describe('options UI composition architecture', () => {
     expect(serviceConfiguration).toContain("chromeDownloadFraction.value = status.phase === 'downloading' ? status.loaded : undefined")
   })
 
+  it('keeps writing preferences and reading answers separate from runtime panels', () => {
+    const writingSettings = source('src/features/settings/ui/WritingSettings.vue')
+    expect(writingSettings).not.toContain("@/src/features/writing-assistant/")
+    expect(writingSettings).not.toContain('WritingStylePreview')
+    expect(writingSettings).not.toContain('WritingChoices')
+    expect(writingSettings).toContain('<SegmentedControl')
+
+    const readingPublic = sourceBody('src/features/reading-assistant/public.ts')
+    expect(readingPublic).not.toContain('.vue')
+    expect(readingPublic).toContain("from './client'")
+    expect(source('src/features/settings/ui/LearningMemoryManager.vue')).toContain("@/src/features/reading-assistant/public")
+    expect(sourceBody('src/features/reading-assistant/answer/public.ts')).toContain("from '../answerFormat'")
+    expect(sourceBody('src/features/reading-assistant/answer/public.ts')).not.toMatch(/\.vue|client/)
+    expect(source('src/features/writing-assistant/markdown.ts')).toContain("@/src/features/reading-assistant/answer/public")
+    expect(sourceBody('src/features/reading-assistant/ui/answer/public.ts').trim()).toBe("export {default as ReadingAnswer} from '../ReadingAnswer.vue';")
+    expect(sourceBody('src/features/reading-assistant/ui/panel/public.ts').trim()).toBe("export {default as ReadingPanel} from '../ReadingPanel.vue';")
+    for (const file of ['src/features/vocabulary/ui/VocabularyReviewView.vue', 'src/features/vocabulary/ui/ReencounterPanel.vue',
+      'src/features/vocabulary/ui/VocabularyStudy.vue', 'src/features/writing-assistant/ui/WritingPanel.vue']) {
+      expect(source(file), file).toContain("@/src/features/reading-assistant/ui/answer/public")
+    }
+    expect(source('src/features/selection-translation/ui/SelectionTranslator.vue')).toContain("@/src/features/reading-assistant/ui/panel/public")
+    expect(sourceBody('src/features/reading-assistant/ui/public.ts').trim()).toBe("export {default as HarnessReadingHistory} from './HarnessReadingHistory.vue';")
+  })
+
   it('keeps feature pages on the shared label-left rows instead of bespoke grids', () => {
     const manga = source('src/features/image-translation/ui/MangaSettings.vue')
     const writing = source('src/features/settings/ui/WritingSettings.vue')
     const speech = source('src/features/settings/ui/LocalTtsSettings.vue')
     const floatingBall = source('src/features/settings/ui/FloatingBallSettings.vue')
 
-    expect(manga).toContain(`<SettingsGroup class="manga-translation-options" :title="t('image.settings.languageServiceTitle')"`)
     expect(manga).not.toContain('class="manga-setting-fields"')
     expect(writing).not.toContain('class="writing-service-grid"')
-    expect(writing).toContain('<SettingsItem label="AI 服务">')
+    expect(writing).toContain(":label=\"t('inputWriting.writing.outputLanguage')\"")
+    expect(writing).toContain(':deep(.settings-group-body > * + .settings-item)')
+    expect(writing).toContain('background: var(--fr-warning-soft);')
+    expect(writing).toContain('font-family: var(--fr-font-mono);')
+    expect(writing).toContain('.writing-segmented.segmented-control')
+    expect(writing).toContain('grid-auto-columns: auto;')
+    expect(writing).toContain('grid-template-columns: repeat(2, minmax(0, 1fr));')
+    const input = source('src/features/settings/ui/InputTranslationSettings.vue')
+    expect(input).toContain(':deep(.settings-group-body > * + .settings-item)')
+    expect(input).toContain('background: var(--fr-warning-soft);')
+    expect(input).toContain('font-family: var(--fr-font-mono);')
+    expect(input).toContain('flex: 0 0 auto;')
+    expect(input).not.toContain('flex: 1 1 160px;')
+    expect(input).toContain(':deep(.prompt-template-field:hover)')
+    expect(input).toContain('color: var(--fr-warning);')
+    expect(source('src/features/settings/ui/components/SegmentedControl.vue')).toContain('padding: 4px 7px;')
     expect(speech).not.toContain(' stacked')
-    expect(floatingBall).toContain('.floating-ball-settings :deep(.site-rules-editor)')
+    expect(floatingBall).toContain('class="floating-ball-advanced"')
   })
 })

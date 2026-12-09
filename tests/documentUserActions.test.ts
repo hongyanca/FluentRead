@@ -9,6 +9,9 @@ import {TranslationRequestError, serializeTranslationError} from '@/src/services
 import DocumentApp from '@/src/app/document-translation/DocumentApp.vue';
 import {documentRetryBackoff} from '@/src/app/document-translation/runtime';
 import DocumentSegmentEditor from '@/src/app/document-translation/DocumentSegmentEditor.vue';
+import PdfSourceEditor from '@/src/app/document-translation/PdfSourceEditor.vue';
+const defaultDocumentRetryWaitMs = documentRetryBackoff.maxWaitMs;
+const defaultDocumentRetryDurationMs = documentRetryBackoff.maxDurationMs;
 
 // Only external ports are controlled. Both original client SFC templates, the app adapter,
 // parsing, segment translator, text export and (unless explicitly delayed) ZIP writer run.
@@ -34,7 +37,7 @@ vi.mock('@/src/services/config/store', async () => {
         requestConfigPatch: (patch: unknown, send: (message: unknown) => Promise<unknown>) => send({patch}),
     };
 });
-vi.mock('@/src/app/translation/client', () => ({translateText: ports.single, translateTextBatch: ports.batch}));
+vi.mock('@/src/services/translation/client', async original => ({...await original<typeof import('@/src/services/translation/client')>(), translateText: ports.single, translateTextBatch: ports.batch}));
 vi.mock('@/src/features/document-translation/services/binary', async () => {
     const actual = await vi.importActual<typeof import('@/src/features/document-translation/services/binary')>('@/src/features/document-translation/services/binary');
     ports.download.mockImplementation(actual.createDocumentDownload);
@@ -81,6 +84,7 @@ function host(tag: string): Host {
         tag, tagName: tag.toUpperCase(), type: '', props: {} as Record<string, any>, children: [] as Host[],
         text: '', style: {}, value: '', checked: false, open: false, click: vi.fn(),
         getAttribute: (name: string) => entry.props[name],
+        getRootNode: () => ({activeElement: null}),
         showModal: () => {entry.open = true;},
         close: () => {if (entry.open) {entry.open = false; void fire(entry, 'close');}},
     });
@@ -102,7 +106,7 @@ const renderer = createRenderer<Host, Host>({
     remove: node => {if (node.parent) node.parent.children.splice(node.parent.children.indexOf(node), 1); node.parent = undefined;},
     patchProp: (node, key, _old, value) => {
         node.props[key] = value;
-        if (key === 'value' || key === 'checked' || key === 'type') (node as any)[key] = value;
+        if (key === 'value' || key === 'checked' || key === 'type' || key === 'open') (node as any)[key] = value;
     },
 });
 const walk = (node: Host): Host[] => [node, ...node.children.flatMap(walk)];
@@ -136,9 +140,9 @@ function find(predicate: (node: Host) => boolean, within = root): Host {
 }
 const labelled = (label: string, within = root) => find(node => node.props['aria-label'] === label, within);
 const dialog = (heading: string) => find(node => node.tag === 'dialog' && node.props['aria-labelledby'] === heading);
-const button = (label: string, within = root) => find(node => node.tag === 'button' && textOf(node) === label, within);
+const button = (label: string, within = root) => find(node => node.tag === 'button' && (textOf(node) === label || node.props['aria-label'] === label), within);
 const taskbar = () => find(node => node.props['aria-label'] === '当前文档与翻译任务');
-const translateButton = () => find(node => node.tag === 'button' && String(node.props.class).includes('translate-document-button'), taskbar());
+const translateButton = () => find(node => node.tag === 'button' && node.props['data-testid'] === 'translate-split-primary', taskbar());
 const editor = () => labelled('全量译文校订');
 const textarea = (id: number) => find(node => node.tag === 'textarea', find(node => node.props['data-segment-id'] === id, editor()));
 const search = () => find(node => node.tag === 'input' && node.type === 'search', editor());
@@ -165,6 +169,12 @@ async function importFiles(...inputs: File[]) {
     const input = find(node => node.tag === 'input' && node.type === 'file');
     await fire(input, 'change', {files: inputs, value: 'fake-path'});
     expect(input.value).toBe('');
+    await vi.waitFor(() => expect(
+        walk(root).some(node => node.tag === 'h1' && textOf(node) === inputs[0].name)
+        || walk(root).some(node => node.props['data-testid'] === 'landing-confirm-enter'),
+    ).toBe(true));
+    const enterButton = walk(root).find(node => node.props['data-testid'] === 'landing-confirm-enter');
+    if (enterButton) await fire(enterButton, 'click');
     await vi.waitFor(() => expect(walk(root).some(node => node.tag === 'h1' && textOf(node) === inputs[0].name)).toBe(true));
 }
 async function edit(id: number, value: string) {
@@ -179,8 +189,16 @@ function broadcast(patch: Partial<Config>) {
     Object.assign(ports.config, next);
     ports.observer!(next);
 }
+async function selectDownloadVersion(mode: 'bilingual' | 'translated', within: Host): Promise<void> {
+    await fire(find(node => node.tag === 'input' && node.props.name === 'document-download-version' && node.props.value === mode, within), 'change');
+}
+async function requestDownloadVersion(mode: 'bilingual' | 'translated', within: Host): Promise<void> {
+    await selectDownloadVersion(mode, within);
+    await fire(find(node => node.props.class === 'download-submit', within), 'click');
+}
 async function downloadReady() {
-    await fire(button('下载文件 ↓'), 'click');
+    await fire(find(node => node.props['data-testid'] === 'download-split-caret', taskbar()), 'click');
+    await fire(find(node => node.props['data-testid'] === 'download-menu-more', taskbar()), 'click');
     return dialog('download-document-heading');
 }
 beforeEach(async () => {
@@ -208,6 +226,8 @@ beforeEach(async () => {
         }},
     });
     vi.stubGlobal('window', win);
+    vi.stubGlobal('Document', class {});
+    vi.stubGlobal('ShadowRoot', class {});
     vi.stubGlobal('document', {activeElement: null});
     vi.spyOn(URL, 'createObjectURL').mockImplementation(blob => {blobs.push(blob as Blob); return `blob:actions-${blobs.length}`;});
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(url => {revoked.push(url);});
@@ -222,6 +242,34 @@ afterEach(async () => {
 });
 
 describe('document user actions: configuration consumers', () => {
+    it('shows configuration readiness failure without enabling translation or losing the imported document', async () => {
+        apps.pop()!.unmount(); const ready = deferred<unknown>(undefined); ports.ready = ready.promise; mount();
+        await importFiles(file('readiness-failure.txt')); ready.reject(new Error('configuration unavailable')); await flush();
+        expect(textOf(root)).toContain('document.config.loadFailed'); expect(translateButton().props.disabled).toBe(true);
+        expect(ports.single).not.toHaveBeenCalled(); expect(ports.batch).not.toHaveBeenCalled();
+    });
+    it('defaults to batching for each document and retains a local opt-out without saving global settings', async () => {
+        const globalBatching = ports.config.enableAIMultiSegment;
+        await importFiles(file('batch-first.txt', 'First passage.\n\nSecond passage.'), file('batch-second.txt', 'Third passage.\n\nFourth passage.'));
+        const localToggle = () => find(node => node.tag === 'input' && node.type === 'checkbox', find(node => String(node.props.class).includes('document-batch-translation')));
+        expect(localToggle().checked).toBe(true);
+        await fire(localToggle(), 'change', {checked: false});
+        await fire(translateButton(), 'click');
+        await vi.waitFor(() => expect(ports.single).toHaveBeenCalledTimes(2));
+        expect(ports.batch).not.toHaveBeenCalled();
+        await vi.waitFor(() => expect(button('下载', taskbar()).props.disabled).toBe(false));
+        await selectFile('batch-second.txt');
+        expect(localToggle().checked).toBe(true);
+        await fire(translateButton(), 'click');
+        await vi.waitFor(() => expect(ports.batch).toHaveBeenCalledOnce());
+        expect(ports.batch.mock.calls[0][0]).toEqual(['Third passage.', 'Fourth passage.']);
+        await flush();
+        await selectFile('batch-first.txt');
+        expect(localToggle().checked).toBe(false);
+        expect(ports.config.enableAIMultiSegment).toBe(globalBatching);
+        expect(ports.send).not.toHaveBeenCalled();
+    });
+
     it('retains the latest successful language after an older failed save and its authoritative current-state rollback broadcast', async () => {
         await importFiles(file('late-save.txt'));
         const old = deferred<unknown>(undefined); ports.send.mockReturnValueOnce(old.promise);
@@ -240,13 +288,14 @@ describe('document user actions: configuration consumers', () => {
     it('saves document service, language and explicit empty glossary selection through the rendered form and uses them in translation', async () => {
         broadcast({glossaryEnabled: true}); await flush();
         await importFiles(file('form.txt'));
+        await fire(button('翻译设置', taskbar()), 'click');
+        expect(dialog('document-settings-heading').open).toBe(true);
         await fire(labelled('文档翻译服务'), 'change', {value: 'freeTranslation'});
         await fire(labelled('文档源语言'), 'change', {value: 'en'});
         await fire(labelled('document glossary port'), 'click');
         expect(ports.send.mock.calls.map(([message]) => message.patch)).toEqual([
             {documentService: 'freeTranslation'}, {from: 'en'}, {documentGlossaryIds: []},
         ]);
-        await fire(labelled('调整文档翻译设置'), 'click');
         await fire(button('开始翻译', dialog('document-settings-heading')), 'click');
         expect(dialog('document-settings-heading').open).toBe(false);
         expect(ports.batch).toHaveBeenCalledWith(['Original text.'], 'form.txt', expect.objectContaining({
@@ -275,7 +324,7 @@ describe('document user actions: configuration consumers', () => {
         expect(ports.send).not.toHaveBeenCalled();
     });
 
-    it('shows local save failure, consumes authoritative rollback, and dismisses the error after a later successful edit', async () => {
+    it('retains a failed language draft across authority updates and retries it with the next user edit', async () => {
         await importFiles(file('save.txt'));
         ports.send.mockRejectedValueOnce(new Error('storage unavailable'));
         await fire(labelled('文档目标语言'), 'change', {value: 'fr'});
@@ -284,11 +333,22 @@ describe('document user actions: configuration consumers', () => {
         await fire(button('调整设置', taskbar()), 'click');
         expect(dialog('document-settings-heading').open).toBe(true);
         broadcast({to: 'zh-CN'}); await flush();
-        expect(labelled('文档目标语言').value).toBe('zh-CN');
-        expect(ports.send).toHaveBeenCalledOnce();
-        await fire(labelled('文档目标语言'), 'change', {value: 'ja'});
-        expect(textOf(root)).not.toContain('设置未能保存');
+        expect(labelled('文档目标语言').value).toBe('fr');
         expect(ports.config.to).toBe('zh-CN');
+        expect(textOf(root)).toContain('设置未能保存');
+        expect(ports.send).toHaveBeenCalledOnce();
+        const retry = deferred<unknown>(undefined); ports.send.mockReturnValueOnce(retry.promise);
+        await fire(labelled('文档源语言'), 'change', {value: 'en'});
+        expect(ports.send).toHaveBeenLastCalledWith({patch: {from: 'en', to: 'fr'}});
+        expect(textOf(root)).toContain('设置未能保存');
+        expect(ports.config.to).toBe('zh-CN');
+        broadcast({from: 'en', to: 'fr'}); await flush();
+        expect(textOf(root)).toContain('设置未能保存');
+        expect(ports.send).toHaveBeenCalledTimes(2);
+        retry.resolve(undefined); await flush();
+        expect(textOf(root)).not.toContain('设置未能保存');
+        expect(labelled('文档目标语言').value).toBe('fr');
+        expect(ports.config.to).toBe('fr');
     });
 
     it('keeps a newer failure visible when an older save succeeds late', async () => {
@@ -301,8 +361,20 @@ describe('document user actions: configuration consumers', () => {
         older.resolve(undefined); await flush();
         expect(textOf(root)).toContain('设置未能保存');
         broadcast({from: 'en', to: 'de'}); await flush();
-        expect(labelled('文档目标语言').value).toBe('de');
+        expect(labelled('文档目标语言').value).toBe('fr');
+        expect(ports.config.to).toBe('de');
+        expect(textOf(root)).toContain('设置未能保存');
         expect(ports.send).toHaveBeenCalledTimes(2);
+        const latest = deferred<unknown>(undefined); ports.send.mockReturnValueOnce(latest.promise);
+        await fire(labelled('文档源语言'), 'change', {value: 'ja'});
+        expect(ports.send).toHaveBeenLastCalledWith({patch: {from: 'ja', to: 'fr'}});
+        expect(textOf(root)).toContain('设置未能保存');
+        broadcast({from: 'ja', to: 'fr'}); await flush();
+        latest.resolve(undefined); await flush();
+        expect(textOf(root)).not.toContain('设置未能保存');
+        expect(labelled('文档目标语言').value).toBe('fr');
+        expect(ports.config.to).toBe('fr');
+        expect(ports.send).toHaveBeenCalledTimes(3);
     });
 
     it('saves custom model sentinel and value together while preserving another service mapping', async () => {
@@ -313,12 +385,17 @@ describe('document user actions: configuration consumers', () => {
         await fire(labelled('文档翻译模型'), 'change', {value: 'local-model'});
         expect(ports.send).toHaveBeenLastCalledWith({patch: {
             documentModel: {openai: customModelString}, documentCustomModel: {openai: 'local-model', deepseek: 'retained'},
+            featureModels: {document: {openai: 'local-model'}},
         }});
         expect(ports.config.documentModel.openai).toBe('gpt-5-mini');
         await fire(labelled('文档翻译模型'), 'change', {value: models.get('openai')![0]});
         expect(ports.send.mock.calls.at(-1)![0].patch.documentModel.openai).toBe(models.get('openai')![0]);
+        expect(ports.send.mock.calls.at(-1)![0].patch.featureModels.document.openai).toBe(models.get('openai')![0]);
         await fire(translateButton(), 'click');
-        expect(ports.single).toHaveBeenCalledWith('Original text.', 'model.txt', expect.objectContaining({modelOverride: models.get('openai')![0]}));
+        expect(ports.batch).toHaveBeenCalledWith(['Original text.'], 'model.txt', expect.objectContaining({modelOverride: models.get('openai')![0], aiMultiSegment: true}));
+        // Choosing "Use provider default" clears the document model override so it follows the provider default.
+        await fire(labelled('文档翻译模型'), 'change', {value: ''});
+        expect(ports.send.mock.calls.at(-1)![0].patch.featureModels).toEqual({});
     });
 });
 
@@ -350,6 +427,7 @@ describe('document user actions: download consumers', () => {
         expect(ports.download).toHaveBeenCalledOnce();
         expect(blobs).toHaveLength(0);
         await selectFile('zip-progress-first.txt');
+        await fire(button('校订译文'), 'click');
         expect(textarea(0).value).toBe('T:Original text.');
     });
 
@@ -357,12 +435,13 @@ describe('document user actions: download consumers', () => {
         await importFiles(file('episode.srt', '1\n00:00:01,000 --> 00:00:02,000\nFirst\n\n2\n00:00:03,000 --> 00:00:04,000\nSecond\n'));
         await edit(0, '第一段校订');
         const download = await downloadReady();
-        const submit = button('下载双语文件', download);
-        expect(submit.props.disabled).toBe(true);
-        await fire(find(node => node.tag === 'input' && node.type === 'checkbox', download), 'change', {checked: true});
-        await fire(button('仅译文适合直接阅读和分享', download), 'click');
-        expect(button('下载译文文件', download).props.disabled).toBe(false);
-        await fire(button('下载译文文件', download), 'click');
+        await requestDownloadVersion('translated', download);
+        expect(ports.download).not.toHaveBeenCalled();
+        expect(blobs).toHaveLength(0);
+        await fire(button('返回', download), 'click');
+        expect(find(node => node.props.class === 'download-submit', download).props.disabled).toBe(false);
+        await requestDownloadVersion('translated', download);
+        await fire(button('下载当前结果', download), 'click');
         await vi.waitFor(() => expect(blobs).toHaveLength(1));
         const content = await blobs[0].text();
         expect(content).toContain('00:00:01,000 --> 00:00:02,000\n第一段校订');
@@ -371,25 +450,33 @@ describe('document user actions: download consumers', () => {
         expect(anchors[0].download).toBe('episode.translated.srt');
         expect(anchors[0].click).toHaveBeenCalledOnce();
         expect(download.open).toBe(false);
-        await fire(button('下载文件 ↓'), 'click');
-        expect(find(node => node.tag === 'input' && node.type === 'checkbox', download).checked).toBe(false);
-        expect(button('下载双语文件', download).props.disabled).toBe(true);
+        await downloadReady();
+        await requestDownloadVersion('bilingual', download);
+        expect(ports.download).toHaveBeenCalledOnce();
+        expect(button('下载当前结果', download).props.disabled).toBe(false);
     });
 
-    it('preserves the translated reading choice on download and keeps the previous output choice when reading source', async () => {
+    it('selects a version before downloading without changing the reading mode', async () => {
         await importFiles(file('reading.txt')); await edit(0, '校订');
         await fire(button('阅读'), 'click');
         await fire(button('译文', labelled('阅读方式')), 'click');
         const download = await downloadReady();
-        expect(textOf(download)).toContain('reading.translated.txt');
-        expect(textOf(find(node => node.tag === 'pre', download))).toBe('校订');
-        await fire(button('返回文档', download), 'click');
-        await fire(button('原文', labelled('阅读方式')), 'click');
-        await fire(button('下载文件 ↓'), 'click');
-        expect(textOf(download)).toContain('reading.translated.txt');
-        await fire(button('双语对照同时保留原文和译文', download), 'click');
-        expect(textOf(find(node => node.tag === 'pre', download))).toContain('Original text.');
-        expect(textOf(find(node => node.tag === 'pre', download))).toContain('校订');
+        expect(textOf(download)).not.toContain('reading.txt');
+        await selectDownloadVersion('translated', download);
+        expect(ports.download).not.toHaveBeenCalled();
+        expect(blobs).toHaveLength(0);
+        await requestDownloadVersion('bilingual', download);
+        await vi.waitFor(() => expect(blobs).toHaveLength(1));
+        expect(await blobs[0].text()).toContain('Original text.');
+        expect(await blobs[0].text()).toContain('校订');
+        expect(anchors[0].download).toBe('reading.bilingual.txt');
+        expect(button('译文', labelled('阅读方式')).props['aria-pressed']).toBe(true);
+        await downloadReady();
+        await requestDownloadVersion('translated', download);
+        await vi.waitFor(() => expect(blobs).toHaveLength(2));
+        expect(await blobs[1].text()).toBe('校订');
+        expect(anchors[1].download).toBe('reading.translated.txt');
+        expect(button('译文', labelled('阅读方式')).props['aria-pressed']).toBe(true);
     });
 
     it('blocks Escape during export, discards late progress and bytes after cancel, then hands off exactly one retry URL', async () => {
@@ -397,7 +484,7 @@ describe('document user actions: download consumers', () => {
         const download = await downloadReady();
         const late = deferred<DocumentDownload>({data: 'late', fileName: 'late.txt', mimeType: 'text/plain'});
         ports.download.mockReturnValueOnce(late.promise);
-        await fire(button('下载双语文件', download), 'click');
+        await requestDownloadVersion('bilingual', download);
         const controls = ports.download.mock.calls[0][3] as CreateDocumentDownloadOptions;
         controls.onPdfProgress!({phase: 'rendering', completedPages: 1, totalPages: 3}); await flush();
         expect(textOf(download)).toContain('document.export.pages {"completed":1,"total":3}');
@@ -416,7 +503,7 @@ describe('document user actions: download consumers', () => {
         expect(textarea(0).value).toBe('reviewed');
         const guard = beforeUnload(); win.dispatchEvent(guard);
         expect(guard.defaultPrevented).toBe(true);
-        await fire(button('下载双语文件', download), 'click');
+        await requestDownloadVersion('bilingual', download);
         await vi.waitFor(() => expect(anchors).toHaveLength(1));
         expect(anchors[0].click).toHaveBeenCalledOnce();
         const after = beforeUnload(); win.dispatchEvent(after);
@@ -429,11 +516,11 @@ describe('document user actions: download consumers', () => {
         await importFiles(file('export-error.txt')); await edit(0, 'reviewed');
         const download = await downloadReady();
         ports.download.mockRejectedValueOnce(error);
-        await fire(button('下载双语文件', download), 'click');
+        await requestDownloadVersion('bilingual', download);
         expect(textOf(download)).toContain('encode failed');
         expect(download.open).toBe(true);
         expect(blobs).toHaveLength(0);
-        await fire(button('下载双语文件', download), 'click');
+        await requestDownloadVersion('bilingual', download);
         await vi.waitFor(() => expect(blobs).toHaveLength(1));
         expect(textOf(download)).not.toContain('encode failed');
     });
@@ -443,13 +530,13 @@ describe('document user actions: download consumers', () => {
         const download = await downloadReady();
         const createAnchor = (window as any).document.createElement;
         (window as any).document.createElement = () => ({click: () => {throw new Error('download blocked');}});
-        await fire(button('下载双语文件', download), 'click');
+        await requestDownloadVersion('bilingual', download);
         await vi.waitFor(() => expect(textOf(download)).toContain('download blocked'));
         expect(revoked).toEqual(['blob:actions-1']);
         const before = beforeUnload(); win.dispatchEvent(before);
         expect(before.defaultPrevented).toBe(true);
         (window as any).document.createElement = createAnchor;
-        await fire(button('下载双语文件', download), 'click');
+        await requestDownloadVersion('bilingual', download);
         await vi.waitFor(() => expect(anchors).toHaveLength(1));
         apps.pop()!.unmount(); await flush();
         expect(revoked).toEqual(['blob:actions-1', 'blob:actions-2']);
@@ -460,7 +547,7 @@ describe('document user actions: download consumers', () => {
         const download = await downloadReady();
         vi.useFakeTimers();
         ports.download.mockResolvedValueOnce({data: 'reviewed', fileName: 'url.txt', mimeType: 'text/plain'});
-        await fire(button('下载双语文件', download), 'click');
+        await requestDownloadVersion('bilingual', download);
         expect(anchors[0].click).toHaveBeenCalledOnce();
         await vi.advanceTimersByTimeAsync(999);
         expect(revoked).toEqual([]);
@@ -515,11 +602,71 @@ describe('document user actions: download consumers', () => {
         const zip = await JSZip.loadAsync(await blobs[0].arrayBuffer());
         expect(await zip.file('1/zip-first.translated.txt')!.async('string')).toBe('T:Original text.');
         await selectFile('zip-first.txt');
+        await fire(button('校订译文'), 'click');
         expect(textarea(0).value).toBe('T:Original text.');
     });
 });
 
 describe('document user actions: real editor events and parent consumers', () => {
+    it('filters spreadsheet proofreading by the selected columns and keeps cell identities for edits', async () => {
+        apps.pop()!.unmount();
+        const document = parseDocument('table.csv', 'Name,Description\nPrivate label,Visible description');
+        const scope = ref(new Set([1, 3]));
+        const translations = ['名称', '说明', '原有校订', '可见译文'];
+        const update = vi.fn();
+        mount({setup: () => () => h(DocumentSegmentEditor, {document, translations, scopeIds: scope.value, disabled: false, onUpdate: update})});
+        expect(walk(editor()).filter(node => node.tag === 'textarea')).toHaveLength(2);
+        expect(textOf(editor())).not.toContain('Private label');
+        expect(textarea(3).value).toBe('可见译文');
+        await fire(textarea(3), 'input', {value: '校订说明'});
+        expect(update).toHaveBeenLastCalledWith(3, '校订说明');
+        scope.value = new Set([0, 2]); await flush();
+        expect(textarea(2).value).toBe('原有校订');
+        expect(textOf(editor())).not.toContain('Visible description');
+    });
+
+    it('keeps retained revisions collapsed and read-only, renders forty at a time and resets disclosure on document changes', async () => {
+        apps.pop()!.unmount();
+        const current = ref<ParsedDocument>(parseDocument('retained-first.txt', 'Current source wording.'));
+        const translations = ['当前正文校订'];
+        const retained = ref(Array.from({length: 85}, (_, index) => ({source: `Former source ${index}`, translation: `旧校订 ${index}`, contextLabel: `第 ${index + 1} 页`})));
+        const updates = vi.fn();
+        mount({setup: () => () => h(DocumentSegmentEditor, {document: current.value, translations, retainedRevisions: retained.value, disabled: false, onUpdate: updates})});
+        await flush();
+        const details = () => find(node => node.tag === 'details' && node.props.class === 'editor-retained', editor());
+        const rows = () => walk(details()).filter(node => node.tag === 'article');
+        expect(details().open).toBe(false);
+        expect(textOf(details())).toContain('document.retainedRevisions.title · 85');
+        expect(rows()).toHaveLength(0);
+        expect(textOf(details())).not.toContain('Former source 0');
+        await fire(details(), 'toggle', {open: true});
+        expect(rows()).toHaveLength(40);
+        expect(textOf(rows()[0])).toContain('Former source 0');
+        expect(textOf(rows()[39])).toContain('旧校订 39');
+        expect(walk(details()).some(node => node.tag === 'textarea' || node.tag === 'input' || node.props.contenteditable)).toBe(false);
+        await fire(button('显示更多', details()), 'click');
+        expect(rows()).toHaveLength(80);
+        await fire(button('显示更多', details()), 'click');
+        expect(rows()).toHaveLength(85);
+        expect(walk(details()).some(node => node.tag === 'button')).toBe(false);
+        expect(updates).not.toHaveBeenCalled();
+        expect(translations).toEqual(['当前正文校订']);
+        await fire(details(), 'toggle', {open: false});
+        expect(rows()).toHaveLength(0);
+        await fire(details(), 'toggle', {open: true});
+        expect(rows()).toHaveLength(85);
+
+        current.value = parseDocument('retained-second.txt', 'Replacement current wording.');
+        retained.value = retained.value.map((revision, index) => ({...revision, source: `Replacement former source ${index}`}));
+        await flush();
+        expect(details().open).toBe(false);
+        expect(rows()).toHaveLength(0);
+        await fire(details(), 'toggle', {open: true});
+        expect(rows()).toHaveLength(40);
+        expect(textOf(rows()[0])).toContain('Replacement former source 0');
+        expect(updates).not.toHaveBeenCalled();
+    });
+
     it('clamps a pending-only last page after its focused final row is translated and blurred', async () => {
         await importFiles(file('clamp.json', JSON.stringify(Array.from({length: 41}, (_, i) => `Source ${i}`))));
         await fire(button('校订译文'), 'click');
@@ -583,7 +730,9 @@ describe('document user actions: real editor events and parent consumers', () =>
         expect(textOf(taskbar())).toContain('翻译完成');
         await fire(button('阅读'), 'click');
         const download = await downloadReady();
-        expect(textOf(find(node => node.tag === 'pre', download))).toContain('Second reviewed');
+        await requestDownloadVersion('translated', download);
+        await vi.waitFor(() => expect(blobs).toHaveLength(1));
+        expect(await blobs[0].text()).toContain('Second reviewed');
     });
 
     it('clears search, pending filter, page and editing focus on parent document switch, then restores only the first file translations', async () => {
@@ -593,12 +742,16 @@ describe('document user actions: real editor events and parent consumers', () =>
         await fire(pendingFilter(), 'change', {checked: true});
         await fire(textarea(1), 'focus');
         await selectFile('editor-second.json');
+        expect(walk(root).some(node => node.props['aria-label'] === '全量译文校订')).toBe(false);
+        await fire(button('校订译文'), 'click');
         expect(search().value).toBe('');
         expect(pendingFilter().checked).toBe(false);
-        await fire(button('校订译文'), 'click');
         await fire(search(), 'input', {value: 'First'});
         expect(walk(editor()).filter(node => node.tag === 'textarea')).toHaveLength(1);
         await selectFile('editor-first.json');
+        expect(walk(root).some(node => node.props['aria-label'] === '全量译文校订')).toBe(false);
+        await fire(button('校订译文'), 'click');
+        expect(search().value).toBe('');
         expect(textarea(0).value).toBe('Saved first');
         expect(textarea(1).value).toBe('');
     });
@@ -613,6 +766,33 @@ describe('document user actions: real editor events and parent consumers', () =>
         current.value = parseDocument('second.txt', 'Match\n\nDifferent'); await flush();
         expect(walk(editor()).filter(node => node.tag === 'textarea')).toHaveLength(1);
         expect(walk(editor()).find(node => node.props['data-segment-id'] === 1)).toBeUndefined();
+    });
+
+    it('keeps proofreading text directions independent while searching and saving exact edits', async () => {
+        apps.pop()!.unmount();
+        const current = parseDocument('directions.txt', 'מחקר 2026 GPU\n\nEnglish source.');
+        const translations = ref(['中文译文。', 'ترجمة عربية.']);
+        const retained = [{source: 'مصدر قديم.', translation: 'Retained English correction.'}];
+        const update = vi.fn((index: number, value: string) => {translations.value[index] = value;});
+        mount({setup: () => () => h(DocumentSegmentEditor, {document: current, translations: translations.value,
+            retainedRevisions: retained, disabled: false, onUpdate: update})});
+        const source = find(node => node.props.class === 'document-source', find(node => node.props['data-segment-id'] === 0));
+        expect(source.props.dir).toBe('auto'); expect(textOf(source)).toBe(current.segments[0].source);
+        expect(textarea(0).props.dir).toBe('auto'); expect(textarea(0).value).toBe('中文译文。');
+        expect(textarea(1).props.dir).toBe('auto'); expect(textarea(1).value).toBe('ترجمة عربية.');
+        expect(search().props.dir).toBe('auto');
+        await fire(search(), 'input', {value: 'מחקר'});
+        expect(walk(editor()).filter(node => node.tag === 'textarea')).toHaveLength(1);
+        const exact = '  مراجعة GPU 2026.  ';
+        await fire(textarea(0), 'input', {value: exact});
+        expect(update).toHaveBeenLastCalledWith(0, exact); expect(textarea(0).value).toBe(exact);
+        const details = find(node => node.tag === 'details'); await fire(details, 'toggle', {open: true});
+        const oldText = walk(details).filter(node => ['document-source', 'document-translation'].includes(node.props.class));
+        expect(oldText.map(node => [node.props.dir, textOf(node)])).toEqual([
+            ['auto', retained[0].source], ['auto', retained[0].translation],
+        ]);
+        expect(editor().props.dir).toBeUndefined();
+        expect(walk(editor()).filter(node => node.props.class === 'segment-edit-columns').every(node => node.props.dir === undefined)).toBe(true);
     });
 
     it('shows the original wording for whole-sentence segments and explains the markers only where a translation carries them', async () => {
@@ -675,6 +855,223 @@ describe('document user actions: real editor events and parent consumers', () =>
         await selectFile('short.srt'); await selectFile('long.srt');
         expect(textOf(labelled('文档阅读分页'))).toContain('第 1 / 2 页');
     });
+
+    it('formats LRC single timestamps without undefined, styles collapsed reveal, clears search, emits locate-segment and tracks progress', async () => {
+        apps.pop()!.unmount();
+        const lrc = parseDocument('song.lrc', '[00:12.34]First line\n[00:18.50]Second line');
+        const srt = parseDocument('clip.srt', '1\n00:00:01,000 --> 00:00:02,000\nSubtitle line');
+        const current = ref<ParsedDocument>(lrc);
+        const translations = ref<string[]>(['First line', '']);
+        const locate = vi.fn();
+        mount({setup: () => () => h(DocumentSegmentEditor, {
+            document: current.value,
+            translations: translations.value,
+            disabled: false,
+            'onLocate-segment': locate,
+        })});
+        await flush();
+        expect(textOf(editor())).toContain('00:12.34');
+        expect(textOf(editor())).not.toContain('undefined');
+        expect(textOf(editor())).toContain('document.pdfReading.editorSummary {"completed":1,"total":2}');
+        const reveal = find(node => node.tag === 'button' && textOf(node) === '校订译文', editor());
+        expect(String(reveal.props.class)).toContain('ghost-button');
+        expect(String(reveal.props.class)).toContain('compact-action');
+        expect(walk(editor()).some(node => node.props['aria-label'] === 'document.pdfReading.clearSearch')).toBe(false);
+        await fire(search(), 'input', {value: 'Second'});
+        expect(walk(editor()).filter(node => node.tag === 'textarea')).toHaveLength(1);
+        await fire(button('document.pdfReading.clearSearch', editor()), 'click');
+        expect(search().value).toBe('');
+        expect(walk(editor()).filter(node => node.props['data-segment-id'] !== undefined)).toHaveLength(2);
+        await fire(button('document.pdfReading.locateInReader', editor()), 'click');
+        expect(locate).toHaveBeenCalledWith(0);
+        current.value = srt;
+        translations.value = ['字幕译文'];
+        await flush();
+        expect(textOf(editor())).toContain('00:00:01,000 → 00:00:02,000');
+        current.value = {
+            ...parseDocument('section.txt', 'Body line'),
+            segments: [{id: 0, source: 'Body line', contextLabel: 'Section 1'}],
+        };
+        translations.value = ['正文译文'];
+        await flush();
+        expect(textOf(editor())).toContain('Section 1');
+    });
+
+    it('short-circuits work while active is false, preserves page across visibility toggles, bounds large page selectors and focuses requested segments', async () => {
+        apps.pop()!.unmount();
+        const huge = parseDocument('huge.json', JSON.stringify(Array.from({length: 4040}, (_, i) => `Item ${i}`)));
+        const active = ref(true);
+        const focusSegmentId = ref<number | null>(null);
+        const focusHandled = vi.fn();
+        const editorInstance = ref<{focusSegment?: (id: number) => Promise<void>} | null>(null);
+        const translations = ref<string[]>(Array.from({length: 4040}, (_, i) => i === 45 ? `Item ${i}` : ''));
+        mount({setup: () => () => h(DocumentSegmentEditor, {
+            ref: editorInstance,
+            document: huge,
+            translations: translations.value,
+            disabled: false,
+            active: active.value,
+            focusSegmentId: focusSegmentId.value,
+            'onFocus-handled': focusHandled,
+        })});
+        await flush();
+        const pageSelect = labelled('校订页码');
+        const options = walk(pageSelect).filter(node => node.tag === 'option');
+        expect(options.length).toBeLessThan(101);
+        expect(options[0].props.value).toBe(1);
+        expect(options.at(-1)!.props.value).toBe(101);
+
+        await fire(button('下一页', labelled('校订分页')), 'click');
+        expect(textOf(labelled('校订分页'))).toContain('第 2 / 101 页');
+
+        active.value = false;
+        await flush();
+        expect(walk(editor()).filter(node => node.props['data-segment-id'] !== undefined)).toHaveLength(0);
+        expect(textOf(editor())).toContain('document.pdfReading.editorSummary {"completed":0,"total":4040}');
+
+        active.value = true;
+        await flush();
+        expect(textOf(labelled('校订分页'))).toContain('第 2 / 101 页');
+        expect(walk(editor()).some(node => node.props['data-segment-id'] === 40)).toBe(true);
+
+        // Focus an identical-translation segment while a filter hides it (covers filter reset + reveal + focus without DOM focus fn).
+        await fire(search(), 'input', {value: 'Item 0'});
+        await vi.waitFor(() => {
+            expect(walk(editor()).filter(node => node.props['data-segment-id'] !== undefined)).toHaveLength(1);
+        });
+        focusSegmentId.value = 45;
+        await flush();
+        expect(search().value).toBe('');
+        expect(textOf(labelled('校订分页'))).toContain('第 2 / 101 页');
+        expect(textarea(45).value).toBe('Item 45');
+        expect(focusHandled).toHaveBeenCalledTimes(1);
+
+        // Switching away and back while focusSegmentId is still 45 must NOT re-trigger stale focus or clear user's search.
+        await fire(search(), 'input', {value: 'Item 45'});
+        active.value = false; await flush();
+        active.value = true; await flush();
+        expect(search().value).toBe('Item 45');
+        expect(focusHandled).toHaveBeenCalledTimes(1);
+
+        // Resetting focusSegmentId to null and setting the same ID again repeats focus cleanly.
+        focusSegmentId.value = null; await flush();
+        focusSegmentId.value = 42;
+        await flush();
+        expect(search().value).toBe('');
+        expect(textOf(labelled('校订分页'))).toContain('第 2 / 101 页');
+        expect(focusHandled).toHaveBeenCalledTimes(2);
+        const focusSpy = vi.fn();
+        (textarea(42) as any).focus = focusSpy;
+        focusSegmentId.value = null; await flush();
+        focusSegmentId.value = 42;
+        await flush();
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(focusHandled).toHaveBeenCalledTimes(3);
+
+        // Exposed focusSegment() also works directly without mutating props.
+        await editorInstance.value!.focusSegment!(42);
+        expect(focusSpy).toHaveBeenCalledTimes(2);
+
+        // Abort mid-flight after first nextTick (filter clear) when superseded by a newer focusSegment call.
+        await fire(search(), 'input', {value: 'Item 0'});
+        const superseded = editorInstance.value!.focusSegment!(45);
+        const latest = editorInstance.value!.focusSegment!(42);
+        await Promise.all([superseded, latest]);
+        await flush();
+        expect(textOf(labelled('校订分页'))).toContain('第 2 / 101 页');
+
+        // Abort mid-flight after second nextTick when active flips to false before focus completes.
+        const interrupted = editorInstance.value!.focusSegment!(42);
+        await nextTick();
+        active.value = false;
+        await interrupted;
+        active.value = true;
+        await flush();
+
+        // Suppress stale focus-handled emit if active flips to false before watcher finishes.
+        focusSegmentId.value = null; await flush();
+        focusSegmentId.value = 42;
+        await nextTick();
+        active.value = false;
+        await flush();
+        expect(focusHandled).toHaveBeenCalledTimes(3);
+
+        // Missing segment ID is ignored cleanly while still acknowledging focus-handled.
+        active.value = true;
+        focusSegmentId.value = 99999;
+        await flush();
+        expect(textOf(labelled('校订分页'))).toContain('第 2 / 101 页');
+        expect(focusHandled).toHaveBeenCalledTimes(4);
+    });
+
+    it('supports Ctrl/Cmd+Enter save and Escape close shortcuts with shortcut hint in PdfSourceEditor', async () => {
+        apps.pop()!.unmount();
+        const base = parseDocument('scan.txt', 'Recognized line');
+        const pdfDoc: ParsedDocument = {
+            ...base,
+            format: 'pdf',
+            binary: {
+                kind: 'pdf',
+                bytes: new Uint8Array([1, 2, 3]),
+                pages: [{
+                    pageNumber: 1,
+                    width: 612,
+                    height: 792,
+                    scanned: false,
+                    ocrRecognized: true,
+                    blocks: [{
+                        segmentIndex: 0,
+                        x: 10, y: 10, width: 200, height: 20,
+                        source: 'Recognized line',
+                        lines: [{text: 'Recognized line', x: 10, y: 10, width: 200, height: 20}],
+                    }],
+                }],
+            } as any,
+        };
+        const apply = vi.fn();
+        const close = vi.fn();
+        const disabled = ref(false);
+        mount({setup: () => () => h(PdfSourceEditor, {
+            document: pdfDoc,
+            pageNumber: 1,
+            blockIndex: 0,
+            disabled: disabled.value,
+            onApply: apply,
+            onClose: close,
+        })});
+        await flush();
+        expect(textOf(root)).toContain('document.pdfReading.saveShortcutHint');
+        const field = find(node => node.tag === 'textarea');
+        const keydown = (props: {key: string; ctrlKey?: boolean; metaKey?: boolean; isComposing?: boolean}) => {
+            const event = Object.assign(new Event('keydown', {cancelable: true}), {ctrlKey: false, metaKey: false, isComposing: false, ...props});
+            field.props.onKeydown(event);
+            return event;
+        };
+        const plain = keydown({key: 'a'});
+        expect(plain.defaultPrevented).toBe(false);
+        expect(apply).not.toHaveBeenCalled();
+
+        const imeEsc = keydown({key: 'Escape', isComposing: true});
+        expect(imeEsc.defaultPrevented).toBe(false);
+        expect(close).not.toHaveBeenCalled();
+
+        const ctrlSave = keydown({key: 'Enter', ctrlKey: true});
+        expect(ctrlSave.defaultPrevented).toBe(true);
+        expect(apply).toHaveBeenCalledWith(0, ['Recognized line']);
+
+        const cmdSave = keydown({key: 'Enter', metaKey: true});
+        expect(cmdSave.defaultPrevented).toBe(true);
+        expect(apply).toHaveBeenCalledTimes(2);
+
+        disabled.value = true;
+        await flush();
+        keydown({key: 'Enter', ctrlKey: true});
+        expect(apply).toHaveBeenCalledTimes(2);
+
+        const esc = keydown({key: 'Escape'});
+        expect(esc.defaultPrevented).toBe(true);
+        expect(close).toHaveBeenCalledOnce();
+    });
 });
 
 describe('document user actions: confirmation and task consumers', () => {
@@ -709,6 +1106,7 @@ describe('document user actions: confirmation and task consumers', () => {
         expect(ports.batch.mock.calls.map(call => call[1])).toEqual(['failed.txt', 'succeeded.txt', 'failed.txt']);
         expect(textOf(taskbar())).not.toContain('offline');
         await selectFile('succeeded.txt');
+        await fire(button('校订译文'), 'click');
         expect(textarea(0).value).toBe('T:Original text.');
     });
 
@@ -721,6 +1119,7 @@ describe('document user actions: confirmation and task consumers', () => {
         expect(ports.batch).not.toHaveBeenCalled();
         expect(textarea(0).value).toBe('reviewed first');
         await selectFile('pending.txt');
+        await fire(button('校订译文'), 'click');
         expect(textarea(0).value).toBe('');
     });
 
@@ -735,9 +1134,13 @@ describe('document user actions: confirmation and task consumers', () => {
         zone.props.onDrop(drop); await flush();
         await vi.waitFor(() => expect(textOf(root)).toContain('valid.txt'));
         expect(drop.defaultPrevented).toBe(true);
+        const enterButton = walk(root).find(node => node.props['data-testid'] === 'landing-confirm-enter');
+        if (enterButton) await fire(enterButton, 'click');
         expect(textOf(root)).toContain('暂不支持该文件格式');
         await fire(labelled('document.batch.remove invalid.exe'), 'click');
         expect(textOf(root)).not.toContain('invalid.exe');
+        const confirmEnter = walk(root).find(node => node.props['data-testid'] === 'landing-confirm-enter');
+        if (confirmEnter) await fire(confirmEnter, 'click');
         expect(textOf(taskbar())).toContain('valid.txt');
         expect(translateButton().props.disabled).toBe(false);
     });
@@ -754,6 +1157,7 @@ describe('document user actions: confirmation and task consumers', () => {
         await fire(labelled('document.batch.remove second.txt'), 'click');
         await fire(button('document.batch.remove', confirmation), 'click');
         expect(textOf(root)).not.toContain('second.txt');
+        await fire(button('校订译文'), 'click');
         expect(textarea(0).value).toBe('first reviewed');
     });
 
@@ -770,6 +1174,7 @@ describe('document user actions: confirmation and task consumers', () => {
         expect(textOf(root)).toContain('把文件拖到这里');
         expect(walk(root).some(node => node.tag === 'textarea')).toBe(false);
         await importFiles(file('new.txt'));
+        await fire(button('校订译文'), 'click');
         expect(textarea(0).value).toBe('');
     });
 
@@ -792,23 +1197,24 @@ describe('document user actions: confirmation and task consumers', () => {
         const content = Array.from({length: 18}, (_, i) => `Paragraph ${i}`).join('\n\n');
         await importFiles(file('resume.txt', content));
         const late = deferred<string[]>(['late 16', 'late 17']);
-        // 每批 8 段、三批同时在途：前两批完成并保留，第三批在暂停之后才返回。
-        ports.batch.mockResolvedValueOnce(Array.from({length: 8}, (_, i) => `kept ${i}`)).mockResolvedValueOnce(Array.from({length: 8}, (_, i) => `kept ${i + 8}`)).mockReturnValueOnce(late.promise);
+        // 一批 16 段完成并保留，余下两段在暂停之后才返回。
+        ports.batch.mockResolvedValueOnce(Array.from({length: 16}, (_, i) => `kept ${i}`)).mockReturnValueOnce(late.promise);
         await fire(translateButton(), 'click');
-        expect(ports.batch).toHaveBeenCalledTimes(3);
-        expect(ports.batch.mock.calls.map(call => call[0].length)).toEqual([8, 8, 2]);
-        expect(labelled('文档翻译进度').props['aria-valuenow']).toBe(88);
+        expect(ports.batch).toHaveBeenCalledTimes(2);
+        expect(ports.batch.mock.calls.map(call => call[0].length)).toEqual([16, 2]);
+        expect(labelled('document.translationProgress.label').props['aria-valuenow']).toBe(88);
         await fire(button('暂停翻译'), 'click');
-        const signal = ports.batch.mock.calls[2][2].signal;
+        const signal = ports.batch.mock.calls[1][2].signal;
         expect(signal.aborted).toBe(true);
         late.resolve(['late 16', 'late 17']); await flush();
         expect(textOf(taskbar())).toContain('已暂停');
+        await fire(button('校订译文'), 'click');
         expect(textarea(16).value).toBe('');
         await edit(0, 'manual kept');
         await fire(translateButton(), 'click');
         expect(ports.batch.mock.calls.at(-1)![0]).toEqual(['Paragraph 16', 'Paragraph 17']);
         expect(textarea(0).value).toBe('manual kept');
-        expect(labelled('文档翻译进度').props['aria-valuenow']).toBe(100);
+        expect(labelled('document.translationProgress.label').props['aria-valuenow']).toBe(100);
     });
 
     it('renders a retryable service failure and retries the actual missing document segment', async () => {
@@ -816,7 +1222,7 @@ describe('document user actions: confirmation and task consumers', () => {
         ports.batch.mockRejectedValueOnce(new Error('provider offline'));
         await fire(translateButton(), 'click');
         expect(textOf(taskbar())).toContain('第 1 段文档翻译失败：provider offline');
-        expect(textOf(translateButton())).toBe('重试翻译');
+        expect(textOf(translateButton())).toBe('document.translationRecovery.retry');
         await fire(translateButton(), 'click');
         expect(textOf(taskbar())).toContain('翻译完成');
         expect(textOf(taskbar())).not.toContain('provider offline');
@@ -831,7 +1237,7 @@ describe('document user actions: confirmation and task consumers', () => {
         await fire(translateButton(), 'click');
         // 没有点击任何按钮：页面仍在翻译，并说明正在等待重试及原因。
         await vi.waitFor(() => expect(textOf(taskbar())).toContain('429 rate limited'));
-        expect(textOf(taskbar())).toContain('翻译服务暂时没有响应，将自动重试'); expect(textOf(taskbar())).toContain('2s'); expect(textOf(taskbar())).toContain('正在翻译');
+        expect(textOf(taskbar())).toContain('翻译服务暂时没有响应，将自动重试'); expect(textOf(taskbar())).toContain('2s'); expect(textOf(taskbar())).toContain('document.translationProgress.waitingRetry');
         expect(waits).toEqual([2000]); expect(ports.batch).toHaveBeenCalledTimes(1);
         release!(); await vi.waitFor(() => expect(textOf(taskbar())).toContain('翻译完成'));
         expect(ports.batch).toHaveBeenCalledTimes(2); expect(textOf(taskbar())).not.toContain('429 rate limited');
@@ -842,6 +1248,71 @@ describe('document user actions: confirmation and task consumers', () => {
         await fire(translateButton(), 'click');
         await vi.waitFor(() => expect(textOf(taskbar())).toContain('第 1 段文档翻译失败：service unavailable'));
         expect(waits.slice(1)).toEqual([2000, 4000]); expect(textOf(taskbar())).toContain('翻译中断'); expect(textOf(taskbar())).not.toContain('将自动重试');
+    });
+
+    it('honors a 90-second rate-limit hint and completes the actual batch automatically without another click', async () => {
+        const pendingWait = deferred<void>(undefined), waits: number[] = [];
+        Object.assign(documentRetryBackoff, {maxWaitMs: defaultDocumentRetryWaitMs, sleep: (milliseconds: number) => {
+            waits.push(milliseconds); return pendingWait.promise;
+        }});
+        await importFiles(file('long-rate-limit.txt', 'First batched passage.\n\nSecond batched passage.'));
+        ports.batch.mockRejectedValueOnce(new TranslationRequestError(serializeTranslationError({
+            message: '429 rate limited, retry later', kind: 'rate-limit', retryable: true, statusCode: 429, retryAfterMs: 90_000,
+        })));
+        await fire(translateButton(), 'click');
+        await vi.waitFor(() => expect(waits).toEqual([90_000]));
+        expect(textOf(taskbar())).toContain('document.translationProgress.waitingRetry');
+        expect(textOf(taskbar())).toContain('将自动重试');
+        expect(textOf(taskbar())).toContain('90s');
+        expect(button('暂停翻译', taskbar()).props.disabled).not.toBe(true);
+        expect(ports.batch).toHaveBeenCalledOnce();
+        pendingWait.resolve();
+        await vi.waitFor(() => expect(textOf(taskbar())).toContain('翻译完成'));
+        expect(ports.batch).toHaveBeenCalledTimes(2);
+        expect(ports.batch.mock.calls[1][0]).toEqual(['First batched passage.', 'Second batched passage.']);
+        await fire(button('校订译文'), 'click');
+        expect(textarea(0).value).toBe('T:First batched passage.');
+        expect(textarea(1).value).toBe('T:Second batched passage.');
+        expect(textOf(taskbar())).not.toContain('将自动重试');
+    });
+
+    it('pauses a long rate-limit wait immediately and never sends a late retry even when the test sleep ignores abort', async () => {
+        const pendingWait = deferred<void>(undefined); let waitingSignal: AbortSignal | undefined;
+        Object.assign(documentRetryBackoff, {maxWaitMs: defaultDocumentRetryWaitMs, sleep: (_milliseconds: number, signal?: AbortSignal) => {
+            waitingSignal = signal; return pendingWait.promise;
+        }});
+        await importFiles(file('pause-long-wait.txt'));
+        ports.batch.mockRejectedValueOnce(new TranslationRequestError(serializeTranslationError({
+            message: '429 wait for quota', kind: 'rate-limit', retryable: true, statusCode: 429, retryAfterMs: 90_000,
+        })));
+        await fire(translateButton(), 'click');
+        await vi.waitFor(() => expect(textOf(taskbar())).toContain('90s'));
+        await fire(button('暂停翻译', taskbar()), 'click');
+        expect(waitingSignal?.aborted).toBe(true);
+        expect(textOf(taskbar())).toContain('已暂停');
+        expect(textOf(taskbar())).not.toContain('将自动重试');
+        expect(textOf(translateButton())).toBe('继续翻译');
+        pendingWait.resolve(); await flush();
+        expect(ports.batch).toHaveBeenCalledOnce();
+        await fire(button('校订译文'), 'click');
+        expect(textarea(0).value).toBe('');
+        expect(textOf(taskbar())).toContain('已暂停');
+    });
+
+    it('uses the ten-minute document waiting budget without spending ten real minutes', async () => {
+        expect(defaultDocumentRetryWaitMs).toBe(600_000);
+        expect(defaultDocumentRetryDurationMs).toBe(600_000);
+        const waits: number[] = [];
+        Object.assign(documentRetryBackoff, {maxWaitMs: defaultDocumentRetryWaitMs, sleep: async (milliseconds: number) => {waits.push(milliseconds);}});
+        await importFiles(file('ten-minute-budget.txt'));
+        ports.batch.mockRejectedValue(new Error('503 service temporarily unavailable'));
+        await fire(translateButton(), 'click');
+        await vi.waitFor(() => expect(textOf(taskbar())).toContain('翻译中断'));
+        expect(waits.reduce((total, milliseconds) => total + milliseconds, 0)).toBe(600_000);
+        expect(Math.max(...waits)).toBeLessThanOrEqual(60_000);
+        expect(waits.some(milliseconds => milliseconds === 60_000)).toBe(true);
+        expect(ports.batch).toHaveBeenCalledTimes(waits.length + 1);
+        expect(textOf(taskbar())).not.toContain('将自动重试');
     });
 
     it('turns a typed disabled-service result into pause before the configuration broadcast arrives', async () => {
@@ -865,6 +1336,7 @@ describe('document user actions: confirmation and task consumers', () => {
         await fire(button('document.batch.pause'), 'click');
         await selectFile('queue-second.txt');
         pending.resolve(['late']); await flush();
+        await fire(button('校订译文'), 'click');
         expect(textarea(0).value).toBe('');
         await selectFile('queue-first.txt');
         expect(textOf(taskbar())).toContain('已暂停');
@@ -872,6 +1344,7 @@ describe('document user actions: confirmation and task consumers', () => {
         await vi.waitFor(() => expect(textOf(root)).toContain('document.batch.completed {"count":2}'));
         await selectFile('queue-first.txt');
         expect(textOf(taskbar())).toContain('翻译完成');
+        await fire(button('校订译文'), 'click');
         expect(textarea(0).value).toBe('T:Original text.');
         expect(ports.batch).toHaveBeenCalledTimes(3);
     });
@@ -885,10 +1358,113 @@ describe('document user actions: confirmation and task consumers', () => {
         expect(textOf(root)).toContain('document.batch.externalSettings');
         expect(ports.batch).toHaveBeenCalledOnce();
         expect(language).not.toBe('fr');
+        await fire(button('校订译文'), 'click');
         expect(textarea(0).value).toBe('first snapshot');
         await selectFile('snapshot-second.txt');
         expect(textOf(taskbar())).toContain('准备就绪');
         await fire(translateButton(), 'click');
         expect(ports.batch.mock.calls.at(-1)![2].targetLanguage).toBe('fr');
+    });
+
+    it('emits save-memory and promote-glossary actions from DocumentSegmentEditor and renders per-segment busy/feedback', async () => {
+        const parsed = await parseDocument('terms.txt', 'Transformer');
+        const onSaveMemory = vi.fn();
+        const onPromoteGlossary = vi.fn();
+        const busyIds = ref<ReadonlySet<number>>(new Set());
+        const feedback = ref<Record<number, {kind: 'success' | 'error'; text: string}>>({});
+        const mountRoot = host('div');
+        const app = renderer.createApp({
+            render: () => h(DocumentSegmentEditor, {
+                document: parsed,
+                translations: ['变换器'],
+                disabled: false,
+                canSaveMemory: true,
+                canPromoteGlossary: true,
+                busyMemorySegmentIds: busyIds.value,
+                segmentMemoryFeedback: feedback.value,
+                onSaveMemory,
+                onPromoteGlossary,
+            }),
+        });
+        apps.push(app);
+        app.mount(mountRoot);
+        await flush();
+
+        const saveBtn = find(node => node.props['data-testid'] === 'segment-save-memory', mountRoot);
+        const promoteBtn = find(node => node.props['data-testid'] === 'segment-promote-glossary', mountRoot);
+        await fire(saveBtn, 'click');
+        await fire(promoteBtn, 'click');
+        expect(onSaveMemory).toHaveBeenCalledWith(0);
+        expect(onPromoteGlossary).toHaveBeenCalledWith(0);
+
+        busyIds.value = new Set([0]);
+        feedback.value = {0: {kind: 'success', text: 'Saved'}};
+        await flush();
+        expect(find(node => node.props['data-testid'] === 'segment-save-memory', mountRoot).props.disabled).toBe(true);
+        expect(find(node => node.props['data-testid'] === 'segment-promote-glossary', mountRoot).props.disabled).toBe(true);
+        const okFeedback = find(node => node.props['data-testid'] === 'segment-memory-feedback', mountRoot);
+        expect(okFeedback.props.role).toBe('status');
+        expect(textOf(okFeedback)).toBe('Saved');
+
+        busyIds.value = new Set();
+        feedback.value = {0: {kind: 'error', text: 'Failed'}};
+        await flush();
+        const errFeedback = find(node => node.props['data-testid'] === 'segment-memory-feedback', mountRoot);
+        expect(errFeedback.props.role).toBe('alert');
+        expect(textOf(errFeedback)).toBe('Failed');
+    });
+
+    it('supports unified split-button direct download, mutual menu exclusion, Escape/outside dismissal, and full retranslation', async () => {
+        await importFiles(file('split-demo.txt', 'First paragraph.\n\nSecond paragraph.'));
+        await fire(translateButton(), 'click');
+        await vi.waitFor(() => expect(ports.batch).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(find(node => node.props['data-testid'] === 'download-split-primary', taskbar()).props.disabled).toBe(false));
+
+        // 1. Direct click on Download split primary exports bilingual immediately without opening modal.
+        await fire(find(node => node.props['data-testid'] === 'download-split-primary', taskbar()), 'click');
+        await vi.waitFor(() => expect(blobs).toHaveLength(1));
+        expect(anchors[0].download).toBe('split-demo.bilingual.txt');
+        expect(dialog('download-document-heading').open).toBe(false);
+        const bilingualContent = await blobs[0].text();
+        expect(bilingualContent).toContain('First paragraph.');
+        expect(bilingualContent).toContain('T:First paragraph.');
+
+        // 2. Download caret opens menu; clicking Translate caret enforces mutual exclusion.
+        await fire(find(node => node.props['data-testid'] === 'download-split-caret', taskbar()), 'click');
+        expect(walk(root).some(node => node.props['data-testid'] === 'download-split-menu')).toBe(true);
+        await fire(find(node => node.props['data-testid'] === 'translate-split-caret', taskbar()), 'click');
+        expect(walk(root).some(node => node.props['data-testid'] === 'download-split-menu')).toBe(false);
+        expect(walk(root).some(node => node.props['data-testid'] === 'translate-split-menu')).toBe(true);
+
+        // 3. Escape dismisses open split menu without exiting focus mode.
+        win.dispatchEvent(Object.assign(new Event('keydown', {cancelable: true}), {key: 'Escape'}));
+        await flush();
+        expect(walk(root).some(node => node.props['data-testid'] === 'translate-split-menu')).toBe(false);
+
+        // 4. Outside pointerdown dismisses open split menu.
+        await fire(find(node => node.props['data-testid'] === 'download-split-caret', taskbar()), 'click');
+        expect(walk(root).some(node => node.props['data-testid'] === 'download-split-menu')).toBe(true);
+        win.dispatchEvent(new Event('pointerdown'));
+        await flush();
+        expect(walk(root).some(node => node.props['data-testid'] === 'download-split-menu')).toBe(false);
+
+        // 5. Download caret menu can export translated-only directly.
+        await fire(find(node => node.props['data-testid'] === 'download-split-caret', taskbar()), 'click');
+        await fire(find(node => node.props['data-testid'] === 'download-menu-translated', taskbar()), 'click');
+        await vi.waitFor(() => expect(blobs).toHaveLength(2));
+        expect(anchors[1].download).toBe('split-demo.translated.txt');
+        const translatedContent = await blobs[1].text();
+        expect(translatedContent).toContain('T:First paragraph.');
+        expect(translatedContent).not.toContain('\nFirst paragraph.');
+
+        // 6. Translate caret menu "retranslate all" clears old translations and starts fresh translation.
+        ports.batch.mockImplementationOnce(async (sources: string[]) => sources.map(source => `R:${source}`));
+        await fire(find(node => node.props['data-testid'] === 'translate-split-caret', taskbar()), 'click');
+        await fire(find(node => node.props['data-testid'] === 'translate-menu-retranslate-all', taskbar()), 'click');
+        await vi.waitFor(() => expect(ports.batch).toHaveBeenCalledTimes(2));
+        await vi.waitFor(() => expect(textOf(taskbar())).toContain('翻译完成'));
+        await fire(button('校订译文'), 'click');
+        expect(textarea(0).value).toBe('R:First paragraph.');
+        expect(textarea(1).value).toBe('R:Second paragraph.');
     });
 });

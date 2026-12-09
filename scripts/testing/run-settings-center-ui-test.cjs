@@ -2,6 +2,7 @@
 const {guardBrowserClose} = require('./owned-browser-close.cjs');
 const {waitForAsyncCondition} = require('./wait-for-async-condition.cjs');
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -70,32 +71,33 @@ function contrastRatio(foreground, background) {
 const expectedNavigation = [
   ['settings-general', '通用设置'],
   ['settings-services', '翻译服务'],
-  ['settings-translation', '翻译设置'],
-  ['settings-interface', '界面风格'],
+  ['settings-interface', '外观与界面'],
+  ['settings-translation', '网页翻译'],
+  ['settings-interactions', '悬浮球与右键'],
   ['settings-selection', '划词翻译'],
-  ['settings-image-translation', '图片/漫画翻译'],
-  ['settings-video', '视频字幕翻译'],
-  ['settings-writing', '写作助手'],
+  ['settings-writing', '输入与写作'],
+  ['settings-image-translation', '图片与漫画'],
+  ['settings-video', '视频字幕'],
+  ['settings-sites', '网站规则'],
+  ['settings-glossary', '术语库'],
   ['settings-translation-center', '翻译中心'],
   ['settings-vocabulary', '学习中心'],
-  ['settings-glossary', '术语库'],
-  ['settings-sites', '网站规则'],
   ['settings-translation-stats', '翻译统计'],
-  ['settings-advanced', '高级选项'],
+  ['settings-advanced', '高级与隐私'],
   ['settings-data', '备份与恢复'],
   ['settings-about', '关于流畅阅读'],
 ];
 const expectedNavigationGroups = [
-  ['基础配置', ['settings-general', 'settings-services', 'settings-translation', 'settings-interface']],
-  ['专项翻译', ['settings-selection', 'settings-image-translation', 'settings-video']],
-  ['工具与学习', ['settings-writing', 'settings-translation-center', 'settings-vocabulary', 'settings-glossary', 'settings-sites', 'settings-translation-stats']],
+  ['基础配置', ['settings-general', 'settings-services', 'settings-interface']],
+  ['翻译与交互', ['settings-translation', 'settings-interactions', 'settings-selection', 'settings-writing', 'settings-image-translation', 'settings-video']],
+  ['规则与工具', ['settings-sites', 'settings-glossary', 'settings-translation-center', 'settings-vocabulary', 'settings-translation-stats']],
   ['系统与数据', ['settings-advanced', 'settings-data', 'settings-about']],
 ];
 const settingsNavigationSelector = 'nav[aria-label="设置分类"] button[data-section]';
 // 默认四项；用例显式添加译文显示后，完整皮肤矩阵必须保留全部五项。
 const expectedExpandedQuickFeatureCount = 5;
-const modelUsageAverageSelector = '#settings-model-usage section.usage-average-card';
-const modelUsageRequestLogSelector = '#settings-model-usage section.usage-request-log-card';
+const modelUsageAverageSelector = '#settings-model-usage section.usage-composition-card';
+const modelUsageRequestLogSelector = '#settings-model-usage section.fr-stats-disclosure';
 const expectedDefaultServiceDescription = '未单独指定方案时，全文、悬浮和划词翻译使用此服务';
 function matchesAboutSupportQrBounds(bounds, availableWidth) {
   // 赞赏图片应填满卡片内容宽度，桌面与窄屏都按实际可用空间判断。
@@ -131,11 +133,12 @@ function resolveSolidBackground(layers) {
   }
   return null;
 }
-const expectedGeneralGroups = ['基础配置', '翻译服务选择', '网页辅助', '基本偏好'];
+const expectedGeneralGroups = ['基础配置', '基本偏好'];
 const expectedGeneralSubgroups = [];
-const expectedInterfaceGroups = ['译文样式', '逐句高亮样式', '界面与弹窗', '动画与加载效果', '菜单栏布局', '界面字体'];
-// 划词触发、翻译卡片与朗读均在划词页；阅读辅助保留在翻译设置首项。
-const expectedTranslationGroups = ['阅读辅助', '鼠标悬浮翻译', '输入框翻译', '全文翻译', '右键菜单', '悬浮球进阶设置', '段落复制', '局部翻译', '不翻译的语言'];
+const expectedInterfacePanelOrder = ['translation', 'skin', 'motion', 'layout', 'font'];
+const expectedInterfaceGroups = ['译文样式', '界面与弹窗', '翻译加载样式', '菜单栏布局', '界面字体'];
+// 网页翻译聚焦全文、悬浮与局部、阅读辅助与不翻译的语言；悬浮球与右键独立分区。
+const expectedTranslationGroups = ['全文翻译', '鼠标悬浮翻译', '局部翻译', '双语逐句高亮', '智能高亮', '段落复制', '不翻译的语言'];
 const expectedLoadingStyles = [
   ['ring', '柔和圆环'],
   ['minimal', '简洁'],
@@ -152,7 +155,18 @@ const expectedLoadingStyles = [
   ['typing', '打字光标'],
   ['scan', '扫描线'],
   ['signal', '信号柱'],
+  ['star', '闪耀星星'],
+  ['rainbow', '彩虹桥'],
+  ['prism', '彩虹光环'],
+  ['windmill', '彩色风车'],
+  ['sakura', '樱花旋转'],
+  ['heart', '心动节拍'],
+  ['candy', '糖果彩豆'],
+  ['aurora', '极光流转'],
+  ['none', '无'],
 ];
+const expectedAnimatedLoadingStyles = expectedLoadingStyles.filter(([value]) => value !== 'none');
+const lastAnimatedLoadingStyle = expectedAnimatedLoadingStyles.at(-1)[0];
 const configDatabaseName = 'FluentReadConfiguration';
 const expectedEncryptedRecordKeys = [
   'local:config',
@@ -240,6 +254,9 @@ async function assertTestBrowserRemainsBackground(context, label) {
 
 // 桌面点击真实侧栏入口，窄屏选择生产移动导航；不绕过用户导航写 hash。
 async function selectSettingsSection(page, sectionId, panelId) {
+  // 重载后的默认 HTML 可能先于响应式样式出现；等导航布局可见后再判断桌面/移动入口。
+  await page.locator('.settings-app > .sidebar').waitFor({state: 'visible', timeout});
+  await page.waitForFunction(() => [...document.querySelectorAll('select.mobile-settings-navigation, nav[aria-label="设置分类"] .nav-group-toggle')].some(node => node.getClientRects().length > 0));
   const mobile = page.locator('select.mobile-settings-navigation');
   if (await mobile.isVisible()) {
     await mobile.selectOption(sectionId);
@@ -253,7 +270,16 @@ async function selectSettingsSection(page, sectionId, panelId) {
   }
   await page.locator(`${settingsNavigationSelector}[data-section="${sectionId}"][aria-current="page"]`)
     .waitFor({state: 'attached', timeout});
-  if (panelId) await page.locator(`.settings-page-tabs button[data-settings-category="${panelId}"]`).click();
+  if (panelId) {
+    // 用量页仍是互斥分类；连续表单用真实锚点定位，不能假定 SettingsPanel 会隐藏其他分组。
+    const panelButton = page.locator(`.settings-page-tabs button[data-settings-category="${panelId}"], .settings-page-tabs button[data-settings-anchor-link="${panelId}"]`);
+    await panelButton.click();
+    await page.waitForFunction(id => {
+      const category = document.querySelector(`.settings-page-tabs button[data-settings-category="${id}"]`);
+      const anchor = document.querySelector(`.settings-page-tabs button[data-settings-anchor-link="${id}"]`);
+      return category?.getAttribute('aria-current') === 'true' || anchor?.getAttribute('aria-current') === 'location';
+    }, panelId, {timeout});
+  }
 }
 
 function inspectSettingsNavigationVisibility() {
@@ -600,32 +626,85 @@ async function verifyInterfaceDesignMatrix(page, skin, report) {
 }
 
 async function verifyBilingualHighlightPreview(page) {
-  // 阅读辅助拥有开关与交互预览；样式页保留独立外观预览。
+  // 阅读辅助显示当前样式并直达样式页；“无”和原样式共同控制高亮，不再有独立开关。
   await selectSettingsSection(page, 'settings-translation');
   const reading = page.locator('#settings-translation .reading-assistance-settings');
   const preview = reading.getByTestId('bilingual-highlight-preview');
   const source = preview.getByTestId('bilingual-highlight-preview-source');
   const translation = preview.getByTestId('bilingual-highlight-preview-translation');
-  const toggle = reading.getByRole('switch', {name: '双语逐句高亮', exact: true});
+  const styleLink = reading.getByTestId('open-sentence-highlight-styles');
+  const currentStyleLabel = reading.getByTestId('current-sentence-highlight-style');
   await preview.waitFor({state: 'visible', timeout});
-  if (await source.count() !== 1 || await translation.count() !== 1 || await toggle.count() !== 1) {
-    throw new Error('双语逐句高亮预览缺少唯一的原文、译文或开关');
+  if (await source.count() !== 1 || await translation.count() !== 1 || await styleLink.count() !== 1
+    || await currentStyleLabel.count() !== 1 || await reading.getByRole('switch', {name: '双语逐句高亮', exact: true}).count() !== 0) {
+    throw new Error('双语逐句高亮预览缺少唯一的原文、译文、当前样式入口，或保留了旧开关');
   }
   const firstGroup = (await page.locator('#settings-translation .settings-group-heading h2').first().innerText()).trim();
   if (firstGroup !== '阅读辅助') throw new Error(`翻译设置第一组不是阅读辅助：${firstGroup}`);
-
+  const readHighlightSettings = () => page.evaluate(async () => {
+    const response = await chrome.runtime.sendMessage({type: 'configStorageRead', key: 'local:config'});
+    if (response?.success !== true) throw new Error(response?.error || '无法读取逐句高亮配置');
+    const config = typeof response.value === 'string' ? JSON.parse(response.value) : response.value;
+    return {
+      enabled: config.bilingualSentenceHighlightEnabled,
+      style: config.bilingualSentenceHighlightStyle,
+      profile: config.activeSentenceHighlightProfileId,
+      appearance: config.bilingualSentenceHighlightAppearance,
+    };
+  });
+  const initialSettings = await readHighlightSettings();
+  const initialEnabled = initialSettings.enabled;
+  if (typeof initialEnabled !== 'boolean'
+    || await preview.getAttribute('data-bilingual-highlight-enabled') !== String(initialEnabled)) {
+    throw new Error(`逐句高亮预览与已保存配置不一致：${JSON.stringify(initialSettings)}`);
+  }
+  const styleNavigation = [];
   const setEnabled = async (enabled) => {
-    if ((await toggle.getAttribute('aria-checked') === 'true') === enabled) return;
-    await toggle.locator('..').click();
+    if (await preview.getAttribute('data-bilingual-highlight-enabled') === String(enabled)) return;
+    await styleLink.click();
+    const styles = page.locator('#translation-sentence-highlight-style');
+    await styles.waitFor({state: 'visible', timeout});
+    if (await page.locator(`${settingsNavigationSelector}[data-section="settings-interface"]`).getAttribute('aria-current') !== 'page'
+      || await styles.locator('.sentence-highlight-options[role="radiogroup"] [role="radio"]').count() !== 9) {
+      throw new Error('阅读辅助的样式入口没有导航到包含八种预设和“无”的逐句高亮选择器');
+    }
+    const selection = enabled
+      ? initialSettings.profile
+        ? styles.locator(`.sentence-highlight-saved-card[data-profile-id="${initialSettings.profile}"]`)
+        : styles.locator(`.sentence-highlight-options [data-highlight-style="${initialSettings.style}"]`)
+      : styles.locator('.sentence-highlight-options [data-highlight-style="none"]');
+    const selectedLabel = (await selection.locator('strong').innerText()).trim();
+    await selection.click();
+    await page.waitForFunction(({enabled, style, profile}) => {
+      const selected = enabled
+        ? profile
+          ? document.querySelector(`#translation-sentence-highlight-style .sentence-highlight-saved-card[data-profile-id="${profile}"]`)
+          : document.querySelector(`#translation-sentence-highlight-style .sentence-highlight-options [data-highlight-style="${style}"]`)
+        : document.querySelector('#translation-sentence-highlight-style [data-highlight-style="none"]');
+      return selected?.getAttribute('aria-checked') === 'true';
+    }, {enabled, style: initialSettings.style, profile: initialSettings.profile}, {timeout});
+    await waitForAsyncCondition(async () => {
+      const stored = await readHighlightSettings();
+      return stored.enabled === enabled && stored.style === initialSettings.style && stored.profile === initialSettings.profile
+        && JSON.stringify(stored.appearance) === JSON.stringify(initialSettings.appearance);
+    }, {timeoutMs: timeout, pollingMs: 100, message: '关闭或恢复逐句高亮没有持久化，或覆盖了关闭前的样式与外观'});
+    await selectSettingsSection(page, 'settings-translation', 'reading');
+    await preview.waitFor({state: 'visible', timeout});
     await page.waitForFunction(expected => document.querySelector('#settings-translation .reading-assistance-settings [data-testid="bilingual-highlight-preview"]')
       ?.getAttribute('data-bilingual-highlight-enabled') === expected, String(enabled), {timeout});
+    if ((await currentStyleLabel.innerText()).trim() !== selectedLabel
+      || await currentStyleLabel.getAttribute('title') !== selectedLabel
+      || !(await styleLink.getAttribute('aria-label'))?.endsWith(`: ${selectedLabel}`)) {
+      throw new Error(`阅读辅助没有准确显示当前高亮样式：${JSON.stringify({enabled, selectedLabel})}`);
+    }
+    await preview.scrollIntoViewIfNeeded();
+    styleNavigation.push({enabled, selectedLabel, rememberedStyle: initialSettings.style, rememberedProfile: initialSettings.profile, saved: true});
   };
   const readState = () => preview.evaluate(element => ({
     highlighted: [...element.querySelectorAll('.is-sentence-highlighted')].map(node => node.textContent.trim()),
     rect: (({x, y, width, height}) => ({x, y, width, height}))(element.getBoundingClientRect()),
   }));
   await preview.scrollIntoViewIfNeeded();
-  const initialEnabled = await toggle.getAttribute('aria-checked') === 'true';
   await setEnabled(false);
   await page.mouse.move(0, 0);
   const before = await readState();
@@ -669,6 +748,8 @@ async function verifyBilingualHighlightPreview(page) {
 
   return {
     initialEnabled,
+    initialSettings,
+    styleNavigation,
     disabledHover,
     sourceHover,
     translationHover,
@@ -762,33 +843,27 @@ async function seedModelUsageFixture(page) {
       statusCode: 200,
     };
     const events = [
-      {...base, id: 'ui-kimi-today', startedAt: now - 1000, serviceId: 'moonshot', configuredModel: 'kimi-k2.6', actualModel: 'kimi-k2.6', model: 'kimi-k2.6', inputTokens: 120, outputTokens: 80, totalTokens: 200, cachedInputTokens: 20},
-      {...base, id: 'ui-kimi-yesterday', startedAt: localDay(1), serviceId: 'moonshot', configuredModel: 'kimi-k2.6', actualModel: 'kimi-k2.6', model: 'kimi-k2.6', inputTokens: 180, outputTokens: 120, totalTokens: 300},
-      {...base, id: 'ui-openai-five-days', startedAt: localDay(5), serviceId: 'openai', configuredModel: 'gpt-5.6-luna', actualModel: 'gpt-5.6-luna', model: 'gpt-5.6-luna', inputTokens: 100, outputTokens: 50, totalTokens: 150},
-      {...base, id: 'ui-kimi-ten-days', startedAt: localDay(10), serviceId: 'moonshot', configuredModel: 'kimi-k3', actualModel: 'kimi-k3', model: 'kimi-k3', inputTokens: 420, outputTokens: 180, totalTokens: 600},
-      {...base, id: 'ui-kimi-unreported', startedAt: now - 500, serviceId: 'moonshot', configuredModel: 'kimi-k2.6', actualModel: 'kimi-k2.6', model: 'kimi-k2.6', usageAvailability: 'unreported'},
-      {...base, id: 'ui-deepseek-error', startedAt: now - 250, serviceId: 'deepseek', configuredModel: 'deepseek-chat', actualModel: 'deepseek-chat', model: 'deepseek-chat', outcome: 'error', usageAvailability: 'unreported', statusCode: 429},
+      {...base, id: 'ui-kimi-today', startedAt: now - 1000, serviceId: 'moonshot', configuredModel: 'kimi-k2.6', actualModel: 'kimi-k2.6', inputTokens: 120, outputTokens: 80, totalTokens: 200, cachedInputTokens: 20},
+      {...base, id: 'ui-kimi-yesterday', startedAt: localDay(1), serviceId: 'moonshot', configuredModel: 'kimi-k2.6', actualModel: 'kimi-k2.6', inputTokens: 180, outputTokens: 120, totalTokens: 300},
+      {...base, id: 'ui-openai-five-days', startedAt: localDay(5), serviceId: 'openai', configuredModel: 'gpt-5.6-luna', actualModel: 'gpt-5.6-luna', inputTokens: 100, outputTokens: 50, totalTokens: 150},
+      {...base, id: 'ui-kimi-ten-days', startedAt: localDay(10), serviceId: 'moonshot', configuredModel: 'kimi-k3', actualModel: 'kimi-k3', inputTokens: 420, outputTokens: 180, totalTokens: 600},
+      {...base, id: 'ui-kimi-unreported', startedAt: now - 500, serviceId: 'moonshot', configuredModel: 'kimi-k2.6', actualModel: 'kimi-k2.6', usageAvailability: 'unreported'},
+      {...base, id: 'ui-deepseek-error', startedAt: now - 250, serviceId: 'deepseek', configuredModel: 'deepseek-chat', actualModel: 'deepseek-chat', outcome: 'error', usageAvailability: 'unreported', statusCode: 429},
     ];
 
-    const database = await new Promise((resolve, reject) => {
-      const request = indexedDB.open('FluentReadModelUsage');
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+    const resetResponse = await chrome.runtime.sendMessage({type: 'modelUsage', action: 'reset'});
+    if (resetResponse?.success !== true) throw new Error(`重置模型用量夹具失败：${JSON.stringify(resetResponse)}`);
+    const importResponse = await chrome.runtime.sendMessage({
+      type: 'modelUsage',
+      action: 'import',
+      document: {
+        format: 'fluentread-model-usage',
+        version: 1,
+        exportedAt: now,
+        events,
+      },
     });
-    try {
-      if (!database.objectStoreNames.contains('events')) throw new Error('模型用量 events 表未创建');
-      await new Promise((resolve, reject) => {
-        const transaction = database.transaction('events', 'readwrite');
-        const store = transaction.objectStore('events');
-        store.clear();
-        for (const event of events) store.put(event);
-        transaction.oncomplete = () => resolve();
-        transaction.onerror = () => reject(transaction.error);
-        transaction.onabort = () => reject(transaction.error);
-      });
-    } finally {
-      database.close();
-    }
+    if (importResponse?.success !== true) throw new Error(`导入模型用量夹具失败：${JSON.stringify(importResponse)}`);
     return {
       eventCount: events.length,
       allTokens: 1250,
@@ -859,10 +934,11 @@ async function seedVocabularyBackupFixture(page) {
 
 async function appendModelUsageRefreshEvent(page) {
   return page.evaluate(async () => {
+    const now = Date.now();
     const event = {
       schemaVersion: 1,
       id: 'ui-return-refresh',
-      startedAt: Date.now() - 100,
+      startedAt: now - 100,
       durationMs: 360,
       serviceId: 'openai',
       configuredModel: 'gpt-5.6-luna',
@@ -878,22 +954,17 @@ async function appendModelUsageRefreshEvent(page) {
       cachedInputTokens: 0,
       reasoningTokens: 0,
     };
-    const database = await new Promise((resolve, reject) => {
-      const request = indexedDB.open('FluentReadModelUsage');
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+    const response = await chrome.runtime.sendMessage({
+      type: 'modelUsage',
+      action: 'import',
+      document: {
+        format: 'fluentread-model-usage',
+        version: 1,
+        exportedAt: now,
+        events: [event],
+      },
     });
-    try {
-      await new Promise((resolve, reject) => {
-        const transaction = database.transaction('events', 'readwrite');
-        transaction.objectStore('events').put(event);
-        transaction.oncomplete = () => resolve();
-        transaction.onerror = () => reject(transaction.error);
-        transaction.onabort = () => reject(transaction.error);
-      });
-    } finally {
-      database.close();
-    }
+    if (!response?.success) throw new Error(response?.error || '追加模型用量刷新事件失败');
     return {deltaTokens: event.totalTokens};
   });
 }
@@ -1067,17 +1138,14 @@ function assertCompleteBackupEnvelope(value, sentinels, options = {}) {
 }
 
 async function downloadCompleteBackup(page, includePrivateContext = false) {
-  const downloadPromise = page.waitForEvent('download', {timeout});
   await page.getByRole('button', {name: '导出备份', exact: true}).click();
   const contextDialog = page.locator('.el-message-box:visible');
-  await contextDialog.getByText('是否包含单词上下文？', {exact: true}).waitFor({state: 'visible', timeout});
-  for (const label of ['不包含并导出', '包含并导出']) {
-    await contextDialog.getByRole('button', {name: label, exact: true}).waitFor({state: 'visible', timeout});
-  }
-  await contextDialog.getByRole('button', {
-    name: includePrivateContext ? '包含并导出' : '不包含并导出',
-    exact: true,
-  }).click();
+  const contextOption = contextDialog.locator('.fr-backup-export-option input[type="checkbox"]');
+  await contextOption.waitFor({state: 'visible', timeout});
+  if (await contextOption.isChecked()) throw new Error('完整备份默认包含了私人上下文');
+  await contextOption.setChecked(includePrivateContext);
+  const downloadPromise = page.waitForEvent('download', {timeout});
+  await contextDialog.getByRole('button', {name: '导出备份', exact: true}).click();
   const download = await downloadPromise;
   const downloadedPath = await download.path();
   if (!downloadedPath) throw new Error('完整备份下载未产生可读文件');
@@ -1301,7 +1369,9 @@ async function verifyIndependentAreaSettings(page, context, extensionOrigin, rep
   const areaDrawer = popup.locator('.drawer-surface');
   await areaDrawer.getByRole('heading', {name: '图片翻译', exact: true}).waitFor({state: 'visible', timeout});
   if (await areaDrawer.getByRole('switch', {name: '启用或关闭圈选翻译'}).getAttribute('aria-checked') !== 'true') throw new Error('Popup 没有同步圈选开关');
-  if (!await areaDrawer.getByTestId('area-translation-demo').isVisible() || !(await areaDrawer.locator('.image-method-shortcut').innerText()).includes('Shift+Z')) throw new Error('Popup 图片抽屉缺少圈选快捷键与操作示例');
+  const areaDemo = areaDrawer.getByTestId('area-translation-demo');
+  const areaShortcut = await areaDemo.locator('.area-hotkey kbd').allTextContents();
+  if (!await areaDemo.isVisible() || areaShortcut.join('+') !== 'Shift+Z') throw new Error(`Popup 图片抽屉缺少圈选快捷键与操作示例：${JSON.stringify(areaShortcut)}`);
   report.screenshots.push(await screenshot(popup, 'popup-area-independent-drawer.png'));
   await areaDrawer.getByRole('button', {name: '关闭', exact: true}).click();
   await popup.locator('[data-popup-quick-feature="image"]').click();
@@ -1428,9 +1498,16 @@ async function main() {
     report.focusPolicy = launched.focusPolicy;
     report.windowPlacement = launched.windowPlacement;
     const {context} = launched;
-    let workers = context.serviceWorkers().filter(worker => worker.url().startsWith('chrome-extension://'));
-    if (workers.length === 0) workers = [await context.waitForEvent('serviceworker', {timeout})];
-    const extensionId = new URL(workers[0].url()).host;
+    const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, 'manifest.json'), 'utf8'));
+    const expectedOrigin = manifest.key
+      ? `chrome-extension://${[...crypto.createHash('sha256').update(Buffer.from(manifest.key, 'base64')).digest('hex').slice(0, 32)].map(char => String.fromCharCode(97 + parseInt(char, 16))).join('')}`
+      : null;
+    const isTargetWorker = worker => expectedOrigin
+      ? worker.url().startsWith(`${expectedOrigin}/`)
+      : worker.url().startsWith('chrome-extension://');
+    const targetWorker = context.serviceWorkers().find(isTargetWorker)
+      || await context.waitForEvent('serviceworker', {predicate: isTargetWorker, timeout});
+    const extensionId = new URL(targetWorker.url()).host;
     const extensionOrigin = `chrome-extension://${extensionId}`;
     const attachPageDiagnostics = targetPage => {
       targetPage.on('pageerror', error => errors.push(`pageerror: ${error.message}`));
@@ -1520,7 +1597,10 @@ async function main() {
       if (await activeButtons.count() !== 1 || await activeButtons.first().getAttribute('data-section') !== id) {
         throw new Error(`${id} 导航激活状态异常`);
       }
-      const anchor = page.locator(`#${id}`);
+      // 统计页会保留上次选择的总览/模型用量分类，导航验收应读取当前唯一可见的面板。
+      const anchor = id === 'settings-translation-stats'
+        ? page.locator('#settings-translation-stats:visible, #settings-model-usage:visible') : page.locator(`#${id}`);
+      await anchor.waitFor({state: 'visible', timeout});
       if (await anchor.count() !== 1 || !await anchor.isVisible()) throw new Error(`页面锚点不可见：${id}`);
       if (id === 'settings-image-translation') {
         await openSharedOcrResources(page);
@@ -1622,7 +1702,7 @@ async function main() {
           throw new Error('关于页仍显示多余的原图文字链接');
         }
         const supportCopy = await supportPanel.innerText();
-        if (!supportCopy.includes('FluentRead的发展离不开社区的慷慨支持，你可以通过微信赞赏或Ko-fi支持我们。')) {
+        if (!supportCopy.includes('流畅阅读的发展离不开社区的慷慨支持，你可以通过微信赞赏或Ko-fi支持我们。')) {
           throw new Error('关于页赞赏说明没有使用当前中文 i18n 文案');
         }
         if (await anchor.locator('.about-feature-list').count() !== 0) {
@@ -1630,8 +1710,12 @@ async function main() {
         }
         report.assertions.aboutSupportArea = true;
       }
-      const visiblePageHeadings = await page.locator('.workspace > .settings-content-title:visible').count();
-      if (visiblePageHeadings !== 1) throw new Error(`${id} 页面级标题数量异常：${visiblePageHeadings}`);
+      const workspace = page.locator('main.workspace');
+      const pageTitle = (await workspace.getAttribute('aria-label'))?.trim();
+      if (!pageTitle) throw new Error(`${id} 缺少页面级辅助技术名称`);
+      if (await workspace.locator(':scope > h1, .settings-content-title').count()) {
+        throw new Error(`${id} 仍有重复页面标题行`);
+      }
       if (await page.locator('.card-intro:visible').count() !== 0) throw new Error(`${id} 仍有重复 card intro`);
       const metrics = await page.evaluate(() => ({
         horizontalOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
@@ -1641,7 +1725,7 @@ async function main() {
       if (metrics.horizontalOverflow) throw new Error(`${id} 出现横向滚动：${JSON.stringify(metrics)}`);
       const file = `settings-${String(index + 1).padStart(2, '0')}-${id}.png`;
       report.screenshots.push(await screenshot(page, file));
-      report.navigation.push({id, label, title: (await page.locator('.workspace > .settings-content-title').textContent())?.trim(), metrics});
+      report.navigation.push({id, label, title: pageTitle, metrics});
     }
     page = await verifyIndependentAreaSettings(page, context, extensionOrigin, report, attachPageDiagnostics);
     report.assertions.navigation = true;
@@ -1687,83 +1771,181 @@ async function main() {
     report.informationArchitecture.legacyNavigationCases = legacyNavigationCases;
     report.assertions.interfaceSearchAndLegacyNavigation = true;
 
-    // 界面布局中的段落加载样式必须用真实运行时指示器预览，并经统一配置链路持久化。
-    await selectSettingsSection(page, 'settings-interface');
-    const loadingStyleGroup = page.locator('.settings-section:visible .settings-group').filter({hasText: '动画与加载效果'});
-    await loadingStyleGroup.waitFor({state: 'visible', timeout});
-    const loadingStyleCards = loadingStyleGroup.locator('.loading-style-option');
-    const loadingStyleContract = await loadingStyleCards.evaluateAll(cards => cards.map(card => ({
-      value: card.querySelector('input[type="radio"]')?.value,
-      label: card.querySelector('.loading-style-copy strong')?.textContent?.trim(),
-      description: card.querySelector('.loading-style-copy small')?.textContent?.trim(),
-      previewStyle: card.querySelector('.fluent-read-loading')?.getAttribute('data-fr-loading-style'),
+    // 界面风格是连续表单；动画锚点只定位当前面板，单层选择器同时承担动画开关。
+    await selectSettingsSection(page, 'settings-interface', 'motion');
+    const loadingStylePanel = page.locator('#settings-interface [data-settings-panel="motion"]');
+    await loadingStylePanel.waitFor({state: 'visible', timeout});
+    const interfacePanelContract = await page.locator('#settings-interface > [data-settings-panel]').evaluateAll(panels => panels.map(panel => ({
+      name: panel.getAttribute('data-settings-panel'),
+      visible: panel.getClientRects().length > 0,
     })));
-    if (JSON.stringify(loadingStyleContract.map(item => [item.value, item.label])) !== JSON.stringify(expectedLoadingStyles)
-      || loadingStyleContract.some(item => item.previewStyle !== item.value || !item.description)) {
-      throw new Error(`段落加载样式或真实预览契约异常：${JSON.stringify(loadingStyleContract)}`);
+    if (JSON.stringify(interfacePanelContract.map(panel => panel.name)) !== JSON.stringify(expectedInterfacePanelOrder)
+      || interfacePanelContract.some(panel => !panel.visible)) {
+      throw new Error(`界面风格的连续 SettingsPanel 契约异常：${JSON.stringify(interfacePanelContract)}`);
     }
-    const loadingPreviewMetrics = await loadingStyleGroup.locator('.fluent-read-loading').evaluateAll(indicators => indicators.map(indicator => {
-      const rect = indicator.getBoundingClientRect();
-      const style = indicator.style;
+    const loadingStyleGroup = loadingStylePanel.locator(':scope > .settings-group');
+    await loadingStyleGroup.waitFor({state: 'visible', timeout});
+    if (await loadingStylePanel.locator('.settings-group').count() !== 1
+      || await loadingStylePanel.locator('h2, h3').count() !== 1
+      || await loadingStyleGroup.getByRole('heading', {name: '翻译加载样式', exact: true}).count() !== 1
+      || await loadingStyleGroup.locator('.settings-group-heading .settings-card-heading-copy > p').textContent() !== '选择样式即可预览；选“无”关闭界面动画并保留静态反馈。'
+      || await loadingStylePanel.locator('.el-switch, [role="switch"]').count() !== 0) {
+      throw new Error('动画选择器应只有一个标题和说明，不能保留嵌套分组或独立动画开关');
+    }
+    const loadingStylePicker = loadingStyleGroup.getByRole('radiogroup', {name: '翻译加载动画样式', exact: true});
+    if (await loadingStylePicker.count() !== 1) throw new Error('动画样式缺少唯一的原生单选组');
+    const loadingStyleCards = loadingStyleGroup.locator('.loading-style-option');
+    const loadingStyleContract = await loadingStyleCards.evaluateAll(cards => cards.map(card => {
+      const radio = card.querySelector('input');
+      const label = card.querySelector('.loading-style-copy strong');
+      const previews = [...card.querySelectorAll('.fluent-read-loading')];
       return {
-        loadingStyle: indicator.getAttribute('data-fr-loading-style'),
-        motion: indicator.getAttribute('data-fr-motion'),
-        width: rect.width,
-        height: rect.height,
-        closedShadowRoot: indicator.shadowRoot === null,
-        widthPriority: style.getPropertyPriority('width'),
-        animationPriority: style.getPropertyPriority('animation'),
+        value: radio?.value,
+        choice: card.getAttribute('data-loading-style-choice'),
+        nativeRadio: radio instanceof HTMLInputElement && radio.type === 'radio' && radio.name === 'translation-loading-style',
+        ariaLabel: radio?.getAttribute('aria-label'),
+        disabled: radio?.disabled,
+        checked: radio?.checked,
+        selected: card.classList.contains('selected'),
+        label: [...(label?.childNodes || [])].filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join('').trim(),
+        description: card.querySelector('.loading-style-copy small')?.textContent?.trim(),
+        staticBadge: card.querySelector('.loading-style-static-badge')?.textContent?.trim() || null,
+        previewCount: previews.length,
+        previewStyle: previews[0]?.getAttribute('data-fr-loading-style') || null,
+        previewLine: card.querySelectorAll('.loading-style-preview-line').length,
       };
     }));
-    if (loadingPreviewMetrics.some(item => item.motion !== 'animated'
-      || item.width !== 16
-      || item.height !== 16
-      || !item.closedShadowRoot
-      || item.widthPriority !== 'important'
-      || item.animationPriority !== 'important')) {
-      throw new Error(`段落加载预览没有保持隔离尺寸或动画状态：${JSON.stringify(loadingPreviewMetrics)}`);
+    if (JSON.stringify(loadingStyleContract.map(item => [item.value, item.label])) !== JSON.stringify(expectedLoadingStyles)
+      || loadingStyleContract.filter(item => item.checked).length !== 1
+      || loadingStyleContract.some(item => !item.nativeRadio || item.disabled || item.checked !== item.selected
+        || item.choice !== item.value || !item.description || item.ariaLabel !== `${item.label}：${item.description}`
+        || item.previewLine !== 1
+        || (item.value === 'none'
+          ? item.previewCount !== 0 || item.previewStyle !== null || item.staticBadge !== '静态反馈'
+          : item.previewCount !== 1 || item.previewStyle !== item.value || item.staticBadge !== null))) {
+      throw new Error(`${expectedLoadingStyles.length} 项动画样式、原生单选或真实预览契约异常：${JSON.stringify(loadingStyleContract)}`);
     }
-    for (const [value] of expectedLoadingStyles) {
-      const optionCard = loadingStyleCards.filter({has: page.locator(`input[value="${value}"]`)});
-      await optionCard.click();
-      await page.waitForFunction(selected => (
-        document.querySelector(`.loading-style-option input[value="${selected}"]`)?.checked === true
-      ), value, {timeout});
-    }
-    await page.waitForTimeout(500);
-    const storedLoadingStyle = await page.evaluate(async () => {
+    const readLoadingStyleConfig = () => page.evaluate(async () => {
       const response = await chrome.runtime.sendMessage({type: 'configStorageRead', key: 'local:config'});
-      return response?.value?.translationLoadingStyle;
+      if (response?.success !== true) throw new Error(response?.error || '无法读取动画配置');
+      const config = typeof response.value === 'string' ? JSON.parse(response.value) : response.value;
+      return {animations: config?.animations, translationLoadingStyle: config?.translationLoadingStyle};
     });
-    if (storedLoadingStyle !== 'signal') {
-      throw new Error(`段落加载样式没有持久化最终选择：${String(storedLoadingStyle)}`);
+    const waitForLoadingStyleConfig = async (animations, translationLoadingStyle) => {
+      await waitForAsyncCondition(async () => {
+        const stored = await readLoadingStyleConfig();
+        return stored.animations === animations && stored.translationLoadingStyle === translationLoadingStyle;
+      }, {timeoutMs: timeout, pollingMs: 100, message: `动画配置没有持久化：${JSON.stringify({animations, translationLoadingStyle})}`});
+      return readLoadingStyleConfig();
+    };
+    const waitForLoadingStyleUi = value => page.waitForFunction(({value, options, animatedCount}) => {
+      const picker = document.querySelector('#settings-interface [data-settings-panel="motion"] .loading-style-picker');
+      const cards = [...(picker?.querySelectorAll('.loading-style-option') || [])];
+      const radios = cards.map(card => card.querySelector('input[type="radio"]'));
+      const checked = radios.filter(radio => radio?.checked);
+      const indicators = [...(picker?.querySelectorAll('.fluent-read-loading') || [])];
+      return cards.length === options && radios.every(radio => radio && !radio.disabled)
+        && checked.length === 1 && checked[0].value === value
+        && cards.every((card, index) => card.classList.contains('selected') === radios[index].checked)
+        && picker?.getAttribute('aria-disabled') !== 'true'
+        && indicators.length === animatedCount
+        && indicators.every(indicator => indicator.getAttribute('data-fr-motion') === (value === 'none' ? 'static' : 'animated'))
+        && picker.querySelector('[data-loading-style-choice="none"] .fluent-read-loading') === null;
+    }, {value, options: expectedLoadingStyles.length, animatedCount: expectedAnimatedLoadingStyles.length}, {timeout});
+    const chooseLoadingStyle = async value => {
+      await loadingStyleCards.filter({has: page.locator(`input[value="${value}"]`)}).click();
+      await waitForLoadingStyleUi(value);
+    };
+    const readLoadingPreviewMetrics = async motion => {
+      // 注入会污染普通 light DOM 指示器的宿主样式，确认运行时预览仍保持固定尺寸与 closed root。
+      const hostCss = await page.addStyleTag({content: '#settings-interface .fluent-read-loading { width: 128px !important; height: 96px !important; animation: fluent-read-loading-spin 1ms linear infinite !important; transform: scale(8) !important; } @keyframes fluent-read-loading-spin { to { transform: scale(30); } }'});
+      try {
+        const metrics = await loadingStyleGroup.locator('.fluent-read-loading').evaluateAll(indicators => indicators.map(indicator => {
+          const rect = indicator.getBoundingClientRect();
+          const computed = getComputedStyle(indicator);
+          return {
+            loadingStyle: indicator.getAttribute('data-fr-loading-style'),
+            motion: indicator.getAttribute('data-fr-motion'),
+            width: rect.width,
+            height: rect.height,
+            closedShadowRoot: indicator.shadowRoot === null,
+            widthPriority: indicator.style.getPropertyPriority('width'),
+            heightPriority: indicator.style.getPropertyPriority('height'),
+            animationPriority: indicator.style.getPropertyPriority('animation'),
+            hostAnimation: computed.animationName,
+            hostTransform: computed.transform,
+          };
+        }));
+        if (JSON.stringify(metrics.map(item => item.loadingStyle)) !== JSON.stringify(expectedAnimatedLoadingStyles.map(([value]) => value))
+          || metrics.some(item => item.motion !== motion || item.width !== 16 || item.height !== 16 || !item.closedShadowRoot
+            || item.widthPriority !== 'important' || item.heightPriority !== 'important' || item.animationPriority !== 'important'
+            || item.hostAnimation !== 'none' || item.hostTransform !== 'none')) {
+          throw new Error(`${expectedAnimatedLoadingStyles.length} 个段落加载预览未保持宿主 CSS 隔离或 ${motion} 状态：${JSON.stringify(metrics)}`);
+        }
+        return metrics;
+      } finally {
+        await hostCss.evaluate(style => style.remove());
+      }
+    };
+    const initialLoadingStyleConfig = await readLoadingStyleConfig();
+    if (typeof initialLoadingStyleConfig.animations !== 'boolean'
+      || !expectedAnimatedLoadingStyles.some(([value]) => value === initialLoadingStyleConfig.translationLoadingStyle)) {
+      throw new Error(`动画选择器读取到无效配置：${JSON.stringify(initialLoadingStyleConfig)}`);
     }
+    await waitForLoadingStyleUi(initialLoadingStyleConfig.animations ? initialLoadingStyleConfig.translationLoadingStyle : 'none');
+    await chooseLoadingStyle('ring');
+    const ringRadio = loadingStyleCards.locator('input[value="ring"]');
+    await ringRadio.focus();
+    await ringRadio.press('ArrowRight');
+    await waitForLoadingStyleUi('minimal');
+    if (!await loadingStyleCards.locator('input[value="minimal"]').evaluate(radio => radio === document.activeElement)) {
+      throw new Error('原生动画单选方向键没有同步选择和焦点');
+    }
+    await loadingStyleCards.locator('input[value="minimal"]').press('ArrowLeft');
+    await waitForLoadingStyleUi('ring');
+    if (!await ringRadio.evaluate(radio => radio === document.activeElement)) throw new Error('原生动画单选方向键没有恢复圆环焦点');
+    for (const [value] of expectedAnimatedLoadingStyles) await chooseLoadingStyle(value);
+    const storedLoadingStyle = await waitForLoadingStyleConfig(true, lastAnimatedLoadingStyle);
+    const loadingPreviewMetrics = await readLoadingPreviewMetrics('animated');
     report.screenshots.push(await screenshot(page, 'settings-interface-loading-styles-animated.png'));
 
-    const animationSwitch = loadingStyleGroup.locator('.settings-item').filter({hasText: '动画效果'}).locator('.el-switch');
-    await animationSwitch.click();
-    await page.waitForFunction(() => (
-      document.querySelector('.loading-style-picker')?.getAttribute('aria-disabled') === 'true'
-      && [...document.querySelectorAll('.loading-style-picker .fluent-read-loading')]
-        .every(indicator => indicator.getAttribute('data-fr-motion') === 'static')
-    ), undefined, {timeout});
+    await chooseLoadingStyle('none');
+    const disabledLoadingStyle = await waitForLoadingStyleConfig(false, lastAnimatedLoadingStyle);
+    const staticLoadingPreviewMetrics = await readLoadingPreviewMetrics('static');
     report.screenshots.push(await screenshot(page, 'settings-interface-loading-styles-static.png'));
-    await animationSwitch.click();
-    await loadingStyleCards.filter({has: page.locator('input[value="ring"]')}).click();
-    await page.waitForTimeout(500);
-    const restoredLoadingStyle = await page.evaluate(async () => {
-      const response = await chrome.runtime.sendMessage({type: 'configStorageRead', key: 'local:config'});
-      return response?.value?.translationLoadingStyle;
-    });
-    if (restoredLoadingStyle !== 'ring') {
-      throw new Error(`段落加载样式没有持久化恢复值：${String(restoredLoadingStyle)}`);
+    await page.reload({waitUntil: 'domcontentloaded', timeout});
+    await selectSettingsSection(page, 'settings-interface', 'motion');
+    await waitForLoadingStyleUi('none');
+    const reloadedDisabledLoadingStyle = await waitForLoadingStyleConfig(false, lastAnimatedLoadingStyle);
+    const restoredStyleCases = [];
+    for (const [value] of expectedAnimatedLoadingStyles) {
+      await chooseLoadingStyle('none');
+      await chooseLoadingStyle(value);
+      restoredStyleCases.push({value, previews: expectedAnimatedLoadingStyles.length, motion: 'animated'});
     }
+    await chooseLoadingStyle('ring');
+    const restoredLoadingStyle = await waitForLoadingStyleConfig(true, 'ring');
+    await page.reload({waitUntil: 'domcontentloaded', timeout});
+    await selectSettingsSection(page, 'settings-interface', 'motion');
+    await waitForLoadingStyleUi('ring');
+    const reloadedRestoredLoadingStyle = await waitForLoadingStyleConfig(true, 'ring');
     report.translationLoadingStyles = {
       options: loadingStyleContract,
+      panels: interfacePanelContract,
+      singleGroupTitle: '翻译加载样式',
+      initialConfig: initialLoadingStyleConfig,
       previewMetrics: loadingPreviewMetrics,
-      persistedSelection: storedLoadingStyle,
+      staticPreviewMetrics: staticLoadingPreviewMetrics,
+      nativeRadioKeyboard: {forward: 'minimal', backward: 'ring', focusMoved: true},
+      persistedSelection: storedLoadingStyle.translationLoadingStyle,
+      persistedConfig: storedLoadingStyle,
+      disabledConfig: disabledLoadingStyle,
+      reloadedDisabledConfig: reloadedDisabledLoadingStyle,
       staticFallback: true,
-      restoredSelection: restoredLoadingStyle,
+      restoredStyleCases,
+      restoredSelection: restoredLoadingStyle.translationLoadingStyle,
+      restoredConfig: restoredLoadingStyle,
+      reloadedRestoredConfig: reloadedRestoredLoadingStyle,
     };
     report.assertions.translationLoadingStyles = true;
 
@@ -1777,26 +1959,28 @@ async function main() {
     const interfaceGroups = (await interfaceSection.locator('.settings-group-heading h2').allTextContents()).map(value => value.trim());
     if (await interfaceSettingsGroup.count() !== 1 || await menuLayoutSettingsGroup.count() !== 1
       || JSON.stringify(interfaceGroups) !== JSON.stringify(expectedInterfaceGroups)) {
-      throw new Error(`界面风格没有按顺序提供译文样式、界面与弹窗、动画、菜单栏布局和字体分组：${JSON.stringify(interfaceGroups)}`);
+      throw new Error(`界面风格没有按顺序提供译文、逐句高亮、界面与弹窗、加载样式、菜单栏布局、完整句学习和字体分组：${JSON.stringify(interfaceGroups)}`);
     }
     if (/Popup\s*布局/iu.test(await interfaceSection.innerText())) {
       throw new Error('界面布局仍向用户显示 Popup 布局旧名称');
     }
     const expectedInterfaceSkins = [
-      {value: 'default', label: '默认风格', kind: 'default', contentHeight: true, popupWidth: 320, brand: '#ef4776', surface: '#fff', darkSurface: '#1d2027'},
-      {value: 'minimal', label: '简约风格', kind: 'minimal', contentHeight: true, popupWidth: 310, brand: '#ef4776', surface: '#fff', darkSurface: '#1d2027'},
-      {value: 'compact', label: '紧凑风格', kind: 'compact', contentHeight: true, popupWidth: 300, brand: '#ef4776', surface: '#fff', darkSurface: '#1d2027'},
-      {value: 'contrast', label: '高对比 ⚡', kind: 'contrast', contentHeight: true, popupWidth: 320, brand: '#111', surface: '#fff', darkSurface: '#050505'},
-      {value: 'qinghua', label: '青花', kind: 'palette', contentHeight: true, popupWidth: 320, brand: '#183a65', surface: '#ffffff', darkSurface: '#111d31'},
-      {value: 'zhusha', label: '朱砂', kind: 'palette', contentHeight: true, popupWidth: 320, brand: '#c3272b', surface: '#ffffff', darkSurface: '#211a17'},
-      {value: 'shuimo', label: '水墨', kind: 'palette', contentHeight: true, popupWidth: 320, brand: '#3d3b4f', surface: '#ffffff', darkSurface: '#17181d'},
-      {value: 'zhuqing', label: '竹青', kind: 'palette', contentHeight: true, popupWidth: 320, brand: '#057748', surface: '#ffffff', darkSurface: '#17221b'},
-      {value: 'ouhe', label: '藕荷', kind: 'palette', contentHeight: true, popupWidth: 320, brand: '#574266', surface: '#ffffff', darkSurface: '#221b27'},
-      {value: 'xiangse', label: '缃色', kind: 'palette', contentHeight: true, popupWidth: 320, brand: '#8a6200', surface: '#ffffff', darkSurface: '#1f1c16'},
-      {value: 'qinglv', label: '青绿', kind: 'palette', contentHeight: true, popupWidth: 320, brand: '#205580', surface: '#ffffff', darkSurface: '#142430'},
-      {value: 'yuebai', label: '月白', kind: 'palette', contentHeight: true, popupWidth: 320, brand: '#576d93', surface: '#ffffff', darkSurface: '#1b2c37'},
-      {value: 'xuanqing', label: '玄青', kind: 'palette', contentHeight: true, popupWidth: 320, brand: '#8db4dc', surface: '#1e2030', darkSurface: '#1e2030'},
-      {value: 'wujin', label: '乌金', kind: 'palette', contentHeight: true, popupWidth: 320, brand: '#f2be45', surface: '#1b1a16', darkSurface: '#1b1a16'},
+      {value: 'default', label: '默认经典', kind: 'default', contentHeight: true, popupWidth: 320, brand: '#ef4776', surface: '#ffffff', darkSurface: '#1b1f26'},
+      {value: 'liquid-glass', label: '液态玻璃', kind: 'craft', contentHeight: true, popupWidth: 324, brand: '#1466e6', surface: '#f4f9ff', darkSurface: '#142036'},
+      {value: 'aurora', label: '极光幻彩', kind: 'craft', contentHeight: true, popupWidth: 322, brand: '#7c3aed', surface: '#fdfaff', darkSurface: '#13172c'},
+      {value: 'tactile', label: '拟物硬件', kind: 'craft', contentHeight: true, popupWidth: 324, brand: '#cc3f10', surface: '#f1eee8', darkSurface: '#23252a'},
+      {value: 'brutalist', label: '新粗野波普', kind: 'craft', contentHeight: true, popupWidth: 324, brand: '#d91b60', surface: '#ffffff', darkSurface: '#222028'},
+      {value: 'cyber', label: '赛博霓虹', kind: 'craft', contentHeight: true, popupWidth: 324, brand: '#00e5ff', surface: '#0f0d24', darkSurface: '#0f0d24'},
+      {value: 'retro-os', label: '经典复古桌面', kind: 'craft', contentHeight: true, popupWidth: 320, brand: '#0b3d91', surface: '#dfded6', darkSurface: '#2e313a'},
+      {value: 'terminal', label: '极客终端', kind: 'craft', contentHeight: true, popupWidth: 320, brand: '#4ade80', surface: '#0a140e', darkSurface: '#0a140e'},
+      {value: 'editorial', label: '典藏画报', kind: 'craft', contentHeight: true, popupWidth: 324, brand: '#881c28', surface: '#faf6ee', darkSurface: '#1e1b18'},
+      {value: 'sakura', label: '樱雾物语', kind: 'craft', contentHeight: true, popupWidth: 322, brand: '#d4356f', surface: '#ffffff', darkSurface: '#231720'},
+      {value: 'matcha', label: '宇治手账', kind: 'craft', contentHeight: true, popupWidth: 322, brand: '#2b6946', surface: '#fbf8f0', darkSurface: '#18241c'},
+      {value: 'midnight-gold', label: '黑金典藏', kind: 'craft', contentHeight: true, popupWidth: 324, brand: '#dfc076', surface: '#131218', darkSurface: '#131218'},
+      {value: 'swiss-minimal', label: '素净极简', kind: 'craft', contentHeight: true, popupWidth: 312, brand: '#111318', surface: '#ffffff', darkSurface: '#111318'},
+      {value: 'golden-hour', label: '落日熔金', kind: 'craft', contentHeight: true, popupWidth: 322, brand: '#c84312', surface: '#fffbf5', darkSurface: '#1d1419'},
+      {value: 'blueprint', label: '建筑蓝图', kind: 'craft', contentHeight: true, popupWidth: 324, brand: '#7dd3fc', surface: '#092247', darkSurface: '#092247'},
+      {value: 'starlight', label: '星穹漫游', kind: 'craft', contentHeight: true, popupWidth: 326, brand: '#93a4ff', surface: '#10132b', darkSurface: '#10132b'},
     ];
     const skinCards = interfaceSettingsGroup.locator('.interface-skin-option');
     if (await skinCards.count() !== expectedInterfaceSkins.length) {
@@ -2262,8 +2446,8 @@ async function main() {
         || metrics.popupWidthVariable !== `${skin.popupWidth}px`
         || metrics.shellHeight > 560
         || metrics.horizontalOverflow
-        || metrics.brand !== skin.brand
-        || metrics.surface !== skin.surface
+        || JSON.stringify(parseCssColor(metrics.brand)) !== JSON.stringify(parseCssColor(skin.brand))
+        || JSON.stringify(parseCssColor(metrics.surface)) !== JSON.stringify(parseCssColor(skin.surface))
         || !metrics.ink
         || metrics.textContrast < 4.5
         || (skin.kind === 'palette' && (
@@ -2315,7 +2499,7 @@ async function main() {
         ? contrastRatio(darkMetrics.actionText, darkMetrics.translateButtonBackground)
         : null;
       if (darkMetrics.horizontalOverflow
-        || darkMetrics.surface !== skin.darkSurface
+        || JSON.stringify(parseCssColor(darkMetrics.surface)) !== JSON.stringify(parseCssColor(skin.darkSurface))
         || !darkMetrics.brand
         || !darkMetrics.ink
         || darkMetrics.textContrast < 4.5
@@ -2328,8 +2512,10 @@ async function main() {
       report.screenshots.push(await screenshotElement(skinPopup.locator('.popup-shell'), `popup-interface-${skin.value}-dark.png`));
       await skinPopup.evaluate(() => document.documentElement.classList.remove('dark'));
 
-      // 用明显长于中文的德文式文案逐套验证关键操作可换行且不会造成横向溢出。
-      await skinPopup.evaluate(() => {
+      // 合成德文长文案需配套非中文语言上下文，以触发实际的换行规则。
+      // 德文不属于当前界面语言选项；这里只验证原有窄版尺寸中的长文案布局。
+      const longCopyFixture = await skinPopup.evaluate(() => {
+        const originalLanguage = document.documentElement.lang;
         const longCopy = new Map([
           ['.translate-label', 'Diese gesamte Webseite jetzt in die ausgewählte Sprache übersetzen'],
           ['.feature-card:nth-child(1) strong', 'Übersetzung beim Bewegen des Mauszeigers'],
@@ -2338,14 +2524,21 @@ async function main() {
         ]);
         for (const [selector, value] of longCopy) {
           const element = document.querySelector(selector);
-          if (element) element.textContent = value;
+          if (!element) throw new Error(`长文案 fixture 缺少 ${selector}`);
+          element.textContent = value;
         }
+        document.documentElement.lang = 'de';
+        return {originalLanguage, fixtureLanguage: 'de', texts: [...longCopy]};
       });
-      const multilingualMetrics = await skinPopup.evaluate(() => {
+      const multilingualMetrics = await skinPopup.evaluate(fixture => {
         const selectors = ['.translate-button', '.feature-card:nth-child(1)', '.feature-card:nth-child(3)', '[data-popup-quick-feature="document"]'];
         return {
+          fixture,
+          language: document.documentElement.lang,
+          shellWidth: document.querySelector('.popup-shell')?.getBoundingClientRect().width || 0,
           horizontalOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
           shellHeight: document.querySelector('.popup-shell')?.getBoundingClientRect().height || 0,
+          completeTexts: fixture.texts.every(([selector, value]) => document.querySelector(selector)?.textContent === value),
           items: selectors.map(selector => {
             const element = document.querySelector(selector);
             return {
@@ -2355,13 +2548,18 @@ async function main() {
             };
           }),
         };
-      });
+      }, longCopyFixture);
       multilingualMetrics.contentHeight = await inspectPopupContentHeight(skinPopup, `${skin.label}长文案`);
-      if (multilingualMetrics.horizontalOverflow
-        || multilingualMetrics.items.some(item => item.scrollWidth > item.clientWidth + 1)) {
+      if (longCopyFixture.originalLanguage !== 'zh-CN'
+        || multilingualMetrics.language !== longCopyFixture.fixtureLanguage
+        || !multilingualMetrics.completeTexts
+        || Math.abs(multilingualMetrics.shellWidth - skin.popupWidth) > 1
+        || multilingualMetrics.horizontalOverflow
+        || multilingualMetrics.items.some(item => item.clientWidth <= 0 || item.scrollWidth > item.clientWidth + 1)) {
         throw new Error(`${skin.label}无法容纳长文案：${JSON.stringify(multilingualMetrics)}`);
       }
       report.screenshots.push(await screenshotElement(skinPopup.locator('.popup-shell'), `popup-interface-${skin.value}-long-copy.png`));
+      await skinPopup.evaluate(language => { document.documentElement.lang = language; }, longCopyFixture.originalLanguage);
       skinCases.push({
         ...skin,
         designMatrix,
@@ -2654,21 +2852,23 @@ async function main() {
 
     await selectSettingsSection(page, 'settings-translation-stats', 'usage');
     await page.locator('#settings-model-usage').waitFor({state: 'visible', timeout});
-    await page.waitForFunction(() => document.querySelector('#settings-model-usage .usage-state-card, #settings-model-usage .usage-summary-grid'), undefined, {timeout});
+    await page.waitForFunction(() => document.querySelector('#settings-model-usage .fr-stats-state, #settings-model-usage .fr-stats-kpi-grid'), undefined, {timeout});
     const modelUsageFixture = await seedModelUsageFixture(page);
     await page.reload({waitUntil: 'domcontentloaded', timeout});
     await page.locator('#settings-model-usage').waitFor({state: 'visible', timeout});
-    const usageTokenValue = () => page.locator('#settings-model-usage .usage-token-card .usage-card-heading strong').textContent()
+    const usageRangeGroup = page.getByRole('radiogroup', {name: '时间范围'});
+    await usageRangeGroup.getByRole('radio', {name: '30 天', exact: true}).click();
+    const usageTokenValue = () => page.locator('#settings-model-usage .fr-stats-kpi-value').first().textContent()
       .then(value => Number(String(value || '').replace(/[^0-9]/g, '')));
     await page.waitForFunction(expected => {
-      const text = document.querySelector('#settings-model-usage .usage-token-card .usage-card-heading strong')?.textContent || '';
+      const text = document.querySelector('#settings-model-usage .fr-stats-kpi-value')?.textContent || '';
       return Number(text.replace(/[^0-9]/g, '')) === expected;
     }, modelUsageFixture.allTokens, {timeout});
-    const filterPlaceholders = await page.locator('#settings-model-usage .usage-select-shell .el-select__placeholder').allTextContents();
+    const filterPlaceholders = await page.locator('#settings-model-usage .fr-stats-select-shell .el-select__placeholder').allTextContents();
     if (JSON.stringify(filterPlaceholders.map(value => value.trim())) !== JSON.stringify(['全部 AI 服务', '全部模型'])) {
       throw new Error(`模型用量筛选占位文字异常：${JSON.stringify(filterPlaceholders)}`);
     }
-    const filterPlaceholderMetrics = await page.locator('#settings-model-usage .usage-select-shell .el-select__placeholder').evaluateAll(elements => elements.map(element => {
+    const filterPlaceholderMetrics = await page.locator('#settings-model-usage .fr-stats-select-shell .el-select__placeholder').evaluateAll(elements => elements.map(element => {
       const style = getComputedStyle(element);
       const rect = element.getBoundingClientRect();
       return {
@@ -2685,7 +2885,7 @@ async function main() {
     if (filterPlaceholderMetrics.some(metric => metric.width <= 0 || metric.height <= 0 || metric.opacity === '0' || metric.visibility !== 'visible')) {
       throw new Error('模型用量筛选占位文字不可见：' + JSON.stringify(filterPlaceholderMetrics));
     }
-    await page.locator('#settings-model-usage .usage-select-shell').first().click();
+    await page.locator('#settings-model-usage .fr-stats-select-shell').first().click();
     const openFilterDropdown = page.locator('.el-select-dropdown:visible').first();
     await openFilterDropdown.waitFor({state: 'visible', timeout});
     const filterDropdownMetrics = await openFilterDropdown.evaluate(element => {
@@ -2705,121 +2905,92 @@ async function main() {
     report.screenshots.push(await screenshot(page, 'settings-model-usage-filter-open.png'));
     await page.keyboard.press('Escape');
     await openFilterDropdown.waitFor({state: 'hidden', timeout});
-    // ModelUsageDashboard.vue 将平均构成和模型调用记录改为常驻 section。
-    // 保留默认可见性与明确命名的检查，随后继续逐项验证实际统计值。
     const averageComposition = page.locator(modelUsageAverageSelector);
     if (await averageComposition.count() !== 1 || !await averageComposition.isVisible()
-      || await averageComposition.getAttribute('aria-label') !== '平均每次请求') {
-      throw new Error('模型用量平均构成没有常驻显示或缺少明确名称');
+      || await averageComposition.getAttribute('aria-labelledby') !== 'usage-composition-title') {
+      throw new Error('模型用量 Token 构成卡片未显示或缺少明确标题关联');
     }
     const requestRecords = page.locator(modelUsageRequestLogSelector);
     const requestRecordsState = {
       visible: await requestRecords.isVisible(),
       labelledBy: await requestRecords.getAttribute('aria-labelledby'),
       title: (await requestRecords.locator('#usage-request-log-title').textContent())?.trim(),
+      expanded: await requestRecords.locator('.fr-stats-disclosure-trigger').getAttribute('aria-expanded'),
     };
     if (await requestRecords.count() !== 1 || !requestRecordsState.visible
       || requestRecordsState.labelledBy !== 'usage-request-log-title'
-      || requestRecordsState.title !== '模型调用记录') {
-      throw new Error(`模型用量调用记录没有默认显示或缺少明确入口：${JSON.stringify(requestRecordsState)}`);
+      || requestRecordsState.title !== '最近调用记录'
+      || requestRecordsState.expanded !== 'false') {
+      throw new Error(`模型用量最近调用记录折叠抽屉状态异常：${JSON.stringify(requestRecordsState)}`);
     }
-    const allCoverageNotice = await page.locator('#settings-model-usage .usage-coverage-note').textContent();
+    await requestRecords.locator('.fr-stats-disclosure-trigger').click();
+    await requestRecords.locator('#usage-request-log-panel tbody tr').first().waitFor({state: 'visible', timeout});
+    const allCoverageHint = page.locator('#settings-model-usage [data-testid="usage-coverage-hint"]');
+    await allCoverageHint.waitFor({state: 'visible', timeout});
+    const allCoverageNotice = await allCoverageHint.getAttribute('aria-label');
     if (!allCoverageNotice?.includes('66.7%')) {
       throw new Error(`全部调用 Token 上报率没有计入失败请求：${allCoverageNotice}`);
     }
-    await averageComposition.scrollIntoViewIfNeeded();
-    const allAverageValues = (await page.locator('#settings-model-usage .usage-average-value strong').allTextContents())
-      .map(value => value.trim());
-    if (JSON.stringify(allAverageValues) !== JSON.stringify([
-      String(modelUsageFixture.allAverageUncachedInput),
-      String(modelUsageFixture.allAverageCachedInput),
-      String(modelUsageFixture.allAverageOutput),
-    ])) {
-      throw new Error(`全部范围的平均无缓存输入/缓存读取/输出异常：${JSON.stringify(allAverageValues)}`);
-    }
-    const breakdownHeaders = (await page.locator('#settings-model-usage .usage-breakdown-heading > *').allTextContents())
-      .map(value => value.trim());
-    if (JSON.stringify(breakdownHeaders) !== JSON.stringify(['服务 / 模型', '输入', '缓存', '输出', '次数', '总计'])) {
+    const breakdownHeaders = (await page.locator('#settings-model-usage .fr-stats-table--clickable thead th').allTextContents())
+      .map(value => value.replace(/[↑↓]/g, '').trim());
+    if (JSON.stringify(breakdownHeaders) !== JSON.stringify(['服务 / 模型', '总 Token', '缓存读取', '调用次数'])) {
       throw new Error('模型用量分布列异常：' + JSON.stringify(breakdownHeaders));
     }
-    const breakdownTotals = (await page.locator('#settings-model-usage .usage-breakdown-total').allTextContents())
+    const breakdownTotals = (await page.locator('#settings-model-usage .fr-stats-table--clickable tbody tr td:nth-child(2) .fr-stats-cell-primary').allTextContents())
       .map(value => value.trim());
     if (JSON.stringify(breakdownTotals) !== JSON.stringify(['600', '500', '150', '—'])) {
       throw new Error('模型用量分布排序异常：' + JSON.stringify(breakdownTotals));
     }
-    const breakdownRequests = (await page.locator('#settings-model-usage .usage-breakdown-requests').allTextContents())
+    const breakdownRequests = (await page.locator('#settings-model-usage .fr-stats-table--clickable tbody tr td:nth-child(4) .fr-stats-cell-primary').allTextContents())
       .map(value => value.trim());
     if (JSON.stringify(breakdownRequests) !== JSON.stringify(['1', '3', '1', '1'])) {
       throw new Error('模型用量请求次数列异常：' + JSON.stringify(breakdownRequests));
     }
-    await page.getByRole('button', {name: '按输入排序', exact: true}).click();
-    const inputValues = await page.locator('#settings-model-usage .usage-breakdown-value').evaluateAll(elements => elements
-      .filter((_, index) => index % 5 === 0)
-      .map(element => element.textContent?.trim()));
-    // DeepSeek 的这条失败调用没有上报 Token，必须明确显示“—”并排在末尾。
-    // 不把它强制转为 0；真实上报的零 Token 与缺少用量是不同状态。
-    const breakdownSortedByInput = JSON.stringify(inputValues) === JSON.stringify(['420', '300', '100', '—']);
-    if (!breakdownSortedByInput) throw new Error('模型用量没有按输入 Token 降序排列并将未知值置后：' + JSON.stringify(inputValues));
-    await page.getByRole('button', {name: '按输出排序', exact: true}).click();
-    const outputValues = (await page.locator('#settings-model-usage .usage-breakdown-list > button .usage-breakdown-value').evaluateAll(elements => elements
-      .filter((_, index) => index % 5 === 2)
-      .map(element => element.textContent?.trim())));
-    if (JSON.stringify(outputValues) !== JSON.stringify(['200', '180', '50', '—'])) {
-      throw new Error('模型用量没有按输出 Token 降序排列：' + JSON.stringify(outputValues));
-    }
-    await page.getByRole('button', {name: '按次数排序', exact: true}).click();
-    const requestsSortedByCount = (await page.locator('#settings-model-usage .usage-breakdown-requests').allTextContents())
+    await page.locator('#settings-model-usage .fr-stats-table--clickable thead button', {hasText: '调用次数'}).click();
+    const requestsSortedByCount = (await page.locator('#settings-model-usage .fr-stats-table--clickable tbody tr td:nth-child(4) .fr-stats-cell-primary').allTextContents())
       .map(value => value.trim());
     if (JSON.stringify(requestsSortedByCount) !== JSON.stringify(['3', '1', '1', '1'])) {
-      throw new Error('模型用量没有按请求次数降序排列：' + JSON.stringify(requestsSortedByCount));
+      throw new Error('模型用量没有按调用次数降序排列：' + JSON.stringify(requestsSortedByCount));
     }
-    await page.getByRole('button', {name: '按总计排序', exact: true}).click();
-    await selectElementPlusOption(page, '模型用量服务', '月之暗面/Kimi');
+    await page.locator('#settings-model-usage .fr-stats-table--clickable thead button', {hasText: '总 Token'}).click();
+    await selectElementPlusOption(page, '服务', '月之暗面/Kimi');
     await page.waitForFunction(expected => {
-      const text = document.querySelector('#settings-model-usage .usage-token-card .usage-card-heading strong')?.textContent || '';
+      const text = document.querySelector('#settings-model-usage .fr-stats-kpi-value')?.textContent || '';
       return Number(text.replace(/[^0-9]/g, '')) === expected;
     }, modelUsageFixture.kimiTokens, {timeout});
-    await selectElementPlusOption(page, '模型用量模型', 'kimi-k2.6');
+    await selectElementPlusOption(page, '模型', 'kimi-k2.6');
     await page.waitForFunction(expected => {
-      const text = document.querySelector('#settings-model-usage .usage-token-card .usage-card-heading strong')?.textContent || '';
+      const text = document.querySelector('#settings-model-usage .fr-stats-kpi-value')?.textContent || '';
       return Number(text.replace(/[^0-9]/g, '')) === expected;
     }, modelUsageFixture.kimiK2Tokens, {timeout});
-    const usageRangeGroup = page.getByRole('radiogroup', {name: '模型用量时间范围'});
     const usageThirtyDayRadio = usageRangeGroup.getByRole('radio', {name: '30 天', exact: true});
     await usageThirtyDayRadio.focus();
     await usageThirtyDayRadio.press('Home');
     await page.waitForFunction(() => {
-      const group = document.querySelector('[role="radiogroup"][aria-label="模型用量时间范围"]');
+      const group = document.querySelector('#settings-model-usage [role="radiogroup"][aria-label="时间范围"]');
       const selected = group?.querySelector('[role="radio"][aria-checked="true"]');
       return selected?.textContent?.trim() === '今日'
         && selected === document.activeElement
         && group?.querySelectorAll('[role="radio"][tabindex="0"]').length === 1;
     }, undefined, {timeout});
     await page.waitForFunction(expected => {
-      const text = document.querySelector('#settings-model-usage .usage-token-card .usage-card-heading strong')?.textContent || '';
+      const text = document.querySelector('#settings-model-usage .fr-stats-kpi-value')?.textContent || '';
       return Number(text.replace(/[^0-9]/g, '')) === expected;
     }, modelUsageFixture.todayKimiTokens, {timeout});
-    const todayAverageValues = (await page.locator('#settings-model-usage .usage-average-value strong').allTextContents())
-      .map(value => value.trim());
-    if (JSON.stringify(todayAverageValues) !== JSON.stringify([
-      String(modelUsageFixture.todayKimiAverageUncachedInput),
-      String(modelUsageFixture.todayKimiAverageCachedInput),
-      String(modelUsageFixture.todayKimiAverageOutput),
-    ])) {
-      throw new Error(`今日范围的平均无缓存输入/缓存读取/输出异常：${JSON.stringify(todayAverageValues)}`);
-    }
-    const usageRequestCount = Number((await page.locator('#settings-model-usage .usage-compact-card').first().locator('strong').textContent())?.replace(/[^0-9]/g, '') || 0);
+    const usageRequestCount = Number((await page.locator('#settings-model-usage .fr-stats-kpi-value').nth(1).textContent())?.replace(/[^0-9]/g, '') || 0);
     if (usageRequestCount !== 2) throw new Error(`Kimi 今日请求数异常：${usageRequestCount}`);
-    const coverageNotice = (await page.locator('#settings-model-usage .usage-coverage-note').textContent())?.replace(/\s+/g, ' ').trim();
+    const coverageHint = page.locator('#settings-model-usage [data-testid="usage-coverage-hint"]');
+    await coverageHint.waitFor({state: 'visible', timeout});
+    const coverageNotice = (await coverageHint.getAttribute('aria-label'))?.replace(/\s+/g, ' ').trim();
     if (!coverageNotice?.includes('50%')) throw new Error(`Token 上报覆盖率异常：${coverageNotice}`);
     await page.getByRole('button', {name: '清除统计', exact: true}).click();
     const resetDialog = page.getByRole('alertdialog', {name: '清除本机模型用量？'});
     await resetDialog.waitFor({state: 'visible', timeout});
-    if (!await resetDialog.getByText(/不会删除 API Key、翻译设置、FluentRead 译文缓存或配置历史/).isVisible()) {
+    if (!await resetDialog.getByText(/不会删除 API Key、翻译设置、流畅阅读 译文缓存或配置历史/).isVisible()) {
       throw new Error('模型用量重置没有明确隔离其他本地数据');
     }
     const resetCancelButton = resetDialog.getByRole('button', {name: '取消', exact: true});
-    const resetConfirmButton = resetDialog.getByRole('button', {name: '确认清除统计', exact: true});
+    const resetConfirmButton = resetDialog.getByRole('button', {name: '确认清除', exact: true});
     if (!await resetCancelButton.evaluate(button => button === document.activeElement)) {
       throw new Error('模型用量重置对话框没有将初始焦点放在安全的取消按钮');
     }
@@ -2844,29 +3015,19 @@ async function main() {
     }
     if (await usageTokenValue() !== modelUsageFixture.todayKimiTokens) throw new Error('取消清除后统计发生变化');
 
-    await selectElementPlusOption(page, '模型用量服务', 'DeepSeek');
-    await selectElementPlusOption(page, '模型用量模型', 'deepseek-chat');
+    await selectElementPlusOption(page, '服务', 'DeepSeek');
+    await selectElementPlusOption(page, '模型', 'deepseek-chat');
     await page.waitForFunction(() => {
-      const text = document.querySelector('#settings-model-usage .usage-token-card .usage-card-heading strong')?.textContent || '';
-      return text.trim() === '—'
-        && document.querySelector('#settings-model-usage .usage-compact-card')?.textContent?.includes('1');
+      const values = [...document.querySelectorAll('#settings-model-usage .fr-stats-kpi-value')].map(el => el.textContent?.trim());
+      return values[0] === '—' && values[1] === '1';
     }, undefined, {timeout});
-    if (await page.locator('#settings-model-usage .usage-ratio').count() !== 0) {
-      throw new Error('零 Token 请求仍显示了虚假的输入输出比例');
-    }
-    if (!await page.getByText('缓存读取未上报', {exact: true}).isVisible()
-      || !await page.getByText('暂时无法拆分输入与缓存构成', {exact: true}).isVisible()) {
+    if (!await page.getByText('服务商未上报缓存明细', {exact: true}).isVisible()) {
       throw new Error('零 Token 请求没有显示缓存明细未上报边界');
     }
-    const zeroTokenBreakdownWidth = await page.locator('#settings-model-usage .usage-breakdown-copy i b').first().evaluate(bar => bar.style.width);
-    if (zeroTokenBreakdownWidth !== '0%') {
-      throw new Error(`零 Token 分布行仍显示了虚假长度：${zeroTokenBreakdownWidth}`);
-    }
-    await selectElementPlusOption(page, '模型用量服务', '全部 AI 服务');
-    await selectElementPlusOption(page, '模型用量模型', '全部模型');
+    await selectElementPlusOption(page, '服务', '全部 AI 服务');
     await usageRangeGroup.getByRole('radio', {name: '30 天', exact: true}).click();
     await page.waitForFunction(expected => {
-      const text = document.querySelector('#settings-model-usage .usage-token-card .usage-card-heading strong')?.textContent || '';
+      const text = document.querySelector('#settings-model-usage .fr-stats-kpi-value')?.textContent || '';
       return Number(text.replace(/[^0-9]/g, '')) === expected;
     }, modelUsageFixture.allTokens, {timeout});
     report.modelUsage = {
@@ -2874,26 +3035,18 @@ async function main() {
       filteredProvider: 'moonshot',
       filteredModel: 'kimi-k2.6',
       todayRequestCount: usageRequestCount,
-      allAverageUncachedInput: modelUsageFixture.allAverageUncachedInput,
-      allAverageCachedInput: modelUsageFixture.allAverageCachedInput,
-      allAverageOutput: modelUsageFixture.allAverageOutput,
-      todayAverageUncachedInput: modelUsageFixture.todayKimiAverageUncachedInput,
-      todayAverageCachedInput: modelUsageFixture.todayKimiAverageCachedInput,
-      todayAverageOutput: modelUsageFixture.todayKimiAverageOutput,
       breakdownHeaders,
       breakdownTotals,
       breakdownRequests,
-      breakdownSortedByInput,
-      breakdownSortedByOutput: true,
       breakdownSortedByRequests: true,
       breakdownSortedByTotal: true,
       filterPlaceholderMetrics,
       filterDropdownMetrics,
       tokenCoverage: coverageNotice,
       allCallTokenCoverage: allCoverageNotice?.trim(),
-      progressiveDisclosure: false,
-      averageCompositionAlwaysVisible: true,
-      requestRecordsAlwaysVisible: true,
+      progressiveDisclosure: true,
+      compositionVisible: true,
+      requestRecordsLazyExpanded: true,
       resetCancelPreserved: true,
       rangeKeyboard: true,
       resetFocusLoop: true,
@@ -2911,7 +3064,7 @@ async function main() {
     await selectSettingsSection(page, 'settings-translation-stats', 'usage');
     const refreshedTokenTotal = modelUsageFixture.allTokens + refreshEvent.deltaTokens;
     await page.waitForFunction(expected => {
-      const text = document.querySelector('#settings-model-usage .usage-token-card .usage-card-heading strong')?.textContent || '';
+      const text = document.querySelector('#settings-model-usage .fr-stats-kpi-value')?.textContent || '';
       return Number(text.replace(/[^0-9]/g, '')) === expected;
     }, refreshedTokenTotal, {timeout});
     report.modelUsage.returnRefreshTokens = refreshedTokenTotal;
@@ -2974,24 +3127,27 @@ async function main() {
     }
     await selectSettingsSection(page, 'settings-translation');
     report.screenshots.push(await screenshot(page, 'settings-dark-translation.png'));
-    await selectSettingsSection(page, 'settings-interface');
-    await page.locator('#settings-interface .loading-style-option').first().waitFor({state: 'visible', timeout});
-    const darkLoadingStyleSurfaces = await page.locator('.loading-style-option').evaluateAll(cards => (
+    await selectSettingsSection(page, 'settings-interface', 'motion');
+    await loadingStyleCards.first().waitFor({state: 'visible', timeout});
+    const darkLoadingStyleSurfaces = await loadingStyleCards.evaluateAll(cards => (
       cards.map(card => ({
+        value: card.getAttribute('data-loading-style-choice'),
         selected: card.classList.contains('selected'),
         backgroundColor: getComputedStyle(card).backgroundColor,
       }))
     ));
     const selectedDarkLoadingStyle = darkLoadingStyleSurfaces.find(item => item.selected);
-    if (darkLoadingStyleSurfaces.length !== expectedLoadingStyles.length
+    if (JSON.stringify(darkLoadingStyleSurfaces.map(item => item.value)) !== JSON.stringify(expectedLoadingStyles.map(([value]) => value))
+      || darkLoadingStyleSurfaces.filter(item => item.selected).length !== 1
       || darkLoadingStyleSurfaces.filter(item => !item.selected).some(item => !isDarkColor(item.backgroundColor))
       || !selectedDarkLoadingStyle
       || !selectedDarkLoadingStyle.backgroundColor.startsWith('rgba(')) {
       throw new Error(`段落加载样式暗色卡片仍为亮色：${JSON.stringify(darkLoadingStyleSurfaces)}`);
     }
+    report.translationLoadingStyles.darkSurfaces = darkLoadingStyleSurfaces;
     report.screenshots.push(await screenshot(page, 'settings-dark-loading-styles.png'));
     await selectSettingsSection(page, 'settings-translation-stats', 'usage');
-    const usageDarkSurface = await page.locator('#settings-model-usage .usage-card').first().evaluate(card => getComputedStyle(card).backgroundColor);
+    const usageDarkSurface = await page.locator('#settings-model-usage .fr-stats-kpi').first().evaluate(card => getComputedStyle(card).backgroundColor);
     if (!isDarkColor(usageDarkSurface)) throw new Error(`模型用量暗色卡片仍为亮色：${usageDarkSurface}`);
     report.screenshots.push(await screenshot(page, 'settings-dark-model-usage.png'));
     await selectSettingsSection(page, 'settings-data');
@@ -3112,6 +3268,14 @@ async function main() {
       'siliconCloud', 'newapi', 'infini', 'openrouter', 'groq', 'azureOpenai',
       'mistral', 'cohere', 'cerebras', 'togetherai', 'fireworks', 'deepinfra', 'perplexity', 'ollama',
     ];
+    // 新装时四个未配置的第三方平台默认关闭，旧配置及显式配置仍由配置迁移测试覆盖。
+    const defaultDisabledPlatforms = ['runcrate', 'cloudgpu', 'cheaperinference', 'cheapaimodel'];
+    const hiddenPlatforms = await page.evaluate(async expected => {
+      const stored = await chrome.runtime.sendMessage({type: 'configStorageRead', key: 'local:config'});
+      const config = typeof stored.value === 'string' ? JSON.parse(stored.value) : stored.value;
+      return config.disabledTranslationServices.filter(service => expected.includes(service)).sort();
+    }, defaultDisabledPlatforms);
+    if (JSON.stringify(hiddenPlatforms) !== JSON.stringify([...defaultDisabledPlatforms].sort())) throw new Error(`默认关闭的平台状态异常：${JSON.stringify(hiddenPlatforms)}`);
     const serviceViews = await serviceCatalog.locator('[data-service-view]')
       .evaluateAll(buttons => buttons.map(button => button.dataset.serviceView));
     if (serviceViews.length !== 0) {
@@ -3331,7 +3495,7 @@ async function main() {
     }
     const customServiceLabelLayout = await customServiceSection.locator(`[data-service-value="${customServiceId}"]`).evaluate(button => {
       const card = button.closest('.library-item')?.getBoundingClientRect();
-      const label = button.querySelector('.library-copy strong');
+      const label = button.querySelector('.library-name strong');
       const labelRect = label?.getBoundingClientRect();
       const labelStyle = label ? getComputedStyle(label) : null;
       return {
@@ -3345,7 +3509,6 @@ async function main() {
         textOverflow: labelStyle?.textOverflow ?? '',
         whiteSpace: labelStyle?.whiteSpace ?? '',
         overflowWrap: labelStyle?.overflowWrap ?? '',
-        status: button.querySelector('.library-copy small')?.textContent?.trim() || '',
       };
     });
     // ServiceCatalogItem.vue 明确允许完整名称换行，仍必须可见且落在卡片边界内。
@@ -3538,11 +3701,13 @@ async function main() {
     });
     const localDataImportDialog = page.getByTestId('local-data-import-dialog');
     await localDataImportDialog.waitFor({state: 'visible', timeout});
-    await localDataImportDialog.getByText('FluentRead 备份', {exact: true}).waitFor({state: 'visible', timeout});
+    await localDataImportDialog.getByText('流畅阅读 备份', {exact: true}).waitFor({state: 'visible', timeout});
     await localDataImportDialog.getByText(importFileName, {exact: true}).waitFor({state: 'visible', timeout});
     for (const sectionLabel of ['设置与凭据', '单词本', '模型用量']) {
       await localDataImportDialog.getByText(sectionLabel, {exact: true}).first().waitFor({state: 'visible', timeout});
     }
+    const configDetails = localDataImportDialog.locator('details.config-import-preview');
+    if (!await configDetails.getAttribute('open')) await configDetails.locator('summary').click();
     await localDataImportDialog.locator('.config-change-group h4')
       .filter({hasText: /^凭据安全/u})
       .waitFor({state: 'visible', timeout});
@@ -3725,22 +3890,27 @@ async function main() {
       report.screenshots.push(await screenshot(page, translationFile));
       report.responsive.push({page: 'settings-translation', ...viewport, ...translationMetrics});
 
-      await selectSettingsSection(page, 'settings-interface');
+      await selectSettingsSection(page, 'settings-interface', 'motion');
       await page.waitForTimeout(150);
       const loadingStyleMetrics = await page.evaluate(() => {
-        const picker = document.querySelector('.loading-style-picker');
+        const picker = document.querySelector('#settings-interface [data-settings-panel="motion"] .loading-style-picker');
         const pickerRect = picker?.getBoundingClientRect();
         const cards = [...(picker?.querySelectorAll('.loading-style-option') || [])];
         const cardRects = cards.map(card => card.getBoundingClientRect());
         return {
           horizontalOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
           pickerWithinViewport: Boolean(pickerRect
+            && pickerRect.width > 0 && pickerRect.height > 0
             && pickerRect.left >= -1
             && pickerRect.right <= window.innerWidth + 1),
           cardsWithinPicker: Boolean(pickerRect && cardRects.every(rect => (
-            rect.left >= pickerRect.left - 1 && rect.right <= pickerRect.right + 1
+            rect.width > 0 && rect.height > 0
+            && rect.left >= pickerRect.left - 1 && rect.right <= pickerRect.right + 1
           ))),
           optionCount: cards.length,
+          optionOrder: cards.map(card => card.getAttribute('data-loading-style-choice')),
+          nativeRadioCount: picker?.querySelectorAll('input[type="radio"][name="translation-loading-style"]:not(:disabled)').length || 0,
+          previewCount: picker?.querySelectorAll('.fluent-read-loading').length || 0,
           columnCount: new Set(cardRects.map(rect => Math.round(rect.left))).size,
           activeNavigationVisible: false,
         };
@@ -3750,7 +3920,11 @@ async function main() {
         || !loadingStyleMetrics.pickerWithinViewport
         || !loadingStyleMetrics.cardsWithinPicker
         || !loadingStyleMetrics.activeNavigationVisible
-        || loadingStyleMetrics.optionCount !== 15
+        || loadingStyleMetrics.optionCount !== expectedLoadingStyles.length
+        || JSON.stringify(loadingStyleMetrics.optionOrder) !== JSON.stringify(expectedLoadingStyles.map(([value]) => value))
+        || loadingStyleMetrics.nativeRadioCount !== expectedLoadingStyles.length
+        || loadingStyleMetrics.previewCount !== expectedAnimatedLoadingStyles.length
+        || loadingStyleMetrics.columnCount < 1
         || (viewport.width <= 480 && loadingStyleMetrics.columnCount > 2)) {
         throw new Error(`${viewport.width}px 段落加载样式响应式异常：${JSON.stringify(loadingStyleMetrics)}`);
       }
@@ -3762,8 +3936,8 @@ async function main() {
       await page.waitForTimeout(150);
       const usageMetrics = await page.evaluate(() => {
         const dashboard = document.querySelector('#settings-model-usage');
-        const toolbar = dashboard?.querySelector('.usage-toolbar');
-        const trend = dashboard?.querySelector('.usage-trend-plot');
+        const toolbar = dashboard?.querySelector('.fr-stats-toolbar');
+        const trend = dashboard?.querySelector('.fr-stats-chart-plot');
         const dashboardRect = dashboard?.getBoundingClientRect();
         const toolbarRect = toolbar?.getBoundingClientRect();
         return {
@@ -3775,8 +3949,8 @@ async function main() {
             && toolbarRect.left >= dashboardRect.left - 1
             && toolbarRect.right <= dashboardRect.right + 1),
           trendOverflow: trend ? trend.scrollWidth > trend.clientWidth + 1 : false,
-          providerFilterVisible: Boolean(dashboard?.querySelector('[aria-label="模型用量服务"]')?.getClientRects().length),
-          modelFilterVisible: Boolean(dashboard?.querySelector('[aria-label="模型用量模型"]')?.getClientRects().length),
+          providerFilterVisible: Boolean(dashboard?.querySelector('[aria-label="服务"]')?.getClientRects().length),
+          modelFilterVisible: Boolean(dashboard?.querySelector('[aria-label="模型"]')?.getClientRects().length),
         };
       });
       if (usageMetrics.horizontalOverflow
@@ -3795,7 +3969,7 @@ async function main() {
     const finalResetDialog = page.getByRole('alertdialog', {name: '清除本机模型用量？'});
     await finalResetDialog.waitFor({state: 'visible', timeout});
     report.screenshots.push(await screenshot(page, 'settings-model-usage-reset-confirmation.png'));
-    await finalResetDialog.getByRole('button', {name: '确认清除统计', exact: true}).click();
+    await finalResetDialog.getByRole('button', {name: '确认清除', exact: true}).click();
     await finalResetDialog.waitFor({state: 'hidden', timeout});
     await page.getByText('还没有模型调用记录', {exact: true}).waitFor({state: 'visible', timeout});
     const remainingUsageEvents = await page.evaluate(async () => {

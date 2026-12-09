@@ -1,0 +1,139 @@
+/**
+ * @file src/app/content/readerFeatures.ts
+ * 文件职责：为内容脚本组装阅读翻译界面的静态功能定义。
+ * 主要内容：按既有顺序接入悬浮球、划词、区域、图片、漫画与翻译进度的能力门控、配置判定和公开挂载端口。
+ * 模块边界：仅声明注册表输入；启停和挂载所有权由注册表负责，界面与翻译行为仍由各自功能实现。
+ */
+import type {ContentScriptContext} from 'wxt/utils/content-script-context';
+import type {Config} from '@/src/core/config/model';
+import type {ContentFeatureDefinition} from './featureRegistry';
+import {
+    isAreaTranslatorMounted,
+    isFloatingBallAllowedOnPage,
+    isFullPageTranslationActive,
+    isImageTranslatorMounted,
+    isImageTranslatorNeeded,
+    isMangaReaderPage,
+    isTranslationProgressPanelMounted,
+    isWholePageTranslateBarMounted,
+    mountAreaTranslator,
+    mountFloatingBall,
+    mountImageTranslator,
+    mountMangaEntry,
+    mountSelectionTranslator,
+    mountTranslationProgressPanel,
+    mountWholePageTranslateBar,
+    setMangaPeekOriginal,
+    startAreaTranslationFromContextMenu,
+    subscribeFullPageTranslationProgress,
+    translateSelectionFromRange,
+    unmountAreaTranslator,
+    unmountFloatingBall,
+    unmountImageTranslator,
+    unmountMangaEntry,
+    unmountSelectionTranslator,
+    unmountTranslationProgressPanel,
+    unmountWholePageTranslateBar,
+} from './features';
+
+function captureSelectionRange(): Range | null {
+    const selection = window.getSelection();
+    if (!selection?.toString().trim()) return null;
+    return selection.rangeCount > 0 ? selection.getRangeAt(0).cloneRange() : null;
+}
+
+export function createReaderContentFeatures(ctx: ContentScriptContext, config: Config): ContentFeatureDefinition[] {
+    let selectionTriggerCleanup: (() => void) | null = null;
+    let progressTriggerCleanup: (() => void) | null = null;
+
+    const disarmSelectionTrigger = (): void => {
+        selectionTriggerCleanup?.();
+        selectionTriggerCleanup = null;
+    };
+
+    const disarmProgressTrigger = (): void => {
+        progressTriggerCleanup?.();
+        progressTriggerCleanup = null;
+    };
+
+    const armUserscriptSelectionTranslator = (): unknown => {
+        if (captureSelectionRange()) return mountSelectionTranslator(ctx);
+        if (selectionTriggerCleanup) return;
+        const controller = new AbortController();
+        const onSelection = () => {
+            const range = captureSelectionRange();
+            if (!range) return;
+            disarmSelectionTrigger();
+            void Promise.resolve(mountSelectionTranslator(ctx)).then(() => {
+                if (captureSelectionRange()) translateSelectionFromRange(range);
+            });
+        };
+        document.addEventListener('mouseup', onSelection, {capture: true, signal: controller.signal});
+        document.addEventListener('keyup', onSelection, {capture: true, signal: controller.signal});
+        selectionTriggerCleanup = () => controller.abort();
+    };
+
+    const armUserscriptProgressPanel = (): unknown => {
+        if (isFullPageTranslationActive()) return mountTranslationProgressPanel(ctx);
+        if (progressTriggerCleanup) return;
+        progressTriggerCleanup = subscribeFullPageTranslationProgress((progress) => {
+            if (!progress.active) return;
+            disarmProgressTrigger();
+            void mountTranslationProgressPanel(ctx);
+        });
+    };
+
+    return [
+        {
+            id: 'floating-ball',
+            isEnabled: () => config.on && config.disableFloatingBall !== true && isFloatingBallAllowedOnPage(),
+            mount: () => mountFloatingBall(ctx),
+            unmount: unmountFloatingBall,
+            isMounted: () => Boolean(document.getElementById('fluent-read-floating-ball-container')),
+        },
+        {
+            id: 'selection-translator',
+            isEnabled: () => config.on && config.disableSelectionTranslator !== true && config.selectionTranslatorMode !== 'disabled',
+            mount: () => import.meta.env.BROWSER === 'userscript'
+                ? armUserscriptSelectionTranslator()
+                : mountSelectionTranslator(ctx),
+            unmount: () => {
+                disarmSelectionTrigger();
+                unmountSelectionTranslator();
+            },
+            isMounted: () => Boolean(selectionTriggerCleanup || document.getElementById('fluent-read-selection-translator-container')),
+        },
+        {
+            id: 'selection-area-translator',
+            requiredCapability: 'areaTranslation',
+            isEnabled: () => config.on && config.selectionAreaEnabled === true,
+            mount: () => mountAreaTranslator(ctx),
+            unmount: unmountAreaTranslator,
+            isMounted: isAreaTranslatorMounted,
+        },
+        {id: 'image-translator', requiredCapability: 'imageTranslation', isEnabled: isImageTranslatorNeeded,
+            mount: () => mountImageTranslator(), unmount: unmountImageTranslator, isMounted: isImageTranslatorMounted},
+        {id: 'manga-entry', requiredCapability: 'imageTranslation',
+            isEnabled: () => config.on && config.imageTranslationMangaEnabled && isMangaReaderPage(),
+            mount: () => mountMangaEntry(ctx, {startAreaTranslation: startAreaTranslationFromContextMenu, onPeekOriginal: setMangaPeekOriginal}), unmount: unmountMangaEntry},
+        {
+            id: 'translation-progress-panel',
+            isEnabled: () => config.on && config.translationProgressPanelEnabled === true,
+            mount: () => import.meta.env.BROWSER === 'userscript'
+                ? armUserscriptProgressPanel()
+                : mountTranslationProgressPanel(ctx),
+            unmount: () => {
+                disarmProgressTrigger();
+                unmountTranslationProgressPanel();
+            },
+            isMounted: () => Boolean(progressTriggerCleanup || isTranslationProgressPanelMounted()),
+        },
+        ...(import.meta.env.BROWSER === 'userscript' ? [] : [{
+            id: 'whole-page-translate-bar',
+            isEnabled: () => config.on && config.wholePageTranslateBarVisibility !== 'off',
+            mount: () => mountWholePageTranslateBar(ctx),
+            unmount: unmountWholePageTranslateBar,
+            isMounted: isWholePageTranslateBarMounted,
+        }]),
+    ];
+}

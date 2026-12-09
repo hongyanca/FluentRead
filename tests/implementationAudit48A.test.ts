@@ -25,6 +25,8 @@ vi.mock('@/src/app/content/features', () => ({
     restoreOriginalContent: () => {state.frameActions.push({frameId: state.currentFrame, action: 'restore'}); state.frameTranslations.set(state.currentFrame, false);},
     isFullPageTranslationActive: () => state.frameTranslations.get(state.currentFrame) === true,
     getTranslationToolbarStatus: () => 'idle',
+    getFullPageTranslationDiagnostic: () => undefined,
+    getFullPageTranslationDocumentToken: () => 'fixture-document',
 }));
 import {runContextMenuAction} from '@/src/app/background/contextMenuActions';
 import {CONFIG_AUTO_BACKUP_ALARM, CONFIG_AUTO_BACKUP_INTERVAL_MINUTES, installConfigAutoBackupRuntime} from '@/src/app/background/configAutoBackupRuntime';
@@ -35,7 +37,7 @@ import {runtimeFetch, setRuntimeFetch} from '@/src/platform/http/runtime';
 import {installConfigStorageBroadcast} from '@/src/app/background/configStorageBroadcast';
 import type {ConfigStoragePort} from '@/src/platform/storage/configStorage';
 import {createBaselineConfigAutoBackups} from '@/src/services/config/autoBackup';
-import {createBackgroundMessageRouter} from '@/src/app/background/messageRouter';
+import {createBackgroundMessageRouter} from '@/src/services/messaging/backgroundRouter';
 import {createContentRuntimeMessageHandler} from '@/src/app/content/messageRuntime';
 import {createTabTranslationStateReader} from '@/src/app/background/tabTranslationQuery';
 import {TabTranslationStateStore} from '@/src/app/background/tabTranslationState';
@@ -68,7 +70,7 @@ describe('audit48 A controlled public boundaries', () => {
         vi.stubGlobal('browser', {tabs: {sendMessage}});
         const result = await runContextMenuAction('translatePage', 4, {frameId: 2}, {id: 4}, translated);
         if (process.env.AUDIT48_FRAME_PROOF) writeFileSync(`${process.env.AUDIT48_FRAME_PROOF}.${translated ? 'restore' : 'translate'}.json`, JSON.stringify({entry: 'runContextMenuAction', consumer: 'createContentRuntimeMessageHandler', clickedFrame: 2, translatedBefore: translated, transportCalls: sendMessage.mock.calls, deliveries, featureActions: state.frameActions, responses, finalFrames: [...frames], result}, null, 2));
-        expect(result).toEqual({handled: true, isTranslated: !translated});
+        expect(result).toEqual({handled: true, isTranslated: !translated, toolbarStatus: 'idle'});
         expect(deliveries).toEqual([0]);
         expect(frames.get(2)).toBe(false);
         expect(state.frameActions).toEqual([{frameId: 0, action: translated ? 'restore' : 'fullPage'}]);
@@ -211,14 +213,27 @@ describe('audit48 A controlled public boundaries', () => {
         expect(translate).not.toHaveBeenCalled();
     });
 
-    it('startup removes persisted obsolete request-header rules without an HTTP request', async () => {
+    it('startup replaces obsolete request-header rules with the scoped built-in rule without an HTTP request', async () => {
         const gate = deferred<void>(); state.ready = gate.promise;
         const api = {getDynamicRules: vi.fn(async () => [{id: 2_763_000}, {id: 42}]), updateDynamicRules: vi.fn(async () => undefined)};
         const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
         vi.stubGlobal('browser', {runtime: {getURL: () => 'chrome-extension://controlled/'}, declarativeNetRequest: api});
         installRequestHeaderRuntime(); await flush(); expect(api.getDynamicRules).not.toHaveBeenCalled();
         gate.resolve(); await flush();
-        expect(api.updateDynamicRules).toHaveBeenCalledWith({removeRuleIds: [2_763_000], addRules: []});
+        expect(api.updateDynamicRules).toHaveBeenCalledOnce();
+        expect(api.updateDynamicRules).toHaveBeenCalledWith({
+            removeRuleIds: [2_763_000],
+            addRules: [{
+                id: 2_763_000,
+                priority: 2,
+                action: {type: 'modifyHeaders', requestHeaders: [{header: 'Origin', operation: 'remove'}]},
+                condition: {
+                    regexFilter: '^https?://index-translate\\.bilibili\\.com(?::[0-9]+)?/',
+                    initiatorDomains: ['controlled'],
+                    resourceTypes: ['xmlhttprequest'],
+                },
+            }],
+        });
         expect(fetch).not.toHaveBeenCalled();
     });
 

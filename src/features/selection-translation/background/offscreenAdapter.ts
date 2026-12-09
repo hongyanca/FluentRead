@@ -1,9 +1,11 @@
 /**
  * @file src/features/selection-translation/background/offscreenAdapter.ts
- * 文件职责：把划词 TTS 的播放、停止及路由信息转换为平台 Offscreen 消息，并验证隔离文档是否接受了对应音频请求。
- * 主要内容：定义响应与默认适配器，先读取接收端实例/版本、领取一次性播放许可，再携带本地 AbortSignal 发送 PLAY；仅在实例重建后有限重领，停止和 5 秒跳转携带稳定路由；跳转仅连接已有播放器。
- * 模块边界：适配器不合成音频、不创建 Audio 或 Offscreen document；音频资源生命周期归 offscreen 应用，Edge/Google TTS 获取归 handler/services，平台 client 负责文档创建与复用。
+ * 文件职责：适配划词 TTS 的 Offscreen 播放控制（播放、停止、跳转、暂停、继续、变速）与扩展页在线音频获取，把 AbortSignal 和稳定路由身份传到平台边界。
+ * 主要内容：定义响应与默认适配器，先读取接收端实例/版本、领取一次性播放许可，再携带取消信号发送 PLAY；支持停止、5 秒跳转、暂停、继续、实时变速及带超时的扩展页 Google 音频下载，并保留服务端 HTTP 错误状态、取消未消费的错误响应体。
+ * 模块边界：不合成音频、不创建 Audio 或 Offscreen document；音频解码与播放归调用页面，实际传输由 runtimeFetch 和平台 Offscreen client 执行。
  */
+import {cancelUnreadResponseBody, createRuntimeAbortContext, runtimeFetch} from '@/src/platform/http/runtime';
+import {readRetryAfterMs} from '@/src/platform/http/errors';
 import {extensionDomClient} from '@/src/platform/offscreen/extensionClient';
 import {parseSelectionTtsRoute} from '@/src/features/selection-translation/protocol';
 import type {
@@ -14,10 +16,15 @@ import {
     type OffscreenClient,
 } from '@/src/platform/offscreen/client';
 
+const PAGE_AUDIO_FETCH_TIMEOUT_MS = 10_000;
+
 interface SelectionTtsOffscreenResponse {
     readonly success?: boolean;
     readonly error?: string;
     readonly seeked?: boolean;
+    readonly paused?: boolean;
+    readonly resumed?: boolean;
+    readonly updated?: boolean;
     readonly revision?: string;
     readonly playbackToken?: string;
     readonly conflict?: boolean;
@@ -28,6 +35,23 @@ interface SelectionTtsOffscreenResponse {
 /** TTS 消息始终携带 {tabId, clientRequestId}，不依赖可重启 worker 的内存。 */
 export function createSelectionTtsOffscreenAdapter(client: OffscreenClient = extensionDomClient) {
     return {
+        async fetchPageAudio(url: string, signal: AbortSignal): Promise<{audio: ArrayBuffer; contentType: string}> {
+            const abort = createRuntimeAbortContext(PAGE_AUDIO_FETCH_TIMEOUT_MS, signal);
+            try {
+                const response = await runtimeFetch(url, {signal: abort.signal});
+                if (!response.ok) {
+                    cancelUnreadResponseBody(response);
+                    const retryAfterMs = readRetryAfterMs(response.headers);
+                    throw Object.assign(
+                        new Error(`Google TTS failed: ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`),
+                        {statusCode: response.status, ...(retryAfterMs ? {retryAfterMs} : {})},
+                    );
+                }
+                return {audio: await response.arrayBuffer(), contentType: response.headers.get('content-type') || 'audio/mpeg'};
+            } finally {
+                abort.cleanup();
+            }
+        },
         async play(payload: SelectionTtsPlaybackRequest, signal?: AbortSignal): Promise<void> {
             const route = parseSelectionTtsRoute(payload);
             const options = {signal, cancelMessage: {type: 'STOP_SELECTION_TTS', ...route}};
@@ -82,6 +106,30 @@ export function createSelectionTtsOffscreenAdapter(client: OffscreenClient = ext
             });
             if (response && !response.success) throw new Error(response.error || '语音跳转失败');
             return response?.seeked === true;
+        },
+
+        async pause(route: SelectionTtsRoute): Promise<boolean> {
+            const response = await client.sendIfPresent<SelectionTtsOffscreenResponse>({
+                type: 'PAUSE_SELECTION_TTS', ...route,
+            });
+            if (response && !response.success) throw new Error(response.error || '语音暂停失败');
+            return response?.paused === true;
+        },
+
+        async resume(route: SelectionTtsRoute): Promise<boolean> {
+            const response = await client.sendIfPresent<SelectionTtsOffscreenResponse>({
+                type: 'RESUME_SELECTION_TTS', ...route,
+            });
+            if (response && !response.success) throw new Error(response.error || '语音继续失败');
+            return response?.resumed === true;
+        },
+
+        async setRate(route: SelectionTtsRoute, rate: number): Promise<boolean> {
+            const response = await client.sendIfPresent<SelectionTtsOffscreenResponse>({
+                type: 'SET_RATE_SELECTION_TTS', ...route, rate,
+            });
+            if (response && !response.success) throw new Error(response.error || '语音倍速设置失败');
+            return response?.updated === true;
         },
     };
 }

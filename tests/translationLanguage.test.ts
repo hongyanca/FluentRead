@@ -11,15 +11,9 @@ vi.mock('@/src/services/config/store', () => ({
 }));
 
 import {resolveTranslationLanguages} from '@/src/core/translation/languages';
-import {containsEnglishMonthDate} from '@/src/core/language/detect';
 import {getTranslationLanguages} from '@/src/services/translation/languages';
 
 describe('翻译请求语言隔离', () => {
-    it('识别常见英文月份日期并忽略 HTML 标签', () => {
-        expect(containsEnglishMonthDate('26 April 2026')).toBe(true);
-        expect(containsEnglishMonthDate('<time>Apr 25, 2026</time>')).toBe(true);
-        expect(containsEnglishMonthDate('April release notes')).toBe(false);
-    });
     it('优先使用请求级语言而不需要改写默认配置', () => {
         expect(getTranslationLanguages({
             sourceLanguage: 'en',

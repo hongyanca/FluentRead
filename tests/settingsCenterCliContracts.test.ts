@@ -3,8 +3,9 @@ import {resolve} from 'node:path';
 import {Script} from 'node:vm';
 import ts from 'typescript';
 import {parseHTML} from 'linkedom';
+import {parse as parseVueSfc} from 'vue/compiler-sfc';
 import {describe, expect, it} from 'vitest';
-import {navigationGroups, navigationItems} from '@/src/features/settings/model/navigation';
+import {navigationGroups, navigationItems, SETTINGS_TABBED_SECTION_IDS} from '@/src/features/settings/model/navigation';
 import {interfaceSkinOptions, DEFAULT_POPUP_QUICK_FEATURE_ORDER, DEFAULT_POPUP_QUICK_FEATURE_VISIBILITY} from '@/src/core/config/interfaceAppearance';
 
 // Load only explicitly selected declarations. The CLI's launch, I/O and main()
@@ -27,6 +28,21 @@ function bindings(names: string[], globals: Record<string, unknown> = {}): Recor
 }
 
 describe('settings center CLI production contracts', () => {
+    it('keeps five continuous panel names and both ordering contracts aligned with the actual InterfaceSettings template', () => {
+        const panelOrder = productionInterfacePanelNames();
+        const contract = bindings(['expectedInterfaceGroups']);
+        expect(panelOrder).toHaveLength(5);
+        expect(new Set(panelOrder).size).toBe(5);
+        expect(panelOrder).toEqual(['translation', 'skin', 'motion', 'layout', 'font']);
+        expect(contract.expectedInterfaceGroups).toHaveLength(5);
+        expect(new Set(contract.expectedInterfaceGroups).size).toBe(5);
+        const layout = productionChineseCopy('settings.interface.popupLayout.label');
+        const font = productionChineseCopy('settings.interface.font.label');
+        expect(contract.expectedInterfaceGroups).toContain(layout);
+        expect(contract.expectedInterfaceGroups.at(-1)).toBe(font);
+        expect(bindings(['expectedInterfacePanelOrder']).expectedInterfacePanelOrder).toEqual(panelOrder);
+    });
+
     it('keeps exact canonical section names, order and grouping aligned with production', () => {
         const contract = bindings(['expectedNavigation', 'expectedNavigationGroups']);
         expect(contract.expectedNavigation).toEqual(navigationItems.map(item => [item.id, item.label]));
@@ -65,18 +81,39 @@ describe('settings center CLI production contracts', () => {
     });
 });
 
-function navigationPage(mobileVisible: boolean, initiallyCollapsed = false) {
+function navigationPage(mobileVisible: boolean, initiallyCollapsed = false, panelKind: 'category' | 'anchor' = 'category') {
     const actions: string[] = [];
     let activeSection = '';
     let collapsed = initiallyCollapsed;
+    const {document} = parseHTML('<!doctype html><html><body><nav class="settings-page-tabs"></nav></body></html>');
+    const layout = document.createElement('div');
+    layout.innerHTML = '<select class="mobile-settings-navigation"></select><nav aria-label="设置分类"><button class="nav-group-toggle"></button></nav>';
+    document.body.append(layout);
+    const layoutNodes = [...layout.querySelectorAll('select, button')];
+    layoutNodes.forEach((node, index) => {Object.assign(node, {getClientRects: () => (index === 0 ? mobileVisible : !mobileVisible) ? [{}] : []});});
+    const continuousPanels = productionInterfacePanelNames().map(id => {
+        const panel = document.createElement('section');
+        panel.dataset.settingsAnchor = id;
+        document.body.append(panel);
+        return panel;
+    });
     const page = {
         locator(selector: string): any {
+            if (selector === '.settings-app > .sidebar') return {waitFor: async (options: unknown) => {expect(options).toEqual({state: 'visible', timeout: 30000}); actions.push('shell-visible');}};
             if (selector === 'select.mobile-settings-navigation') return {
                 isVisible: async () => mobileVisible,
                 selectOption: async (id: string) => {activeSection = id; actions.push(`mobile:${id}`);},
             };
             if (selector.startsWith('.settings-page-tabs')) return {
-                click: async () => {actions.push(`panel:${selector.match(/data-settings-category="([^"]+)"/)?.[1]}`);},
+                click: async () => {
+                    const id = selector.match(/data-settings-category="([^"]+)"/)?.[1];
+                    expect(id).toBeDefined();
+                    expect(selector).toContain(`button[data-settings-anchor-link="${id}"]`);
+                    const button = document.createElement('button');
+                    button.setAttribute(`data-settings-${panelKind === 'category' ? 'category' : 'anchor-link'}`, id!);
+                    document.querySelector('.settings-page-tabs')!.replaceChildren(button);
+                    actions.push(`panel:${id}`);
+                },
             };
             const id = selector.match(/data-section="([^"]+)"/)?.[1];
             if (!id) throw new Error(`Unexpected navigation selector: ${selector}`);
@@ -99,23 +136,56 @@ function navigationPage(mobileVisible: boolean, initiallyCollapsed = false) {
                 },
             };
         },
+        waitForFunction: async (predicate: (id?: string) => boolean, id?: string, options?: {timeout: number}) => {
+            if (id === undefined) {
+                expect(predicate()).toBe(true);
+                const saved = layoutNodes.map(node => node.getClientRects);
+                layoutNodes.forEach(node => {Object.assign(node, {getClientRects: () => []});});
+                expect(predicate()).toBe(false);
+                layoutNodes.forEach((node, index) => {Object.assign(node, {getClientRects: saved[index]});});
+                actions.push('layout-ready'); return;
+            }
+            expect(options).toEqual({timeout: 30000});
+            expect(actions.at(-1)).toBe(`panel:${id}`);
+            const button = document.querySelector('.settings-page-tabs button')!;
+            // Run the actual CLI callback against DOM state, including the wrong
+            // aria-current value, so a no-op or permissive wait cannot pass.
+            expect(predicate(id)).toBe(false);
+            button.setAttribute('aria-current', panelKind === 'category' ? 'location' : 'true');
+            expect(predicate(id)).toBe(false);
+            button.setAttribute('aria-current', panelKind === 'category' ? 'true' : 'location');
+            expect(predicate(id)).toBe(true);
+            expect(predicate(`${id}-missing`)).toBe(false);
+            actions.push(`panel-active:${id}`);
+        },
     };
-    return {page, actions};
+    return {page, actions, document, continuousPanels};
 }
 
 describe('settings center CLI navigation interactions', () => {
     it.each([false, true])('uses the visible desktop/mobile navigation before selecting model usage (mobile=%s)', async mobile => {
-        const {selectSettingsSection} = bindings(['settingsNavigationSelector', 'selectSettingsSection']);
         const fixture = navigationPage(mobile);
+        const {selectSettingsSection} = bindings(['settingsNavigationSelector', 'selectSettingsSection'], {document: fixture.document});
         await selectSettingsSection(fixture.page, 'settings-translation-stats', 'usage');
-        expect(fixture.actions).toEqual([`${mobile ? 'mobile' : 'sidebar'}:settings-translation-stats`, 'active:settings-translation-stats', 'panel:usage']);
+        expect(fixture.actions).toEqual(['shell-visible', 'layout-ready', `${mobile ? 'mobile' : 'sidebar'}:settings-translation-stats`, 'active:settings-translation-stats', 'panel:usage', 'panel-active:usage']);
+        expect(SETTINGS_TABBED_SECTION_IDS.has('settings-translation-stats')).toBe(true);
+    });
+
+    it.each([false, true])('waits for the motion anchor while retaining all continuous interface panels (mobile=%s)', async mobile => {
+        const fixture = navigationPage(mobile, false, 'anchor');
+        const {selectSettingsSection} = bindings(['settingsNavigationSelector', 'selectSettingsSection'], {document: fixture.document});
+        await selectSettingsSection(fixture.page, 'settings-interface', 'motion');
+        expect(fixture.actions).toEqual(['shell-visible', 'layout-ready', `${mobile ? 'mobile' : 'sidebar'}:settings-interface`, 'active:settings-interface', 'panel:motion', 'panel-active:motion']);
+        expect(SETTINGS_TABBED_SECTION_IDS.has('settings-interface')).toBe(false);
+        expect(fixture.continuousPanels.map(panel => panel.dataset.settingsAnchor)).toEqual(bindings(['expectedInterfacePanelOrder']).expectedInterfacePanelOrder);
+        expect(fixture.continuousPanels.every(panel => !panel.hidden)).toBe(true);
     });
 
     it('reopens a collapsed group before clicking its section', async () => {
-        const {selectSettingsSection} = bindings(['settingsNavigationSelector', 'selectSettingsSection']);
         const fixture = navigationPage(false, true);
+        const {selectSettingsSection} = bindings(['settingsNavigationSelector', 'selectSettingsSection'], {document: fixture.document});
         await selectSettingsSection(fixture.page, 'settings-selection');
-        expect(fixture.actions).toEqual(['expand-group', 'sidebar:settings-selection', 'active:settings-selection']);
+        expect(fixture.actions).toEqual(['shell-visible', 'layout-ready', 'expand-group', 'sidebar:settings-selection', 'active:settings-selection']);
     });
 
     it('requires a visible, in-bounds mobile selection matching the active canonical section', () => {
@@ -132,6 +202,27 @@ describe('settings center CLI navigation interactions', () => {
 
 function productionSource(relative: string): string {
     return readFileSync(resolve(__dirname, '..', relative), 'utf8');
+}
+
+function productionInterfacePanelNames(): string[] {
+    const filename = 'src/features/settings/ui/InterfaceSettings.vue';
+    const parsed = parseVueSfc(productionSource(filename), {filename});
+    if (parsed.errors.length || !parsed.descriptor.template) throw new Error('Invalid actual InterfaceSettings template');
+    return [...parsed.descriptor.template.content.matchAll(/<SettingsPanel\b[^>]*\bname="([^"]+)"/gu)].map(match => match[1]);
+}
+
+function productionChineseCopy(key: string): string {
+    const relative = 'src/core/i18n/messages/zh-CN.ts';
+    const messages = ts.createSourceFile(relative, productionSource(relative), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    let value: string | undefined;
+    const visit = (node: ts.Node) => {
+        if (ts.isPropertyAssignment(node) && ts.isStringLiteralLike(node.name) && node.name.text === key
+            && ts.isStringLiteralLike(node.initializer)) value = node.initializer.text;
+        ts.forEachChild(node, visit);
+    };
+    visit(messages);
+    if (value === undefined) throw new Error(`Missing actual Chinese message: ${key}`);
+    return value;
 }
 
 function cssDeclarations(relative: string, selector: string): Record<string, string> {
@@ -215,30 +306,29 @@ describe('settings center CLI remaining current UI contracts', () => {
         expect(matrix?.getText(ast)).toContain('layoutMetrics.featureCount !== expectedExpandedQuickFeatureCount');
     });
 
-    it('uses the flat palette surface and the declared action background for every light/dark skin', () => {
+    it('uses the popup-only craft surface and declared action background for every light/dark skin', () => {
         const {matchesPalettePopupSurfaces} = bindings(['parseHexColor', 'parseCssColor', 'matchesPalettePopupSurfaces']);
-        const palette = cssDeclarations('src/ui/styles/interface-skins/palette.css', ':root[data-interface-skin-kind="palette"][data-interface-skin] .popup-shell');
-        const button = cssDeclarations('src/ui/styles/interface-skins/palette.css', ':root[data-interface-skin-kind="palette"][data-interface-skin] .translate-button');
-        expect(palette.background).toBe('var(--skin-page)');
-        expect(button.background).toBe('var(--skin-action-background, var(--brand))');
-        for (const skin of interfaceSkinOptions.filter(skin => skin.kind === 'palette')) {
-            for (const theme of ['', '.dark']) {
-                const file = `src/ui/styles/interface-skins/${skin.value}.css`;
-                const light = cssDeclarations(file, `:root[data-interface-skin="${skin.value}"]`);
-                // Dark declarations override the still-matching light rule; some skins
-                // intentionally inherit the action fill or share one light/dark rule.
-                const tokens = theme ? {...light, ...cssDeclarations(file, `:root${theme}[data-interface-skin="${skin.value}"]`)} : light;
-                const declared = tokens['--skin-action-background'];
-                expect(declared, `${skin.value}${theme} action background`).toMatch(/^#[\da-f]{3,6}$/i);
+        const baseFile = 'src/ui/styles/interface-skins/popup-skins-base.css';
+        const themesFile = 'src/ui/styles/interface-skins/popup-skins-themes.css';
+        const shell = cssDeclarations(baseFile, ':root[data-popup-root][data-interface-skin-kind="craft"][data-interface-skin] .popup-shell');
+        const button = cssDeclarations(baseFile, ':root[data-popup-root][data-interface-skin-kind="craft"][data-interface-skin] .translate-button');
+        expect(shell.background).toBe('var(--skin-page-bg, var(--skin-page))');
+        expect(button.background).toBe('var(--skin-action-bg, var(--skin-brand))');
+        for (const skin of interfaceSkinOptions.filter(skin => skin.kind === 'craft')) {
+            const selectors = skin.toneMode === 'dark'
+                ? [`:root[data-popup-root][data-interface-skin="${skin.value}"]`]
+                : [`:root[data-popup-root]:not(.dark)[data-interface-skin="${skin.value}"]`, `:root.dark[data-popup-root][data-interface-skin="${skin.value}"]`];
+            for (const selector of selectors) {
+                const tokens = cssDeclarations(themesFile, selector);
+                const declared = tokens['--skin-action-bg'];
+                expect(declared, `${skin.value} (${selector}) action background`).toMatch(/^(#[\da-f]{6}|linear-gradient\()/i);
+                const solid = declared.match(/#[\da-f]{6}/i)?.[0] ?? '';
                 expect(matchesPalettePopupSurfaces({
-                    actionContrast: 4.5, declaredActionBackground: declared, translateButtonBackground: declared,
+                    actionContrast: 4.5, declaredActionBackground: solid, translateButtonBackground: solid,
                     translateButtonBackgroundImage: 'none', shellBackgroundImage: 'none',
                 })).toBe(true);
             }
         }
-        const shuimo = cssDeclarations('src/ui/styles/interface-skins/shuimo.css', ':root[data-interface-skin="shuimo"]');
-        expect(shuimo['--skin-action-background']).not.toBe(shuimo['--brand']);
-        expect(source).toContain("declaredActionBackground: rootStyle.getPropertyValue('--skin-action-background').trim()");
     });
 
     it.each([
@@ -255,24 +345,14 @@ describe('settings center CLI remaining current UI contracts', () => {
         expect(matchesPalettePopupSurfaces(metrics)).toBe(false);
     });
 
-    it('finds current always-visible model usage sections and their exact accessible names', () => {
-        const {modelUsageAverageSelector, modelUsageRequestLogSelector} = bindings(['modelUsageAverageSelector', 'modelUsageRequestLogSelector']);
+    it('keeps model usage composition and lazy collapsible request log headings accessible', () => {
         const dashboard = productionSource('src/features/model-usage/ui/ModelUsageDashboard.vue');
-        const average = dashboard.match(/<section\b[^>]*class="usage-average-card"[^>]*>/)?.[0];
-        const requests = dashboard.match(/<section\b[^>]*class="usage-card usage-request-log-card"[^>]*>/)?.[0];
-        const title = dashboard.match(/<strong id="usage-request-log-title">[^<]*<\/strong>/)?.[0];
-        expect(average).toBeDefined(); expect(requests).toBeDefined(); expect(title).toBeDefined();
-        const {document} = parseHTML(`<html><body><div id="settings-model-usage">${average}</section>${requests}${title}</section></div></body></html>`);
-        const averageSection = document.querySelector(modelUsageAverageSelector)!;
-        const requestSection = document.querySelector(modelUsageRequestLogSelector)!;
-        expect(averageSection.getAttribute('aria-label')).toBe('平均每次请求');
-        expect(requestSection.getAttribute('aria-labelledby')).toBe('usage-request-log-title');
-        expect(requestSection.querySelector('#usage-request-log-title')?.textContent).toBe('模型调用记录');
-        expect(averageSection.querySelector('summary')).toBeNull();
-        expect(requestSection.querySelector('summary')).toBeNull();
-        const legacy = parseHTML('<html><body><div id="settings-model-usage"><details class="usage-average-card"><summary>平均</summary></details><details class="usage-request-log-card" open><summary>请求记录</summary></details></div></body></html>').document;
-        expect(legacy.querySelector(modelUsageAverageSelector)).toBeNull();
-        expect(legacy.querySelector(modelUsageRequestLogSelector)).toBeNull();
+        const composition = productionSource('src/features/model-usage/ui/ModelTokenComposition.vue');
+        expect(composition).toContain('class="fr-stats-card usage-composition-card"');
+        expect(composition).toContain('aria-labelledby="usage-composition-title"');
+        expect(dashboard).toContain('heading-id="usage-request-log-title"');
+        expect(dashboard).toContain('panel-id="usage-request-log-panel"');
+        expect(dashboard).toContain('StatsDisclosureCard');
     });
 
     it('retains the exact production default-service help copy', () => {
@@ -287,7 +367,7 @@ describe('settings center CLI remaining current UI contracts', () => {
 
     it('keeps the complete custom-service name visible, wrapping and within its card', () => {
         const {matchesWrappedServiceLabel} = bindings(['matchesWrappedServiceLabel']);
-        const css = cssDeclarations('src/features/settings/ui/services/ServiceCatalogItem.vue', '.library-copy strong');
+        const css = cssDeclarations('src/features/settings/ui/services/ServiceCatalogItem.vue', '.library-name strong');
         expect(css['white-space']).toBe('normal');
         expect(css['overflow-wrap']).toBe('anywhere');
         const metrics = {

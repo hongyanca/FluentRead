@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
         disableSelectionTranslator: false,
         customSelectionTranslatorHotkey: '',
         selectionTranslatorBidirectional: false,
+        selectionClickSelectEnabled: false,
+        selectionClickSelectHotkey: 'Alt+Shift+S',
         from: 'auto',
         to: 'zh',
     },
@@ -26,6 +28,7 @@ const mocks = vi.hoisted(() => ({
         hasCandidate?: () => boolean,
     ) => hasCandidate?.() ?? false),
     getSelection: vi.fn<() => Selection | null>(() => null),
+    shouldIgnoreSelection: vi.fn(() => false),
 }));
 
 vi.mock('@/src/services/config/store', () => ({config: mocks.config}));
@@ -42,7 +45,7 @@ vi.mock('@/src/features/full-page-translation/public', () => ({
 vi.mock('@/src/features/selection-translation/core', async importOriginal => ({
     ...await importOriginal<typeof import('@/src/features/selection-translation/core')>(),
     readSelectionText: vi.fn((_range: Range, value: string) => value),
-    shouldIgnoreSelection: vi.fn(() => false),
+    shouldIgnoreSelection: mocks.shouldIgnoreSelection,
 }));
 
 type Listener = (event: Record<string, unknown>) => void;
@@ -91,6 +94,8 @@ beforeEach(() => {
         disableSelectionTranslator: false,
         customSelectionTranslatorHotkey: '',
         selectionTranslatorBidirectional: false,
+        selectionClickSelectEnabled: false,
+        selectionClickSelectHotkey: 'Alt+Shift+S',
         from: 'auto',
         to: 'zh',
     });
@@ -124,6 +129,89 @@ function visibleSelection(text: string): Selection {
 }
 
 describe('全文翻译快捷键状态联动', () => {
+    it.each([false,true])('an existing translation card is excluded only when it is contained by the selection (%s)', async contains => {
+        const host={} as HTMLElement,selection={...visibleSelection('Selected English text'),containsNode:vi.fn(()=>contains)};
+        vi.mocked(document.getElementById).mockReturnValue(host);mocks.getSelection.mockReturnValue(selection as unknown as Selection);
+        const {createContentHotkeyRuntime}=await import('@/src/app/content/hotkeyRuntime');
+        expect(createContentHotkeyRuntime(()=>false).selectionShortcutPorts.hasActiveSelectionTranslationCandidate()).toBe(!contains);
+        expect(selection.containsNode).toHaveBeenCalledWith(host,true);
+    });
+    it('rejects a protected selection and accepts a height-only line after an empty rectangle', async () => {
+        const range={getClientRects:()=>[{width:0,height:0},{width:0,height:24}],getBoundingClientRect:vi.fn()};
+        mocks.getSelection.mockReturnValue({rangeCount:1,isCollapsed:false,toString:()=>'Selected English text',getRangeAt:()=>range} as unknown as Selection);
+        const {createContentHotkeyRuntime}=await import('@/src/app/content/hotkeyRuntime'),ports=createContentHotkeyRuntime(()=>false).selectionShortcutPorts;
+        mocks.shouldIgnoreSelection.mockReturnValueOnce(true);expect(ports.hasActiveSelectionTranslationCandidate()).toBe(false);
+        expect(ports.hasActiveSelectionTranslationCandidate()).toBe(true);expect(range.getBoundingClientRect).not.toHaveBeenCalled();
+    });
+    it.each([[160, 0, true], [0, 24, true], [0, 0, false]])('逐行矩形为空时根据总边界 %i×%i 判断可见选区', async (width, height, visible) => {
+        const bounds = vi.fn(() => ({width, height}));
+        const range = {getClientRects: () => [], getBoundingClientRect: bounds};
+        mocks.getSelection.mockReturnValue({rangeCount: 1, isCollapsed: false, toString: () => 'Selected English text', getRangeAt: () => range} as unknown as Selection);
+        const {createContentHotkeyRuntime} = await import('@/src/app/content/hotkeyRuntime');
+        expect(createContentHotkeyRuntime(() => false).selectionShortcutPorts.hasActiveSelectionTranslationCandidate()).toBe(visible);
+        expect(bounds).toHaveBeenCalledOnce();
+    });
+    it('allows the selection shortcut candidate inside the same editable text range', async () => {
+        const range = {getClientRects: () => [{width: 160, height: 24}],
+            getBoundingClientRect: () => ({width: 160, height: 24})};
+        mocks.getSelection.mockReturnValue({rangeCount: 1, isCollapsed: false,
+            toString: () => 'Selected text inside the editor.', getRangeAt: () => range} as unknown as Selection);
+        const {createContentHotkeyRuntime} = await import('@/src/app/content/hotkeyRuntime');
+        const ports = createContentHotkeyRuntime(() => false).selectionShortcutPorts;
+        expect(ports.hasActiveSelectionTranslationCandidate()).toBe(true);
+        expect(mocks.shouldIgnoreSelection).toHaveBeenCalledWith(range, true);
+    });
+    it('detects a valid selection shortcut candidate inside an open ShadowRoot when document Selection is collapsed', async () => {
+        const range = {getClientRects: () => [{width: 160, height: 24}],
+            getBoundingClientRect: () => ({width: 160, height: 24})};
+        const shadowSelection = {
+            rangeCount: 1,
+            isCollapsed: false,
+            toString: () => 'Selected text inside open shadow DOM.',
+            getRangeAt: () => range,
+        };
+        const shadowRoot = {nodeType: 11, host: null as unknown, getSelection: () => shadowSelection};
+        const host = {nodeType: 1, id: 'reddit-post', isConnected: true, ownerDocument: document, shadowRoot, hasAttribute: () => false};
+        shadowRoot.host = host;
+        Object.defineProperty(document, 'activeElement', {configurable: true, value: host});
+        mocks.getSelection.mockReturnValue({rangeCount: 0, isCollapsed: true, toString: () => ''} as unknown as Selection);
+
+        const {createContentHotkeyRuntime} = await import('@/src/app/content/hotkeyRuntime');
+        const ports = createContentHotkeyRuntime(() => false).selectionShortcutPorts;
+        expect(ports.hasActiveSelectionTranslationCandidate()).toBe(true);
+        expect(mocks.shouldIgnoreSelection).toHaveBeenCalledWith(range, true);
+    });
+    it.each([['Alt+T', 'MacIntel', 'macOS'], ['custom', 'Win32', '其他']] as const)('开发模式记录实际配置的 %s 快捷键并执行全文动作', async (configured, platform, os) => {
+        vi.stubGlobal('process', {env: {NODE_ENV: 'development'}});
+        vi.stubGlobal('navigator', {platform});
+        mocks.config.floatingBallHotkey = configured;
+        mocks.config.customFloatingBallHotkey = configured === 'custom' ? 'Alt+T' : '';
+        const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+        try {
+            const {createContentHotkeyRuntime} = await import('@/src/app/content/hotkeyRuntime');
+            const toggle = vi.fn();
+            createContentHotkeyRuntime(() => false, {toggleFullPage: toggle}).installFloatingBallHotkey(new AbortController().signal);
+            const listeners = (document as typeof document & {__listeners: Map<string, Listener[]>}).__listeners;
+            listeners.get('keydown')![0](keyboardEvent({key: 'Alt', code: 'AltLeft'}));
+            listeners.get('keydown')![0](keyboardEvent());
+            expect(toggle).toHaveBeenCalledOnce();
+            expect(log).toHaveBeenCalledWith(expect.stringContaining(`系统: ${os}`));
+            expect(log).toHaveBeenCalledWith(expect.stringContaining('快捷键: Alt+T'));
+        } finally {log.mockRestore();}
+    });
+    it('两点选取在尚无选区时预留启动键，关闭或受限 frame 不检查选区几何', async () => {
+        mocks.config.selectionClickSelectEnabled = true;
+        const {createContentHotkeyRuntime} = await import('@/src/app/content/hotkeyRuntime');
+        const event = keyboardEvent({key: 'S', code: 'KeyS', shiftKey: true}) as unknown as KeyboardEvent;
+        expect(createContentHotkeyRuntime(() => false).selectionShortcutPorts.shouldReserveSelectionShortcut(event)).toBe(true);
+        expect(mocks.shouldClaimConfiguredHotkey).not.toHaveBeenCalled();
+        expect(mocks.getSelection).not.toHaveBeenCalled();
+        expect(createContentHotkeyRuntime(() => true).selectionShortcutPorts.shouldReserveSelectionShortcut(event)).toBe(false);
+        expect(createContentHotkeyRuntime(() => false, {selectionAvailable: false}).selectionShortcutPorts.shouldReserveSelectionShortcut(event)).toBe(false);
+        mocks.config.selectionClickSelectEnabled = false;
+        expect(createContentHotkeyRuntime(() => false).selectionShortcutPorts.shouldReserveSelectionShortcut(event)).toBe(false);
+    });
+
     it('仅右键触发不占用划词快捷键', async () => {
         mocks.config.selectionTranslatorTrigger = 'contextMenu';
         mocks.config.customSelectionTranslatorHotkey = 'Ctrl+Shift+Y';
@@ -232,6 +320,93 @@ describe('全文快捷键与录制器使用同一逻辑按键', () => {
         keydown(keyboardEvent({key: 'Shift', code: 'ShiftLeft', shiftKey: true}));
         keydown(keyboardEvent({key: '!', code: 'Digit1', shiftKey: true}));
         expect(toggleFullPage).toHaveBeenCalledTimes(2);
+    });
+
+    it('输入框内无 Control/Alt/Meta 的全文快捷键让行给字符输入，输入框外照常触发', async () => {
+        Object.assign(mocks.config, {floatingBallHotkey: 'custom', customFloatingBallHotkey: 'Shift+1'});
+        const {toggleFullPage, keydown, keyup} = await installFullPageHotkey();
+        const textarea = {tagName: 'TEXTAREA', getAttribute: () => null};
+        const typed = keyboardEvent({key: '!', code: 'Digit1', shiftKey: true, altKey: false, composedPath: () => [textarea]});
+        keydown(keyboardEvent({key: 'Shift', code: 'ShiftLeft', shiftKey: true, altKey: false, composedPath: () => [textarea]}));
+        keydown(typed);
+        expect(toggleFullPage).not.toHaveBeenCalled();
+        expect(typed.preventDefault).not.toHaveBeenCalled();
+        keyup(keyboardEvent({key: '1', code: 'Digit1', shiftKey: false, altKey: false}));
+        keyup(keyboardEvent({key: 'Shift', code: 'ShiftLeft', shiftKey: false, altKey: false}));
+
+        keydown(keyboardEvent({key: 'Shift', code: 'ShiftLeft', shiftKey: true, altKey: false, composedPath: () => []}));
+        keydown(keyboardEvent({key: '!', code: 'Digit1', shiftKey: true, altKey: false, composedPath: () => []}));
+        expect(toggleFullPage).toHaveBeenCalledOnce();
+    });
+
+    it('isTypingKeystroke 只把输入法组合与输入场景内无 Control/Alt/Meta 的按键视为字符输入', async () => {
+        const {isTypingKeystroke, isEditingInPage} = await import('@/src/shared/dom/editingTarget');
+        const input = {tagName: 'INPUT', getAttribute: () => null};
+        const key = (overrides: Record<string, unknown>) => keyboardEvent({altKey: false, composedPath: () => [input], ...overrides}) as unknown as KeyboardEvent;
+        expect(isTypingKeystroke(key({keyCode: 229, composedPath: () => []}), document)).toBe(true);
+        expect(isTypingKeystroke(key({altKey: true, keyCode: 229, isComposing: false, composedPath: () => []}), document)).toBe(false);
+        expect(isTypingKeystroke(key({altKey: true, isComposing: true, composedPath: () => []}), document)).toBe(true);
+        expect(isTypingKeystroke(key({}), document)).toBe(true);
+        for (const modifier of ['ctrlKey', 'altKey', 'metaKey']) expect(isTypingKeystroke(key({[modifier]: true}), document)).toBe(false);
+        const articleCustom = {tagName: 'SHREDDIT-POST', getAttribute: (name: string) => name === 'role' ? 'article' : null, hasAttribute: () => false, closest: () => null};
+        Object.defineProperty(document, 'activeElement', {configurable: true, value: articleCustom});
+        expect(isEditingInPage(key({composedPath: () => []}), document)).toBe(false);
+    });
+
+    it('Safari 遗留修饰键自愈、visibilitychange/pagehide/contextmenu 复位与修饰键传播仲裁', async () => {
+        const winListeners = new Map<string, Listener[]>();
+        vi.stubGlobal('window', {
+            getSelection: mocks.getSelection,
+            addEventListener: vi.fn((type: string, fn: Listener) => {
+                winListeners.set(type, [...(winListeners.get(type) ?? []), fn]);
+            }),
+        });
+        const {createContentHotkeyRuntime} = await import('@/src/app/content/hotkeyRuntime');
+        const toggleFullPage = vi.fn();
+        const runtime = createContentHotkeyRuntime(() => false, {toggleFullPage});
+        runtime.installFloatingBallHotkey(new AbortController().signal);
+        const docListeners = (document as typeof document & {__listeners: Map<string, Listener[]>}).__listeners;
+        const keydown = docListeners.get('keydown')!.at(-1)!;
+
+        // 遗留 Control 修饰键在后续 Alt+T 按下时被自愈移除，不再卡死全文快捷键
+        keydown(keyboardEvent({key: 'Control', code: 'ControlLeft', ctrlKey: true, altKey: false}));
+        keydown(keyboardEvent({key: 'Alt', code: 'AltLeft', altKey: true, ctrlKey: false}));
+        keydown(keyboardEvent({key: '†', code: 'KeyT', altKey: true, ctrlKey: false, keyCode: 229}));
+        expect(toggleFullPage).toHaveBeenCalledOnce();
+
+        // visibilitychange(hidden)、contextmenu 与 pagehide 均清除遗留按键集合
+        Object.defineProperty(document, 'hidden', {configurable: true, value: false});
+        docListeners.get('visibilitychange')!.at(-1)!({});
+        Object.defineProperty(document, 'hidden', {configurable: true, value: true});
+        docListeners.get('visibilitychange')!.at(-1)!({});
+        keydown(keyboardEvent({key: 'Shift', code: 'ShiftLeft', shiftKey: true, altKey: false}));
+        docListeners.get('contextmenu')!.at(-1)!({});
+        keydown(keyboardEvent({key: 'Alt', code: 'AltLeft', altKey: true}));
+        winListeners.get('pagehide')!.at(-1)!({});
+        keydown(keyboardEvent({key: 'Alt', code: 'AltLeft', altKey: true}));
+        keydown(keyboardEvent({key: 't', code: 'KeyT', altKey: true}));
+        expect(toggleFullPage).toHaveBeenCalledTimes(2);
+
+        // shouldAllowModifierPropagation 仅放行当前全文快捷键确实使用的修饰键
+        const allow = runtime.selectionShortcutPorts.shouldAllowModifierPropagation!;
+        expect(allow(keyboardEvent({key: 'Alt', code: 'AltLeft'}) as unknown as KeyboardEvent)).toBe(true);
+        expect(allow(keyboardEvent({key: 'Control', code: 'ControlLeft'}) as unknown as KeyboardEvent)).toBe(false);
+        expect(allow(keyboardEvent({key: 't', code: 'KeyT'}) as unknown as KeyboardEvent)).toBe(false);
+        mocks.config.floatingBallHotkey = 'none';
+        expect(allow(keyboardEvent({key: 'Alt', code: 'AltLeft'}) as unknown as KeyboardEvent)).toBe(false);
+    });
+
+    it('输入框内带 Alt 的全文快捷键仍然生效，输入法组合期间不触发', async () => {
+        const {toggleFullPage, keydown, keyup} = await installFullPageHotkey();
+        const input = {tagName: 'INPUT', getAttribute: () => null};
+        keydown(keyboardEvent({key: 'Alt', code: 'AltLeft', composedPath: () => [input], isComposing: true}));
+        keydown(keyboardEvent({composedPath: () => [input], isComposing: true}));
+        expect(toggleFullPage).not.toHaveBeenCalled();
+        keyup(keyboardEvent({altKey: false}));
+        keyup(keyboardEvent({key: 'Alt', code: 'AltLeft', altKey: false}));
+        keydown(keyboardEvent({key: 'Alt', code: 'AltLeft', composedPath: () => [input]}));
+        keydown(keyboardEvent({composedPath: () => [input]}));
+        expect(toggleFullPage).toHaveBeenCalledOnce();
     });
 
     it('macOS Option 字形回退到物理键，非 QWERTY 布局按实际字符而非物理位置匹配', async () => {
@@ -439,7 +614,10 @@ describe('受支持的 F9 全文快捷键使用真实 core 仲裁', () => {
 
     async function installRuntime(isSiteDisabled: () => boolean = () => false) {
         const documentTarget = Object.assign(new HotkeyTestTarget(), {getElementById: vi.fn(() => null)});
-        const windowTarget = Object.assign(new HotkeyTestTarget(), {getSelection: mocks.getSelection});
+        const windowTarget = Object.assign(new HotkeyTestTarget(), {
+            getSelection: mocks.getSelection,
+            location: {href: 'https://fixture.test/article'},
+        });
         vi.stubGlobal('document', documentTarget);
         vi.stubGlobal('window', windowTarget);
         const {createContentHotkeyRuntime} = await import('@/src/app/content/hotkeyRuntime');
@@ -549,7 +727,9 @@ describe('受支持的 F9 全文快捷键使用真实 core 仲裁', () => {
             noteBilingualHostGesture: vi.fn(),
             ...runtime.selectionShortcutPorts,
         }, controller.signal);
+        documentTarget.emit('mousemove', {isTrusted: true, clientX: 0, clientY: 0});
 
+        documentTarget.emit('mouseover', {isTrusted: true, clientX: 32, clientY: 48});
         const down = f9Event();
         // 分别驱动 window/document 的实际监听器；即使收到事件，全文自己的仲裁也必须成立。
         windowTarget.emit('keydown', down);
@@ -561,7 +741,7 @@ describe('受支持的 F9 全文快捷键使用真实 core 仲裁', () => {
         windowTarget.emit('keyup', up);
         documentTarget.emit('keyup', up);
         expect(handleTranslation).toHaveBeenCalledOnce();
-        expect(handleTranslation).toHaveBeenCalledWith(0, 0);
+        expect(handleTranslation).toHaveBeenCalledWith(32, 48, {inputSource: 'mouse-shortcut'});
         expect(mocks.autoTranslateEnglishPage).not.toHaveBeenCalled();
         expect(mocks.restoreOriginalContent).not.toHaveBeenCalled();
 
@@ -743,6 +923,12 @@ describe('全文 pending 手势绑定主键、配置身份与页面生命周期'
         runtime.installFloatingBallHotkey(controller.signal);
         return {runtime, controller, documentTarget, windowTarget};
     }
+    it('keeps a shared F9 release valid when an unchanged hover draft is unparsable and an unrelated key releases with Shift held', async () => {
+        Object.assign(mocks.config,{hotkey:'custom',customHotkey:'Hyper+T'});
+        const f=await installPendingRuntime();f.documentTarget.emit('keydown',pendingKey());
+        f.documentTarget.emit('keyup',pendingKey({key:'x',code:'KeyX',shiftKey:true}));expectNoFullPageAction();
+        f.documentTarget.emit('keyup',pendingKey());expect(mocks.autoTranslateEnglishPage).toHaveBeenCalledOnce();f.controller.abort();
+    });
 
     function expectNoFullPageAction(): void {
         expect(mocks.autoTranslateEnglishPage).not.toHaveBeenCalled();
@@ -805,13 +991,15 @@ describe('全文 pending 手势绑定主键、配置身份与页面生命周期'
         ['config.on', 'keydown'], ['config.on', 'keyup'],
         ['siteDisabled', 'keydown'], ['siteDisabled', 'keyup'],
         ['macMeta', 'keydown'], ['macMeta', 'keyup'],
+        ['winMeta', 'keydown'], ['winMeta', 'keyup'],
     ])('pending 后 %s 在 %s 被观察到时清除旧状态，再可用也不复活旧 F9', async (unavailable, phase) => {
         let siteDisabled = false;
+        if (unavailable === 'winMeta') vi.stubGlobal('navigator', {platform: 'Win32'});
         const {documentTarget} = await installPendingRuntime(() => siteDisabled);
         documentTarget.emit('keydown', pendingKey());
         if (unavailable === 'config.on') mocks.config.on = false;
         if (unavailable === 'siteDisabled') siteDisabled = true;
-        const unavailableEvent = unavailable === 'macMeta'
+        const unavailableEvent = unavailable === 'macMeta' || unavailable === 'winMeta'
             ? pendingKey({key: 'Meta', code: 'MetaLeft', metaKey: phase === 'keydown'})
             : pendingKey({key: 'x', code: 'KeyX'});
         documentTarget.emit(phase, unavailableEvent);
@@ -966,4 +1154,50 @@ describe('全文 pending 手势绑定主键、配置身份与页面生命周期'
         documentTarget.emit('keyup', pendingKey());
         expect(mocks.autoTranslateEnglishPage).toHaveBeenCalledOnce();
     });
+});
+
+it.each(['Win32', 'Linux x86_64'])('%s 的 Meta+Shift+T 不应冒充 Ctrl+Shift+T，真正的 Ctrl 快捷键仍可使用', async (platform) => {
+    vi.stubGlobal('navigator', {platform});
+    mocks.config.floatingBallHotkey = 'Ctrl+Shift+T';
+    mocks.config.selectionTranslatorMode = 'disabled';
+    const {createContentHotkeyRuntime} = await import('@/src/app/content/hotkeyRuntime');
+    const toggleFullPage = vi.fn();
+    createContentHotkeyRuntime(() => false, {toggleFullPage}).installFloatingBallHotkey(new AbortController().signal);
+    const listeners = (document as typeof document & {__listeners: Map<string, Listener[]>}).__listeners;
+    const down = listeners.get('keydown')![0], up = listeners.get('keyup')![0];
+    down(keyboardEvent({key: 'Meta', code: 'MetaLeft', altKey: false, metaKey: true}));
+    down(keyboardEvent({key: 'Shift', code: 'ShiftLeft', altKey: false, metaKey: true, shiftKey: true}));
+    const wrong = keyboardEvent({key: 'T', altKey: false, metaKey: true, shiftKey: true});
+    down(wrong);
+    expect(toggleFullPage).not.toHaveBeenCalled();
+    expect(wrong.preventDefault).not.toHaveBeenCalled();
+    up(keyboardEvent({key: 'T', altKey: false, metaKey: true, shiftKey: true}));
+    up(keyboardEvent({key: 'Shift', code: 'ShiftLeft', altKey: false, metaKey: true}));
+    up(keyboardEvent({key: 'Meta', code: 'MetaLeft', altKey: false}));
+    down(keyboardEvent({key: 'Control', code: 'ControlLeft', altKey: false, ctrlKey: true}));
+    down(keyboardEvent({key: 'Shift', code: 'ShiftLeft', altKey: false, ctrlKey: true, shiftKey: true}));
+    down(keyboardEvent({key: 'T', altKey: false, ctrlKey: true, shiftKey: true}));
+    expect(toggleFullPage).toHaveBeenCalledOnce();
+});
+
+it('非 Mac 上 Ctrl 与 Meta 同时按下不触发快捷键，先释放 Meta 后按住 Ctrl 可重新触发', async () => {
+    vi.stubGlobal('navigator', {platform: 'Win32'});
+    mocks.config.floatingBallHotkey = 'Ctrl+Shift+T';
+    mocks.config.selectionTranslatorMode = 'disabled';
+    const {createContentHotkeyRuntime} = await import('@/src/app/content/hotkeyRuntime');
+    const toggleFullPage = vi.fn();
+    createContentHotkeyRuntime(() => false, {toggleFullPage}).installFloatingBallHotkey(new AbortController().signal);
+    const listeners = (document as typeof document & {__listeners: Map<string, Listener[]>}).__listeners;
+    const down = listeners.get('keydown')![0], up = listeners.get('keyup')![0];
+    down(keyboardEvent({key: 'Control', code: 'ControlLeft', altKey: false, ctrlKey: true}));
+    down(keyboardEvent({key: 'Meta', code: 'MetaLeft', altKey: false, ctrlKey: true, metaKey: true}));
+    const wrong = keyboardEvent({key: 'T', altKey: false, ctrlKey: true, metaKey: true, shiftKey: true});
+    down(wrong);
+    expect(toggleFullPage).not.toHaveBeenCalled();
+    expect(wrong.preventDefault).not.toHaveBeenCalled();
+    up(keyboardEvent({key: 'T', altKey: false, ctrlKey: true, metaKey: true, shiftKey: true}));
+    up(keyboardEvent({key: 'Meta', code: 'MetaLeft', altKey: false, ctrlKey: true}));
+    down(keyboardEvent({key: 'Shift', code: 'ShiftLeft', altKey: false, ctrlKey: true, shiftKey: true}));
+    down(keyboardEvent({key: 'T', altKey: false, ctrlKey: true, shiftKey: true}));
+    expect(toggleFullPage).toHaveBeenCalledOnce();
 });

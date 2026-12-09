@@ -7,7 +7,10 @@ import {popupQuickFeatureOptions} from '@/src/core/config/interfaceAppearance';
 
 const mountPreparedPopupApp = vi.hoisted(() => vi.fn());
 vi.mock('@/src/app/popup/mount', () => ({mountPreparedPopupApp}));
+// 本文件只验证入口唤醒与路由；DOM 启动反馈由 popupStartupFeedback.test.ts 执行真实实现。
+vi.mock('@/src/app/popup/startupFeedback', () => ({createPopupStartupFeedback: () => ({dispose() {}, fail() {}})}));
 vi.mock('element-plus/es/components/base/style/css', () => ({}));
+vi.mock('element-plus/es/components/tooltip/style/css', () => ({}));
 vi.mock('@/src/app/popup/PopupApp.vue', () => ({default: {}}));
 vi.mock('@/src/app/popup/PopupOnboarding.vue', () => ({default: {}}));
 import {mountPopupApp} from '@/src/app/popup';
@@ -38,6 +41,86 @@ function directive(element: TemplateElement, name: string, argument?: string): s
 }
 
 describe('popup feature visibility', () => {
+    it('keeps compact page and section actions with their accessible purpose and guarded page ownership', () => {
+        const elements = templateElements(source('src/app/popup/PopupApp.vue'));
+        const entry = elements.find(node => node.tag === 'button'
+            && node.props.some(prop => prop.type === 6 && prop.name === 'data-testid' && prop.value?.content === 'section-translation'))!;
+        expect(entry).toBeDefined();
+        const hint = elements.find(node => node.tag === 'ElTooltip' && node.children.includes(entry))!;
+        const visible = directive(hint, 'if')!;
+        expect(visible).toBe('!isThunderbird && !currentPdfSource');
+        expect(runInNewContext(visible, {isThunderbird: false, currentPdfSource: undefined})).toBe(true);
+        expect(runInNewContext(visible, {isThunderbird: true, currentPdfSource: undefined})).toBe(false);
+        expect(runInNewContext(visible, {isThunderbird: false, currentPdfSource: {}})).toBe(false);
+        const disabled = directive(entry, 'bind', 'disabled')!;
+        expect(disabled).toBe('!config.on || currentSiteExtensionDisabled || translating || pageState.savingRule || (safariFreePool && (freePoolLoading || freePoolBusy))');
+        const ready = {config: {on: true}, currentSiteExtensionDisabled: false, translating: false, pageState: {savingRule: false}, safariFreePool: false, freePoolLoading: false, freePoolBusy: false};
+        expect(runInNewContext(disabled, ready)).toBe(false);
+        for (const blocked of [
+            {...ready, config: {on: false}}, {...ready, currentSiteExtensionDisabled: true},
+            {...ready, translating: true}, {...ready, pageState: {savingRule: true}},
+            {...ready, safariFreePool: true, freePoolLoading: true}, {...ready, safariFreePool: true, freePoolBusy: true},
+        ]) expect(runInNewContext(disabled, blocked)).toBe(true);
+        expect(directive(entry, 'bind', 'onClick')).toBe('pageButtons.section');
+        expect(directive(entry, 'bind', 'aria-label')).toBe('sectionTranslationLabel');
+        const main = elements.find(node => node.tag === 'button'
+            && node.props.some(prop => prop.type === 6 && prop.name === 'data-testid' && prop.value?.content === 'page-translation'))!;
+        expect(directive(main, 'bind', 'title')).toBe('pageTranslationTitle');
+        expect(main.children.some(node => node.type === 1 && node.tag === 'kbd')).toBe(false);
+        expect(main.children.some(node => node.type === 1 && node.tag === 'span'
+            && node.children.some(child => child.type === 5 && child.content.type === 4 && child.content.content === 'pageTranslationButtonLabel'))).toBe(true);
+
+        const hintDisabled = directive(hint, 'bind', 'disabled')!;
+        const tooltipReady = {popupContext: {active: {value: true}}, config: {on: true}, currentSiteExtensionDisabled: false, drawerVisible: false, donationVisible: false};
+        expect(runInNewContext(hintDisabled, tooltipReady)).toBe(false);
+        for (const blocked of [
+            {...tooltipReady, popupContext: {active: {value: false}}},
+            {...tooltipReady, config: {on: false}},
+            {...tooltipReady, currentSiteExtensionDisabled: true},
+            {...tooltipReady, drawerVisible: true},
+            {...tooltipReady, donationVisible: true},
+        ]) expect(runInNewContext(hintDisabled, blocked)).toBe(true);
+
+        const version = elements.find(node => node.props.some(prop => prop.type === 6 && prop.name === 'data-testid' && prop.value?.content === 'popup-version'))!;
+        expect(directive(version, 'bind', 'title')).toBeUndefined();
+        expect(version.props.some(prop => prop.type === 6 && prop.name === 'title')).toBe(false);
+        const translateAction = elements.find(node => node.tag === 'div'
+            && node.props.some(prop => prop.type === 6 && prop.name === 'class' && prop.value?.content === 'translate-action'))!;
+        const disabledTooltip = elements.find(node => node.tag === 'ElTooltip' && node.children.includes(translateAction))!;
+        const disabledTooltipGuard = directive(disabledTooltip, 'bind', 'disabled')!;
+        expect(runInNewContext(disabledTooltipGuard, {...tooltipReady, config: {on: false}})).toBe(false);
+        for (const blocked of [
+            tooltipReady,
+            {...tooltipReady, config: {on: false}, popupContext: {active: {value: false}}},
+            {...tooltipReady, config: {on: false}, drawerVisible: true},
+            {...tooltipReady, config: {on: false}, donationVisible: true},
+        ]) expect(runInNewContext(disabledTooltipGuard, blocked)).toBe(true);
+
+        const displayButton = elements.find(node => node.tag === 'button'
+            && node.props.some(prop => prop.type === 6 && prop.name === 'data-testid' && prop.value?.content === 'popup-display-mode'))!;
+        const displayTooltip = elements.find(node => node.tag === 'ElTooltip' && node.children.includes(displayButton))!;
+        const displayDisabled = directive(displayTooltip, 'bind', 'disabled')!;
+        expect(runInNewContext(displayDisabled, tooltipReady)).toBe(false);
+        for (const blocked of [
+            {...tooltipReady, popupContext: {active: {value: false}}},
+            {...tooltipReady, config: {on: false}},
+            {...tooltipReady, drawerVisible: true},
+            {...tooltipReady, donationVisible: true},
+        ]) expect(runInNewContext(displayDisabled, blocked)).toBe(true);
+
+        const featureCard = elements.find(node => node.tag === 'button'
+            && node.props.some(prop => prop.type === 6 && prop.name === 'class' && prop.value?.content === 'feature-card'))!;
+        const featureTitle = directive(featureCard, 'bind', 'title')!;
+        expect(runInNewContext(featureTitle, {config: {on: false}, feature: {label: 'A', summary: 'B'}, translateLegacy: (s: string) => s, pluginDisabledHint: 'OFF'})).toBe('OFF');
+        expect(runInNewContext(featureTitle, {config: {on: true}, feature: {label: 'A', summary: 'B'}, translateLegacy: (s: string) => s, pluginDisabledHint: 'OFF'})).toBe('A · B');
+
+        const languageSelect = templateElements(source('src/app/popup/PopupLanguageSelect.vue')).find(node => node.tag === 'UiSelect')!;
+        const languageTitle = directive(languageSelect, 'bind', 'title')!;
+        expect(runInNewContext(languageTitle, {context: {active: {value: false}}, pageExited: false, props: {}, selectedLabel: 'English'})).toBeUndefined();
+        expect(runInNewContext(languageTitle, {context: {active: {value: false}}, pageExited: false, props: {disabledTitle: 'OFF'}, selectedLabel: 'English'})).toBe('OFF');
+        expect(runInNewContext(languageTitle, {context: {active: {value: false}}, pageExited: true, props: {disabledTitle: 'OFF'}, selectedLabel: 'English'})).toBeUndefined();
+        expect(runInNewContext(languageTitle, {context: {active: {value: true}}, pageExited: false, props: {disabledTitle: 'OFF'}, selectedLabel: 'English'})).toBe('English');
+    });
     it('keeps information highlight in settings with no Popup entry, drawer or messaging lifecycle', () => {
         const popup = source('src/app/popup/PopupApp.vue');
         const actions = source('src/app/popup/pageActions.ts');
@@ -47,38 +130,29 @@ describe('popup feature visibility', () => {
         expect(source('src/features/settings/ui/SettingsSections.vue')).toContain('<InformationHighlightSettings');
         expect(source('src/features/settings/ui/InformationHighlightSettings.vue')).toContain('id="information-highlight-settings"');
     });
-    it('mounts smart highlighting with the continuous translation form under its own anchor', () => {
+    it('mounts smart highlighting with the continuous translation form under its reading panel', () => {
         const elements = templateElements(source('src/features/settings/ui/SettingsSections.vue'));
         const panel = (name: string) => elements.find(node => node.tag === 'SettingsPanel'
             && node.props.some(prop => prop.type === 6 && prop.name === 'name' && prop.value?.content === name))!;
-        const reading = panel('reading'), highlight = panel('information-highlight');
-        expect(reading).toBeDefined();expect(highlight).toBeDefined();
-        expect(reading.children.some(node => node.type === 1 && node.tag === 'ReadingAssistanceSettings')).toBe(true);
-        expect(reading.children.some(node => node.type === 1 && node.tag === 'InformationHighlightSettings')).toBe(false);
-        const component = highlight.children.find(node => node.type === 1 && node.tag === 'InformationHighlightSettings') as TemplateElement;
+        const reading = panel('reading');
+        expect(reading).toBeDefined();
+        expect(reading.children.some(node => node.type === 1 && node.tag === 'SentenceHighlightStyleSettings')).toBe(true);
+        const component = reading.children.find(node => node.type === 1 && node.tag === 'InformationHighlightSettings') as TemplateElement;
         expect(component).toBeDefined();
-        expect(directive(highlight, 'bind', 'active')).toBe('props.activePanel');
+        expect(directive(reading, 'bind', 'active')).toBe('props.activePanel');
         expect(directive(component, 'if')).toBe("browserCapabilities.browser !== 'userscript' && props.activeSection === 'settings-translation'");
         expect(directive(component, 'bind', 'active')).toBe("viewActive && props.activeSection === 'settings-translation'");
-        for (const name of ['reading', 'hover', 'input', 'page', 'context-menu', 'floating-ball', 'paragraph-copy', 'section-translation', 'excluded-languages']) {
+        for (const name of ['page', 'hover', 'reading', 'excluded-languages', 'excluded-tags', 'floating-ball', 'context-menu', 'input', 'writing']) {
             expect(panel(name)).toBeDefined();
             expect(directive(panel(name), 'bind', 'active')).toBe('props.activePanel');
         }
-        for (const [name, target, component] of [
-            ['context-menu', 'context-menu-settings', 'ContextMenuSettings'],
-            ['paragraph-copy', 'paragraph-copy-settings', 'ParagraphCopySettings'],
-            ['section-translation', 'section-translation-settings', 'SectionTranslationSettings'],
-            ['excluded-languages', 'excluded-language-settings', 'ExcludedLanguageSettings'],
-        ]) {
-            expect(panel(name).props.some(prop => prop.type === 6 && prop.name === 'id' && prop.value?.content === target)).toBe(true);
-            expect(panel(name).children.some(node => node.type === 1 && node.tag === component)).toBe(true);
-        }
-        const floating = elements.find(node => node.tag === 'section'
-            && node.props.some(prop => prop.type === 6 && prop.name === 'id' && prop.value?.content === 'floating-ball-settings'))!;
-        expect(floating.children).toContain(panel('floating-ball'));
+        expect(panel('context-menu').props.some(prop => prop.type === 6 && prop.name === 'id' && prop.value?.content === 'context-menu-settings')).toBe(true);
+        expect(panel('floating-ball').props.some(prop => prop.type === 6 && prop.name === 'id' && prop.value?.content === 'floating-ball-settings')).toBe(true);
+        expect(panel('excluded-languages').props.some(prop => prop.type === 6 && prop.name === 'id' && prop.value?.content === 'excluded-language-settings')).toBe(true);
+        expect(panel('excluded-tags').props.some(prop => prop.type === 6 && prop.name === 'id' && prop.value?.content === 'excluded-tag-settings')).toBe(true);
         const wrapper = templateElements(source('src/features/settings/ui/components/SettingsPanel.vue')).find(node => node.tag === 'div')!;
         const visible = directive(wrapper, 'show')!;
-        for (const name of ['reading', 'information-highlight', 'hover', 'input']) {
+        for (const name of ['page', 'hover', 'reading', 'excluded-languages']) {
             expect(runInNewContext(visible, {active: undefined, name})).toBe(true);
         }
         const navigation = templateElements(source('src/features/settings/ui/components/SettingsSectionNavigation.vue'));
@@ -102,14 +176,15 @@ describe('popup feature visibility', () => {
         expect(styles).not.toContain('body, #app { width: 100%; }');
         expect(styles).not.toContain('width: min(var(--interface-popup-width, 360px), 100vw)');
         expect(styles).toContain('.popup-shell { max-height: 560px; overflow-y: auto;');
-        expect(styles).not.toContain('max-height: min(560px, 100dvh)');
+        expect(styles).toContain(':root[data-fluentread-embedded-popup] .popup-shell { max-height: min(560px, 100dvh); }');
     });
 
     it('keeps the real Popup under a first-open language mask until confirmation', () => {
         const popup = source('src/app/popup/PopupApp.vue');
         const onboarding = source('src/ui/components/UiLanguageOnboarding.vue');
         const styles = source('src/app/popup/popup.css');
-        const i18n = source('src/ui/i18n.ts');
+        const i18n = source('src/ui/i18n/runtime.ts');
+        const legacyDom = source('src/ui/i18n/legacyDom.ts');
 
         expect(popup).toContain('uiLanguageSetupCompleted');
         expect(popup).toContain('<UiLanguageOnboarding');
@@ -117,49 +192,47 @@ describe('popup feature visibility', () => {
         expect(popup).toContain('@confirmed="handleLanguageOnboardingConfirmed"');
         expect(popup).toContain('if (!showLanguageOnboarding.value) await hydrateCurrentSite();');
         expect(popup).toContain('void hydrateCurrentSite();');
-        expect(onboarding).toContain('class="language-onboarding-backdrop"');
-        expect(onboarding).toContain('data-testid="onboarding-welcome"');
         expect(onboarding).toContain('data-testid="onboarding-language-step"');
-        expect(onboarding).toContain('WELCOME_GREETING_WORDS');
-        expect(onboarding).toContain('getUiLanguageBilingualLabel(option.value)');
+        expect(onboarding).toContain('nativeLanguageNames[option.value]');
+        expect(onboarding).toContain(':lang="option.value"');
         expect(onboarding).toContain("messageZh('language.onboardingTitle')");
         expect(onboarding).toContain("messageEn('language.onboardingTitle')");
         expect(onboarding).toContain("messageZh('language.onboardingConfirm')");
         expect(onboarding).toContain("messageEn('language.onboardingConfirm')");
-        expect(onboarding).not.toContain("messageZh('language.onboardingWelcomeDescription')");
-        expect(onboarding).not.toContain("messageEn('language.onboardingWelcomeDescription')");
-        expect(onboarding).not.toContain("messageZh('language.onboardingDescription')");
-        expect(onboarding).not.toContain("messageEn('language.onboardingDescription')");
-        expect(onboarding).not.toContain("language.onboardingBrowserHint");
-        expect(onboarding).not.toContain("language.onboardingConfirmHint");
-        expect(onboarding).not.toContain('class="onboarding-language-code"');
-        expect(onboarding).toContain('class="onboarding-confirm-guide"');
-        expect(onboarding).toContain('animation: onboarding-point 1.05s ease-in-out infinite');
-        expect(onboarding).toContain('M8 1v15M3 12l5 5 5-5');
-        expect(onboarding).not.toContain('>↘</span>');
-        expect(onboarding).not.toContain('transform: rotate(8deg);\n  animation: onboarding-point');
-        expect(onboarding).toContain('data-testid="onboarding-language-next"');
-        expect(onboarding).not.toContain('<select');
-        expect(onboarding).toContain('.onboarding-success::before');
-        expect(onboarding).not.toContain('.language-onboarding-card::before');
-        expect(onboarding).toContain('class="onboarding-success"');
-        expect(onboarding).toContain('setTimeout(() =>');
+        expect(onboarding).not.toContain('onboarding-welcome');
+        expect(onboarding).not.toContain('onboarding-back');
+        expect(onboarding).not.toContain('onboarding-success');
+        expect(onboarding).not.toContain('setTimeout');
+        expect(onboarding).not.toContain('min-height: 460px');
+        expect(onboarding).toContain('committed.value = true');
         expect(styles).toContain('.popup-shell.language-onboarding-shell { overflow-x: hidden; }');
         expect(styles).toContain('.popup-shell { max-height: 560px; overflow-y: auto;');
         expect(onboarding).toContain('.language-onboarding {\n  position: relative;');
-        expect(i18n).toContain('function isRelevantUiMutation');
-        expect(i18n).toContain('setTimeout(() => {');
-        expect(i18n).toContain('state.observer.disconnect();');
+        expect(i18n).toContain("import {createUiI18nDirective, observeUiDocument} from './legacyDom';");
+        expect(i18n).toContain('const directive = createUiI18nDirective(context);');
+        expect(i18n).toContain('observeUiDocument(uiRoot, context)');
+        expect(legacyDom).toContain('function isRelevantUiMutation');
+        expect(legacyDom).toContain('setTimeout(() => {');
+        expect(legacyDom).toContain('state.observer.disconnect();');
     });
 
     it('places app language after extension status and target language first in translation display', () => {
         const settings = source('src/features/settings/ui/SettingsSections.vue');
         const options = source('src/app/options/OptionsApp.vue');
 
-        expect(settings.indexOf('data-testid="plugin-master-setting"')).toBeLessThan(settings.indexOf("t('settings.general.language')"));
-        expect(settings.indexOf("t('settings.general.language')")).toBeLessThan(settings.indexOf('label="界面主题"'));
-        expect(settings.indexOf("t('settings.general.defaultTargetLanguage')")).toBeGreaterThan(settings.indexOf('data-testid="default-translation-service-card"'));
-        expect(settings.indexOf("t('settings.general.defaultTargetLanguage')")).toBeLessThan(settings.indexOf('label="翻译模式"'));
+        const positions = {
+            status: settings.indexOf('data-testid="plugin-master-setting"'),
+            language: settings.indexOf("t('settings.general.language')"),
+            theme: settings.indexOf("t('settings.general.theme')"),
+            service: settings.indexOf('data-testid="default-translation-service-card"'),
+            target: settings.indexOf("t('settings.general.defaultTargetLanguage')"),
+            display: settings.indexOf('label="翻译模式"'),
+        };
+        for (const position of Object.values(positions)) expect(position).toBeGreaterThanOrEqual(0);
+        expect(positions.status).toBeLessThan(positions.language);
+        expect(positions.language).toBeLessThan(positions.theme);
+        expect(positions.target).toBeGreaterThan(positions.service);
+        expect(positions.target).toBeLessThan(positions.display);
         expect(options).not.toContain('<UiLanguageSelector />');
         expect(options).not.toContain('<p>{{ activeItem.detail }}</p>');
     });
@@ -180,7 +253,7 @@ describe('popup feature visibility', () => {
         const popup = source('src/app/popup/PopupLanguageSelect.vue');
         const center = source('src/features/translation-center/ui/TranslationCenter.vue');
         const documentApp = source('src/app/document-translation/DocumentApp.vue');
-        const userscript = source('userscript/SettingsPanel.vue');
+        const userscript = source('userscript/QuickPanel.vue');
         for (const entry of [popup, center, documentApp, userscript]) {
             expect(entry).toContain('options.from');
             expect(entry).not.toContain('options.form');
@@ -222,7 +295,7 @@ describe('popup feature visibility', () => {
         expect(selector).toContain('<ElSelect');
         expect(selector).toContain('popper-class="ui-language-select-popper"');
         expect(selector).not.toContain('<select');
-        expect(onboarding).toContain('getUiLanguageBilingualLabel(option.value)');
+        expect(onboarding).toContain('nativeLanguageNames[option.value]');
     });
 
     it('blocks early interaction until the stored configuration is hydrated', () => {
@@ -233,14 +306,16 @@ describe('popup feature visibility', () => {
         expect(popup).toContain(':data-config-ready="hydrated ? \'true\' : \'false\'"');
         expect(popup).toContain(':inert="!hydrated"');
         expect(popup).toContain(':aria-busy="!hydrated"');
-        expect(popup).toContain('watch(() => JSON.stringify(config.value)');
-        expect(popup).toContain("}, { flush: 'post' });");
+        expect(popup).toContain('useConfigEditor({');
+        expect(popup).toContain("flush: 'post'");
+        expect(popup).toContain('ready: configReady');
+        expect(popup).toContain('saveDraft: snapshot => persistConfigPatch(snapshot)');
         expect(popup).toContain('!config.value.uiLanguageSetupCompleted');
         expect(styles).toContain('.popup-shell.config-loading { pointer-events: none; }');
         expect(startup.indexOf('await configReady')).toBeLessThan(startup.indexOf('const app = createApp(App)'));
         expect(popup).toContain('const config = ref(normalizeConfig(runtimeConfig))');
         expect(popup).not.toContain('ref(new Config())');
-        expect(popup.indexOf('applyInterfaceSkin(config.value.interfaceSkin)')).toBeLessThan(popup.indexOf('hydrated.value = true'));
+        expect(popup.indexOf('applyInterfaceSkin(activeInterfaceSkin.value)')).toBeLessThan(popup.indexOf('hydrated.value = true'));
     });
 
     it('keeps full-page floating-ball settings out of the popup', () => {
@@ -256,12 +331,16 @@ describe('popup feature visibility', () => {
     });
 
     it('keeps full-page floating-ball and hotkey controls in the options page', () => {
-        const options = source('src/features/settings/ui/SettingsSections.vue');
+        const elements = templateElements(source('src/features/settings/ui/SettingsSections.vue'));
+        const floatingBall = source('src/features/settings/ui/FloatingBallSettings.vue');
 
-        expect(options).toContain('v-model="floatingBallEnabled"');
-        expect(options).toContain('aria-label="全文翻译悬浮球"');
-        expect(options).toContain(':model-value="config.floatingBallHotkey"');
-        expect(options).toContain('aria-label="全文翻译快捷键"');
+        expect(floatingBall).toContain('id="floating-ball-toggle"');
+        expect(floatingBall).toContain(":title=\"t('settings.general.floatingBall')\"");
+        const hotkeys = elements.filter(node => node.tag === 'el-select'
+            && directive(node, 'bind', 'model-value') === 'config.floatingBallHotkey');
+        expect(hotkeys).toHaveLength(1);
+        expect(hotkeys[0].props.some(prop => prop.type === 6 && prop.name === 'aria-label'
+            && prop.value?.content === '全文翻译快捷键')).toBe(true);
     });
 
     it('keeps beta labels out of every user-facing feature surface', () => {
@@ -270,11 +349,15 @@ describe('popup feature visibility', () => {
             'src/app/document-translation/DocumentApp.vue',
             'src/features/settings/model/navigation.ts',
             'src/features/settings/ui/SettingsSections.vue',
-            'src/core/config/catalog.ts',
+            'src/core/config/catalog/options.ts',
+            'src/core/config/catalog/regions.ts',
+            'src/core/config/catalog/services.ts',
+            'src/core/config/catalog/targetLanguageLabels.ts',
             'src/features/video-subtitle/content/runtime.ts',
         ].map(source);
         const localizedCatalogs = [
             'src/core/i18n/messages/zh-CN.ts',
+            'src/core/i18n/messages/zh-TW.ts',
             'src/core/i18n/messages/en-US.ts',
             'src/core/i18n/messages/ja-JP.ts',
             'src/core/i18n/messages/ko-KR.ts',
@@ -282,6 +365,14 @@ describe('popup feature visibility', () => {
             'src/core/i18n/messages/ru-RU.ts',
             'src/core/i18n/messages/es-ES.ts',
             'src/core/i18n/messages/legacy-overrides.ts',
+            'src/core/i18n/messages/legacy-overrides/zh-TW.json',
+            'src/core/i18n/messages/legacy-overrides/en-US.json',
+            'src/core/i18n/messages/legacy-overrides/ja-JP.json',
+            'src/core/i18n/messages/legacy-overrides/ko-KR.json',
+            'src/core/i18n/messages/legacy-overrides/fr-FR.json',
+            'src/core/i18n/messages/legacy-overrides/ru-RU.json',
+            'src/core/i18n/messages/legacy-overrides/es-ES.json',
+            'src/core/i18n/messages/zh-tw-legacy/zh-TW.json',
         ].map(source);
         const vocabulary = source('src/features/vocabulary/ui/VocabularyBook.vue');
 
@@ -304,7 +395,7 @@ describe('popup feature visibility', () => {
         expect(popup).not.toContain('class="eyebrow features-eyebrow"');
         expect(popup).toContain('data-testid="popup-version"');
         expect(popup).toContain("browser.runtime.getManifest().version");
-        expect(popup).toContain("t('popup.donationButton')");
+        expect(popup).toContain(":aria-label=\"t('popup.donationTitle')\"");
         expect(source('src/app/popup/popup.css')).not.toContain('.opensource-link span { display: none; }');
         expect(popup).not.toContain("activeDrawer === 'video'");
         expect(popup).not.toContain("activeDrawer === 'area'");
@@ -336,7 +427,7 @@ describe('popup feature visibility', () => {
         expect(popup).not.toContain('v-model="config.videoService"');
         expect(popup).not.toContain('v-model="config.videoLocalModel"');
         expect(popup).not.toContain('v-model="config.selectionTtsVoices"');
-        expect(settings).toContain('v-model="config.videoService"');
+        expect(source('src/core/config/featureServices.ts')).toContain('videoService');
         expect(settings).toContain('v-model="config.videoSourceLanguage"');
         expect(settings).toContain('<LocalTtsSettings :config="config"');
         // 同一个控件保留读值、更新事件、多选与在线行归属；实际写回和旧事件隔离由 localModelSettingsLifecycle 的完整 client SFC 覆盖。
@@ -351,7 +442,7 @@ describe('popup feature visibility', () => {
             && prop.name === 'data-testid' && prop.value?.content === 'speech-online-voices'))!;
         expect(voiceRow).toBeDefined();
         expect(voiceRow.children).toContain(voiceControls[0]);
-        expect(directive(voiceRow, 'if')).toBe("ttsMode !== 'local-only'");
+        expect(directive(voiceRow, 'if')).toBe("!browserCapabilities.extensionDom || ttsMode !== 'local-only'");
         // 译文样式迁到界面风格页的样式卡片；弹窗“译文显示”只保留翻译模式并跳转到那里。
         expect(settings).not.toContain('v-model="config.style"');
         expect(translationStyle).toContain('@click="selectPreset(preset.value)"');
@@ -387,9 +478,8 @@ describe('popup feature visibility', () => {
         expect(imageSection).toContain('selectionAreaTranslationEnabled');
         expect(areaSettings).toContain('props.config.areaTranslationService');
         expect(areaSettings).toContain('props.config.areaTranslationMode');
-        expect(areaSettings).toContain(':placeholder="t(\'area.settings.followService\')"');
         expect(areaSettings).toContain('servicesType.isUseAIContext');
-        expect(areaSettings).toContain('v-if="props.showOcr !== false"');
+        expect(areaSettings).not.toContain('ImageOcrSettings');
         expect(ocrSettings).toContain('`${props.idPrefix}-ocr-pack-title`');
     });
 
@@ -421,9 +511,6 @@ describe('popup feature visibility', () => {
         expect(popup).toContain('findEnabledQuickTranslationHotkeyConflict');
         expect(popup).not.toContain('CustomHotkeyInput');
         expect(styles).toContain('.quick-profile-preview-row');
-        expect(styles).toContain('.setting-row small.independent-profile-note');
-        expect(styles).toContain('flex: 0 2 64px');
-        expect(styles).toContain('.translate-hotkey span');
     });
 
     it('filters Chrome Translator but renders old synchronized selections as unavailable', () => {
@@ -432,8 +519,9 @@ describe('popup feature visibility', () => {
         expect(source('src/app/popup/PopupServices.vue')).toContain('isTranslationServiceAvailable(option.value)');
         expect(popup).toContain('selectedServiceUnavailableMessage');
         expect(popup).not.toContain("activeDrawer === 'video'");
-        expect(source('src/features/settings/ui/SettingsSections.vue')).toContain('Chrome内置AI翻译（当前浏览器不可用）');
-        expect(popup).toContain('原有开关偏好已保留');
+        expect(source('src/features/settings/ui/SettingsSections.vue')).toContain('<el-option v-if="selectedTextServiceUnavailableMessage" :label="defaultTextServiceLabel" :value="config.service" disabled />');
+        expect(popup).toContain("t('ocr.packs.unavailable')");
+        expect(popup).toContain("t('area.settings.unavailable')");
     });
 
     it('opens a lazy per-feature provider panel with service and model search', () => {
@@ -533,5 +621,87 @@ describe('popup HTML pre-wakeup', () => {
             expect(await (sandbox as {__fluentReadPopupWarmup?: Promise<unknown>}).__fluentReadPopupWarmup).toBeUndefined();
         }
         expect(lastError).toHaveBeenCalledOnce();
+    });
+
+    it('delays the startup placeholder graphic and restores validated non-sensitive skin appearance before first paint', () => {
+        const html = source('entrypoints/popup/index.html');
+        const criticalStyles = html.slice(html.indexOf('<style>'), html.indexOf('</style>'));
+        expect(criticalStyles).toContain('opacity: 0;');
+        expect(criticalStyles).toContain('popup-startup-reveal');
+        expect(criticalStyles).toContain('popup-startup-spin');
+        expect(criticalStyles).toContain('prefers-reduced-motion: reduce');
+        expect(criticalStyles).toContain('var(--popup-startup-bg, #fff)');
+
+        const createRoot = () => {
+            const props = new Map<string, string>();
+            const classes = new Set<string>();
+            return {
+                dataset: {} as Record<string, string>,
+                style: {setProperty: (k: string, v: string) => props.set(k, v), get: (k: string) => props.get(k)},
+                classList: {
+                    toggle: (name: string, force?: boolean) => { if (force) classes.add(name); else classes.delete(name); },
+                    has: (name: string) => classes.has(name),
+                },
+            };
+        };
+
+        const tactileRoot = createRoot();
+        runInNewContext(source('public/popup-startup.js'), {
+            document: {documentElement: tactileRoot},
+            localStorage: {getItem: () => JSON.stringify({skin: 'tactile', skinKind: 'craft', width: 320, theme: 'light', bgLight: '#dfd9ce', bgDark: '#1c1a17', darkOnly: false})},
+            matchMedia: () => ({matches: true}),
+        });
+        expect(tactileRoot.dataset).toEqual({interfaceSkin: 'tactile', interfaceSkinKind: 'craft', fluentreadStartupTheme: '1'});
+        expect(tactileRoot.style.get('--interface-popup-width')).toBe('320px');
+        expect(tactileRoot.style.get('--popup-startup-bg')).toBe('#dfd9ce');
+        expect(tactileRoot.classList.has('dark')).toBe(false);
+
+        const autoDarkRoot = createRoot();
+        runInNewContext(source('public/popup-startup.js'), {
+            document: {documentElement: autoDarkRoot},
+            localStorage: {getItem: () => JSON.stringify({skin: 'default', skinKind: 'default', width: 320, theme: 'auto', bgLight: '#ffffff', bgDark: '#14171c', darkOnly: false})},
+            matchMedia: () => ({matches: true}),
+        });
+        expect(autoDarkRoot.style.get('--popup-startup-bg')).toBe('#14171c');
+        expect(autoDarkRoot.classList.has('dark')).toBe(true);
+
+        const invalidRoot = createRoot();
+        runInNewContext(source('public/popup-startup.js'), {
+            document: {documentElement: invalidRoot},
+            localStorage: {getItem: () => JSON.stringify({skin: 'bad;url(x)', skinKind: 'craft', width: 999, theme: 'light', bgLight: 'red;position:fixed'})},
+        });
+        expect(invalidRoot.dataset).toEqual({});
+        expect(invalidRoot.style.get('--popup-startup-bg')).toBeUndefined();
+
+        const now = new Date();
+        const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        const dailyCurrentRoot = createRoot();
+        runInNewContext(source('public/popup-startup.js'), {
+            document: {documentElement: dailyCurrentRoot},
+            localStorage: {getItem: () => JSON.stringify({skin: 'sakura', skinKind: 'craft', width: 322, theme: 'light', bgLight: '#fdf7f8', bgDark: '#1c1518', darkOnly: false, mode: 'random-daily', dailyDate: today})},
+            matchMedia: () => ({matches: false}),
+        });
+        expect(dailyCurrentRoot.dataset).toEqual({interfaceSkin: 'sakura', interfaceSkinKind: 'craft', fluentreadStartupTheme: '1'});
+        expect(dailyCurrentRoot.style.get('--popup-startup-bg')).toBe('#fdf7f8');
+
+        const dailyStaleRoot = createRoot();
+        runInNewContext(source('public/popup-startup.js'), {
+            document: {documentElement: dailyStaleRoot},
+            localStorage: {getItem: () => JSON.stringify({skin: 'sakura', skinKind: 'craft', width: 322, theme: 'dark', bgLight: '#fdf7f8', bgDark: '#1c1518', darkOnly: false, mode: 'random-daily', dailyDate: '2000-01-01'})},
+            matchMedia: () => ({matches: false}),
+        });
+        expect(dailyStaleRoot.dataset).toEqual({fluentreadStartupTheme: '1'});
+        expect(dailyStaleRoot.style.get('--popup-startup-bg')).toBe('#14171c');
+        expect(dailyStaleRoot.classList.has('dark')).toBe(true);
+
+        const randomEachRoot = createRoot();
+        runInNewContext(source('public/popup-startup.js'), {
+            document: {documentElement: randomEachRoot},
+            localStorage: {getItem: () => JSON.stringify({skin: 'cyber', skinKind: 'craft', width: 324, theme: 'light', bgLight: '#111111', bgDark: '#111111', darkOnly: true, mode: 'random-each'})},
+            matchMedia: () => ({matches: true}),
+        });
+        expect(randomEachRoot.dataset).toEqual({fluentreadStartupTheme: '1'});
+        expect(randomEachRoot.style.get('--popup-startup-bg')).toBe('#ffffff');
+        expect(randomEachRoot.classList.has('dark')).toBe(false);
     });
 });

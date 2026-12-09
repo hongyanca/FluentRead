@@ -1,3 +1,4 @@
+import {normalizeChatCompletionRequest} from '@/src/providers/translation/ai-sdk/chatCompletionRequest';
 import {describe, expect, it, vi} from 'vitest';
 
 vi.mock('@/src/services/config/store', () => ({config: {}}));
@@ -60,8 +61,12 @@ describe('AI SDK 首批服务路由', () => {
             services.cerebras,
             services.deepinfra,
             services.perplexity,
+            services.runcrate,
+            services.cloudgpu,
+            services.cheaperinference,
+            services.cheapaimodel,
         ]);
-        expect(new Set(AI_SDK_SERVICE_IDS).size).toBe(26);
+        expect(new Set(AI_SDK_SERVICE_IDS).size).toBe(30);
         expect(getAiSdkEndpointRoute(services.custom)).toBe('custom');
         expect(getAiSdkEndpointRoute(services.newapi)).toBe('newapi');
         expect(getAiSdkEndpointRoute(services.azureOpenai)).toBe('azure');
@@ -79,7 +84,7 @@ describe('AI SDK 首批服务路由', () => {
         [services.lingyi, 'https://api.lingyiwanwu.com/v1/chat/completions', 'https://api.lingyiwanwu.com/v1'],
         [services.jieyue, 'https://api.stepfun.com/v1/chat/completions', 'https://api.stepfun.com/v1'],
         [services.groq, 'https://api.groq.com/openai/v1/chat/completions', 'https://api.groq.com/openai/v1'],
-        [services.huanYuan, 'https://api.hunyuan.cloud.tencent.com/v1/chat/completions', 'https://api.hunyuan.cloud.tencent.com/v1'],
+        [services.huanYuan, 'https://tokenhub-intl.tencentmaas.com/v1/chat/completions', 'https://tokenhub-intl.tencentmaas.com/v1'],
         [services.doubao, 'https://ark.cn-beijing.volces.com/api/v3/chat/completions', 'https://ark.cn-beijing.volces.com/api/v3'],
         [services.siliconCloud, 'https://api.siliconflow.cn/v1/chat/completions', 'https://api.siliconflow.cn/v1'],
         [services.openrouter, 'https://openrouter.ai/api/v1/chat/completions', 'https://openrouter.ai/api/v1'],
@@ -96,6 +101,18 @@ describe('AI SDK 首批服务路由', () => {
             ? {'api-version': '2024-02-15-preview'}
             : undefined);
         expect(result.exactEndpoint).toBeUndefined();
+    });
+    it.each([
+        [undefined, 'https://tokenhub-intl.tencentmaas.com/v1/chat/completions', 'https://tokenhub-intl.tencentmaas.com/v1'],
+        ['ap-singapore', 'https://tokenhub-intl.tencentmaas.com/v1/chat/completions', 'https://tokenhub-intl.tencentmaas.com/v1'],
+        ['ap-guangzhou', 'https://tokenhub.tencentmaas.com/v1/chat/completions', 'https://tokenhub.tencentmaas.com/v1'],
+        ['unknown-region', 'https://tokenhub-intl.tencentmaas.com/v1/chat/completions', 'https://tokenhub-intl.tencentmaas.com/v1'],
+    ])('腾讯混元 TokenHub 按服务地域解析端点 %s', (region, endpoint, baseURL) => {
+        const result = resolveOpenAICompatibleEndpoint(services.huanYuan, endpointConfig({
+            serviceRegion: region ? {[services.huanYuan]: region} : {},
+        }));
+        expect(result.endpoint).toBe(endpoint);
+        expect(result.baseURL).toBe(baseURL);
     });
 });
 
@@ -138,8 +155,8 @@ describe('AI SDK endpoint 选择规则', () => {
         }
     });
 
-    it('未显式注入配置时使用运行时配置默认值', () => {
-        expect(resolveOpenAICompatibleEndpoint(services.openai).endpoint).toBe(urls[services.openai]);
+    it('显式空代理配置使用服务目录的默认端点', () => {
+        expect(resolveOpenAICompatibleEndpoint(services.openai, endpointConfig()).endpoint).toBe(urls[services.openai]);
     });
 
     it('common 服务优先使用当前服务的代理地址', () => {
@@ -354,5 +371,30 @@ describe('New API URL 规范化', () => {
     it('拒绝空地址和非 HTTP(S) 协议', () => {
         expect(() => normalizeNewApiEndpoint('')).toThrow('New API 地址未配置');
         expect(() => normalizeNewApiEndpoint('file:///tmp/api')).toThrow('仅支持 HTTP 或 HTTPS');
+    });
+});
+
+
+describe('Chat Completions output budget protocol', () => {
+    it.each([
+        ['https://api.openai.com/v1/chat/completions', {max_tokens: 64}, {max_completion_tokens: 64}],
+        ['https://api.openai.com/v1/chat/completions/?tenant=a', {max_tokens: null}, {}],
+        ['https://api.openai.com/v1/chat/completions', {}, {}],
+        ['https://gateway.test/v1/chat/completions', {max_tokens: 64}, {max_tokens: 64}],
+        ['https://gateway.test/v1/chat/completions', {max_tokens: 64, max_completion_tokens: 32}, {max_completion_tokens: 32}],
+        ['https://api.openai.com/v1/chat/completions', {max_tokens: 64, max_completion_tokens: 32}, {max_completion_tokens: 32}],
+        ['https://gateway.test/v1/chat/completions', {max_tokens: 64, max_completion_tokens: null}, {max_tokens: 64}],
+        ['https://gateway.test/v1/chat/completions', {max_tokens: null, max_completion_tokens: null}, {}],
+        ['https://api.openai.com.evil.test/v1/chat/completions', {max_tokens: 64}, {max_tokens: 64}],
+        ['http://api.openai.com/v1/chat/completions', {max_tokens: 64}, {max_tokens: 64}],
+        ['https://api.openai.com:8443/v1/chat/completions', {max_tokens: 64}, {max_tokens: 64}],
+        ['https://api.openai.com/v1/responses', {max_output_tokens: 64}, {max_output_tokens: 64}],
+        ['https://reader.openai.azure.com/openai/deployments/alias/chat/completions?api-version=2024-02-15-preview', {max_tokens: 64}, {max_tokens: 64}],
+    ])('normalizes %s with %j without mutating input or unrelated fields', (endpoint, budget, expected) => {
+        const body = {model: 'arbitrary-model', messages: [{role: 'user', content: 'Hello'}], stream: true, reasoning_effort: 'none', service_tier: 'fast', ...budget};
+        const before = structuredClone(body);
+        const result = normalizeChatCompletionRequest(endpoint, body);
+        expect(JSON.parse(JSON.stringify(result))).toEqual({model: 'arbitrary-model', messages: body.messages, stream: true, reasoning_effort: 'none', service_tier: 'fast', ...expected});
+        expect(body).toEqual(before);
     });
 });

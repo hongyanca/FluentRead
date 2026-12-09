@@ -1,4 +1,4 @@
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import type {QuickTranslationProfile} from '@/src/core/config/quickTranslation';
 import {
     mountQuickTranslationContentFeature,
@@ -9,6 +9,23 @@ type Listener = (event: any) => unknown;
 
 class FakeTarget {
     listeners = new Map<string, Listener[]>();
+    visibilityState = 'visible';
+    private frames = new Map<number, FrameRequestCallback>();
+    private frameSequence = 0;
+
+    requestAnimationFrame(callback: FrameRequestCallback): number {
+        const id = ++this.frameSequence;
+        this.frames.set(id, callback);
+        return id;
+    }
+
+    cancelAnimationFrame(id: number): void { this.frames.delete(id); }
+
+    flushFrame(): void {
+        const callbacks = [...this.frames.values()];
+        this.frames.clear();
+        callbacks.forEach(callback => callback(0));
+    }
     options = new Map<string, Array<boolean | AddEventListenerOptions | undefined>>();
 
     addEventListener(
@@ -73,6 +90,7 @@ function pointerEvent(overrides: Record<string, unknown> = {}): any {
 function mountHarness(
     overrides: Partial<QuickTranslationContentDependencies> = {},
     controller = new AbortController(),
+    seedPointer = true,
 ) {
     const hoverT = profile('hover-t', 'hover', 'Ctrl+T');
     const hoverY = profile('hover-y', 'hover', 'Ctrl+Y');
@@ -102,10 +120,104 @@ function mountHarness(
         ...overrides,
     };
     mountQuickTranslationContentFeature(deps, controller.signal);
+    // (0,0) 是合法的已知坐标；没有任何可信样本的情况由冷启动用例单独验证。
+    if (seedPointer) documentTarget.emit('mouseover', pointerEvent());
     return {controller, deps, documentTarget, fullPage, hoverT, hoverY, windowTarget};
 }
 
+afterEach(() => vi.useRealTimers());
+
 describe('quick translation content feature', () => {
+    it('无键值的浏览器键盘事件不污染快捷键状态，后续正常组合仍执行', () => {
+        const {deps, windowTarget} = mountHarness();
+        const empty = keyboardEvent({key: '', code: '', ctrlKey: false});
+        windowTarget.emit('keydown', empty); windowTarget.emit('keyup', empty);
+        expect(empty.preventDefault).not.toHaveBeenCalled(); expect(deps.runHover).not.toHaveBeenCalled();
+        windowTarget.emit('keydown', keyboardEvent()); windowTarget.emit('keyup', keyboardEvent());
+        expect(deps.runHover).toHaveBeenCalledOnce();
+    });
+    it('悬浮快捷方案等待可信指针样本，第一次纯键盘手势不翻译左上角', () => {
+        const {deps, documentTarget, hoverT, windowTarget} = mountHarness({}, new AbortController(), false);
+        const trigger = () => {
+            windowTarget.emit('keydown', keyboardEvent());
+            windowTarget.emit('keyup', keyboardEvent());
+            windowTarget.emit('keyup', keyboardEvent({key: 'Control', code: 'ControlLeft', ctrlKey: false}));
+        };
+        documentTarget.emit('mouseover', pointerEvent({isTrusted: false, clientX: 99, clientY: 100}));
+        trigger();
+        expect(deps.runHover).not.toHaveBeenCalled();
+        documentTarget.emit('mouseover', pointerEvent({clientX: 21, clientY: 35}));
+        trigger();
+        expect(deps.runHover).toHaveBeenCalledOnce();
+        expect(deps.runHover).toHaveBeenCalledWith(hoverT, 21, 35);
+    });
+
+    it.each(['route', 'hidden', 'pointer-exit', 'blur'])(
+        '快捷方案在 %s 后取消待执行翻译，并清空旧按键和坐标', reason => {
+            vi.useFakeTimers();
+            const upstream = vi.fn();
+            let pending: ReturnType<typeof setTimeout> | undefined;
+            const {deps, documentTarget, hoverT, windowTarget} = mountHarness({
+                runHover: vi.fn((_profile, _x, _y, invocation) => {
+                    pending = setTimeout(upstream, invocation?.delayMs ?? 0);
+                }),
+                cancelPendingHoverTranslation: vi.fn(() => clearTimeout(pending)),
+            });
+            const press = () => windowTarget.emit('keydown', keyboardEvent());
+            const release = () => {
+                windowTarget.emit('keyup', keyboardEvent());
+                windowTarget.emit('keyup', keyboardEvent({key: 'Control', code: 'ControlLeft', ctrlKey: false}));
+            };
+            press();
+            documentTarget.emit('mousemove', pointerEvent({clientX: 10, clientY: 20}));
+            if (reason === 'route') documentTarget.emit('fluentread-route-change');
+            if (reason === 'hidden') {
+                documentTarget.visibilityState = 'hidden';
+                documentTarget.emit('visibilitychange');
+                documentTarget.visibilityState = 'visible';
+                documentTarget.emit('visibilitychange');
+            }
+            if (reason === 'pointer-exit') documentTarget.emit('mouseout', pointerEvent({relatedTarget: null}));
+            if (reason === 'blur') windowTarget.emit('blur');
+            release();
+            press(); release();
+            vi.advanceTimersByTime(500);
+            expect(upstream).not.toHaveBeenCalled();
+            expect(deps.runHover).toHaveBeenCalledOnce();
+            documentTarget.emit('mousemove', pointerEvent({clientX: 31, clientY: 41}));
+            expect(deps.runHover).toHaveBeenCalledOnce();
+            press(); release();
+            vi.advanceTimersByTime(500);
+            expect(upstream).toHaveBeenCalledOnce();
+            expect(deps.runHover).toHaveBeenLastCalledWith(hoverT, 31, 41);
+        },
+    );
+
+    it('页面内切换元素、伪造离开和可见事件保留快捷方案手势', () => {
+        const {deps, documentTarget, hoverT, windowTarget} = mountHarness();
+        windowTarget.emit('keydown', keyboardEvent());
+        documentTarget.emit('mouseout', pointerEvent({relatedTarget: {}}));
+        documentTarget.emit('mouseout', pointerEvent({isTrusted: false, relatedTarget: null}));
+        documentTarget.emit('visibilitychange');
+        windowTarget.emit('keyup', keyboardEvent());
+        expect(deps.runHover).toHaveBeenCalledOnce();
+        expect(deps.runHover).toHaveBeenCalledWith(hoverT, 0, 0);
+        expect(deps.cancelPendingHoverTranslation).not.toHaveBeenCalled();
+    });
+
+    it('中止后的生命周期事件和指针进入不会恢复已卸载的快捷方案', () => {
+        const {controller, deps, documentTarget} = mountHarness();
+        controller.abort();
+        vi.mocked(deps.cancelPendingHoverTranslation).mockClear();
+        documentTarget.emit('mouseover', pointerEvent());
+        documentTarget.emit('fluentread-route-change');
+        documentTarget.visibilityState = 'hidden';
+        documentTarget.emit('visibilitychange');
+        documentTarget.emit('mouseout', pointerEvent({relatedTarget: null}));
+        expect(deps.cancelPendingHoverTranslation).not.toHaveBeenCalled();
+        expect(deps.runHover).not.toHaveBeenCalled();
+    });
+
     it('把两个悬停快捷键分别路由到各自完整 profile，并在移动后不于 keyup 重复执行', () => {
         const {deps, documentTarget, hoverT, hoverY, windowTarget} = mountHarness();
         const firstKeydown = keyboardEvent();
@@ -131,6 +243,104 @@ describe('quick translation content feature', () => {
         expect(firstKeydown.stopImmediatePropagation).toHaveBeenCalledOnce();
         expect(secondKeydown.stopImmediatePropagation).toHaveBeenCalledOnce();
         expect(deps.resetLegacyKeyboardGestures).toHaveBeenCalled();
+    });
+
+    it.each(['disabled', 'removed', 'changed', 'unavailable'])(
+        '按住后方案 %s 时取消旧悬停手势，重新按键才采用最新配置', reason => {
+            let available = true;
+            const {deps, documentTarget, hoverT, windowTarget} = mountHarness({isProfileAvailable: () => available});
+            windowTarget.emit('keydown', keyboardEvent());
+            if (reason === 'disabled') hoverT.enabled = false;
+            if (reason === 'removed') deps.config.quickTranslationProfiles = [];
+            if (reason === 'changed') hoverT.targetLanguage = 'fr';
+            if (reason === 'unavailable') available = false;
+            documentTarget.emit('mousemove', pointerEvent({clientX: 22, clientY: 33}));
+            windowTarget.emit('keyup', keyboardEvent());
+            windowTarget.flushFrame();
+            expect(deps.runHover).not.toHaveBeenCalled();
+            expect(deps.cancelPendingHoverTranslation).toHaveBeenCalledOnce();
+            windowTarget.emit('keyup', keyboardEvent({key: 'Control', code: 'ControlLeft', ctrlKey: false}));
+            hoverT.enabled = true;
+            available = true;
+            deps.config.quickTranslationProfiles = [hoverT];
+            windowTarget.emit('keydown', keyboardEvent());
+            windowTarget.emit('keyup', keyboardEvent());
+            expect(deps.runHover).toHaveBeenCalledWith(hoverT, 22, 33);
+        },
+    );
+
+    it('连续移动首点立即执行，同帧突发只在下一帧采样最新坐标，松键提交末点', () => {
+        const {deps, documentTarget, hoverT, windowTarget} = mountHarness();
+        windowTarget.emit('keydown', keyboardEvent());
+        for (let index = 1; index <= 100; index++) {
+            documentTarget.emit('mousemove', pointerEvent({clientX: index, clientY: index + 1}));
+        }
+        expect(deps.runHover).toHaveBeenCalledTimes(1);
+        expect(deps.runHover).toHaveBeenLastCalledWith(hoverT, 1, 2, {delayMs: 90, continuous: true});
+        windowTarget.flushFrame();
+        expect(deps.runHover).toHaveBeenCalledTimes(2);
+        expect(deps.runHover).toHaveBeenLastCalledWith(hoverT, 100, 101, {delayMs: 90, continuous: true});
+        documentTarget.emit('mousemove', pointerEvent({clientX: 101, clientY: 102}));
+        windowTarget.emit('keyup', keyboardEvent());
+        windowTarget.flushFrame();
+        expect(deps.runHover).toHaveBeenCalledTimes(3);
+        expect(deps.runHover).toHaveBeenLastCalledWith(hoverT, 101, 102, {delayMs: 90, continuous: true});
+    });
+
+    it.each(['disabled', 'changed', 'selection'])(
+        '下一帧执行前 %s 会撤销突发采样，不翻译失效末点', reason => {
+            let selected = false;
+            const {deps, documentTarget, hoverT, windowTarget} = mountHarness({
+                getConfiguredSelectionHotkey: () => 'custom',
+                getCustomSelectionHotkey: () => 'Ctrl+T',
+                hasActiveSelectionTranslationCandidate: () => selected,
+            });
+            windowTarget.emit('keydown', keyboardEvent());
+            documentTarget.emit('mousemove', pointerEvent({clientX: 1, clientY: 2}));
+            documentTarget.emit('mousemove', pointerEvent({clientX: 3, clientY: 4}));
+            if (reason === 'disabled') deps.config.on = false;
+            if (reason === 'changed') hoverT.service = 'updated';
+            if (reason === 'selection') selected = true;
+            windowTarget.flushFrame();
+            expect(deps.runHover).toHaveBeenCalledOnce();
+            expect(deps.cancelPendingHoverTranslation).toHaveBeenCalledOnce();
+        },
+    );
+
+    it('静止重复坐标不增加采样，词库快照不受配置数组原位编辑影响', () => {
+        const {deps, documentTarget, hoverT, windowTarget} = mountHarness();
+        hoverT.glossaryIds = ['terms'];
+        windowTarget.emit('keydown', keyboardEvent());
+        documentTarget.emit('mousemove', pointerEvent({clientX: 1, clientY: 2}));
+        documentTarget.emit('mousemove', pointerEvent({clientX: 1, clientY: 2}));
+        windowTarget.flushFrame();
+        expect(deps.runHover).toHaveBeenCalledOnce();
+        hoverT.glossaryIds.push('other');
+        windowTarget.emit('keyup', keyboardEvent());
+        expect(vi.mocked(deps.runHover).mock.calls[0][0].glossaryIds).toEqual(['terms']);
+        expect(deps.cancelPendingHoverTranslation).toHaveBeenCalledOnce();
+
+        // 同长度但元素变化时也应判定为快照失效并取消悬浮
+        const second = mountHarness();
+        second.hoverT.glossaryIds = ['terms'];
+        second.windowTarget.emit('keydown', keyboardEvent());
+        second.documentTarget.emit('mousemove', pointerEvent({clientX: 3, clientY: 4}));
+        second.windowTarget.flushFrame();
+        expect(second.deps.runHover).toHaveBeenCalledOnce();
+        second.hoverT.glossaryIds = ['other'];
+        second.documentTarget.emit('mousemove', pointerEvent({clientX: 5, clientY: 6}));
+        second.windowTarget.flushFrame();
+        expect(second.deps.cancelPendingHoverTranslation).toHaveBeenCalledOnce();
+    });
+
+    it('翻译派发中同步卸载后不会登记新的帧工作', () => {
+        const controller = new AbortController();
+        const {deps, documentTarget, windowTarget} = mountHarness({runHover: vi.fn(() => controller.abort())}, controller);
+        windowTarget.emit('keydown', keyboardEvent());
+        documentTarget.emit('mousemove', pointerEvent({clientX: 1, clientY: 2}));
+        windowTarget.flushFrame();
+        expect(deps.runHover).toHaveBeenCalledOnce();
+        expect(deps.cancelPendingHoverTranslation).toHaveBeenCalledOnce();
     });
 
     it('全文方案在命中 keydown 时立即执行并阻止旧单例监听器', () => {
@@ -966,5 +1176,16 @@ describe('局部快捷方案的容器选择路由', () => {
         windowTarget.emit('keydown', event);
         expect(deps.runSection).not.toHaveBeenCalled();
         expect(event.preventDefault).not.toHaveBeenCalled();
+    });
+
+    it('同键不同修饰键不匹配方案，按键按下期间松开未知键安全忽略', () => {
+        const {deps, windowTarget} = mountHarness({
+            config: {on: true, quickTranslationProfiles: [profile('hover-ctrl-t', 'hover', 'Ctrl+T')]},
+        });
+        windowTarget.emit('keydown', keyboardEvent({key: 'Alt', code: 'AltLeft', ctrlKey: false, altKey: true}));
+        windowTarget.emit('keydown', keyboardEvent({key: 't', code: 'KeyT', ctrlKey: false, altKey: true}));
+        windowTarget.emit('keyup', keyboardEvent({key: '', code: '', ctrlKey: false, altKey: true}));
+        windowTarget.emit('keyup', keyboardEvent({key: 't', code: 'KeyT', ctrlKey: false, altKey: false}));
+        expect(deps.runHover).not.toHaveBeenCalled();
     });
 });

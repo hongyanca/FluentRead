@@ -21,7 +21,8 @@ import {
 } from '@/src/providers/translation/connectionTest';
 import {formatServiceError, getServiceErrorMessage} from '@/src/services/translation/serviceErrors';
 import {services} from '@/src/core/config/catalog';
-import {getTranslationRequestScheduler, reportTranslationModelUsage, TRANSLATION_PROVIDER_CONFIG} from '@/src/services/translation/requestSnapshot';
+import {getTranslationRequestScheduler, reportTranslationModelUsage} from '@/src/services/translation/requestSnapshot';
+import {TRANSLATION_PROVIDER_CONFIG} from '@/src/services/translation/types';
 import {createTranslationRequestScheduler} from '@/src/services/translation/requestScheduler';
 import {createTranslationProviderConfigSnapshot, getTranslationProviderConfig} from '@/src/services/translation/requestSnapshot';
 import {Config, normalizeConfig} from '@/src/core/config/model';
@@ -38,7 +39,26 @@ function deferred<T>() {
 }
 
 describe('翻译服务连接测试', () => {
-    it.each(['transmart', 'apertiumFree'])('免费池 %s 直接调用匿名适配器，使用支持的固定语言对', async freeProviderId => {
+    it('连接测试同样脱敏私密模板，阻止模式不能发送这些模板', async () => {
+        const source = new Config(); source.privacyProtection.enabled = true;
+        source.system_role.demo = 'Contact demo@example.test';
+        adapter.mockImplementation(async request => {
+            const selected = getTranslationProviderConfig(request, createTranslationProviderConfigSnapshot(source));
+            expect(selected.system_role.demo).not.toContain('demo@example.test');
+            return '有效译文';
+        });
+        await expect(runTranslationServiceConnectionTest('demo', {configSnapshot: createTranslationProviderConfigSnapshot(source)})).resolves.toBeTruthy();
+        adapter.mockClear(); source.privacyProtection.mode = 'block';
+        await expect(runTranslationServiceConnectionTest('demo', {configSnapshot: createTranslationProviderConfigSnapshot(source)})).rejects.toMatchObject({code: 'PRIVACY_CONTENT_BLOCKED'});
+        expect(adapter).not.toHaveBeenCalled();
+    });
+    it.each([
+        ['volcengineFree', 'zh-Hans'],
+        ['alibabaFree', 'zh-Hans'],
+        ['lindatFree', 'fr'],
+        ['tartuNlpFree', 'de'],
+        ['miraiFree', 'ja'],
+    ] as const)('免费池 %s 直接调用匿名适配器，使用支持的固定语言对', async (freeProviderId, targetLanguage) => {
         freeAdapter.mockResolvedValue('有效译文');
         const source = Object.assign(new Config(), {from: 'auto', to: 'en'});
         await expect(runTranslationServiceConnectionTest('freeTranslation', {
@@ -46,7 +66,7 @@ describe('翻译服务连接测试', () => {
         })).resolves.toEqual({durationMs: expect.any(Number)});
         expect(freeAdapter).toHaveBeenLastCalledWith(freeProviderId, expect.objectContaining({
             origin: CONNECTION_TEST_ORIGIN, sourceLanguage: 'en',
-            targetLanguage: freeProviderId === 'apertiumFree' ? 'es' : 'zh-Hans',
+            targetLanguage,
             requestTimeoutMs: source.freeTranslationTimeoutMs, useCache: false,
         }));
         expect(source.to).toBe('en');
@@ -149,6 +169,8 @@ describe('翻译服务连接测试', () => {
     afterEach(() => {
         vi.useRealTimers();
         vi.restoreAllMocks();
+        adapter.mockReset();
+        freeAdapter.mockReset();
     });
 
     it('调用真实适配器并禁用翻译缓存', async () => {
@@ -222,6 +244,52 @@ describe('翻译服务连接测试', () => {
         blocker.resolve('第一个译文');
         await Promise.resolve();
         expect(adapter).toHaveBeenCalledOnce();
+    });
+
+    it.each(['resolve', 'reject'] as const)('连接测试超时后等待真实传输 %s，再启动共享调度的翻译和下一次检查', async settlement => {
+        vi.useFakeTimers();
+        const scheduler = createTranslationRequestScheduler(() => ({
+            maxConcurrentTranslations: 1,
+            translationRequestsPerSecond: 0,
+            translationRequestsPerMinute: 0,
+        }));
+        const identity = {service: 'demo', model: 'qwen3:8b'};
+        const physicalTransport = deferred<string>();
+        const started: string[] = [];
+        adapter.mockImplementationOnce((message: {abortSignal?: AbortSignal}) => {
+            const context = getTranslationRequestScheduler(message)!;
+            return context.scheduler.scheduleAttempt(() => {
+                started.push('first-check');
+                context.lease?.holdUntil(physicalTransport.promise);
+                return physicalTransport.promise;
+            }, {signal: message.abortSignal, identity: context.identity});
+        }).mockImplementationOnce(async () => {
+            started.push('next-check');
+            return '下一次检查译文';
+        });
+        const options = {requestScheduler: scheduler, effectiveModel: identity.model, countRate: false};
+        const first = runTranslationServiceConnectionTest('demo', options).catch(error => error);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(started).toEqual(['first-check']);
+        await vi.advanceTimersByTimeAsync(CONNECTION_TEST_TIMEOUT_MS);
+        await expect(first).resolves.toMatchObject({message: '翻译请求超时'});
+
+        const translation = scheduler.schedule(async () => {
+            started.push('translation');
+            return '共享调度译文';
+        }, {identity, countRate: false});
+        const nextCheck = runTranslationServiceConnectionTest('demo', options);
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(started).toEqual(['first-check']);
+        } finally {
+            if (settlement === 'resolve') physicalTransport.resolve('迟到译文');
+            else physicalTransport.reject(new TypeError('Cancelled physical transport finished'));
+            await vi.advanceTimersByTimeAsync(0);
+            await expect(translation).resolves.toBe('共享调度译文');
+            await expect(nextCheck).resolves.toEqual({durationMs: expect.any(Number)});
+        }
+        expect(started).toEqual(['first-check', 'translation', 'next-check']);
     });
 
     it('动态 custom:* 服务回退到共享 custom adapter，同时保留动态 serviceOverride', async () => {

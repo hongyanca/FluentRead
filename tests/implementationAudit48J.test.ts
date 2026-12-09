@@ -1,3 +1,4 @@
+import './helpers/vueDomFixture';
 /**
  * @file tests/implementationAudit48J.test.ts
  * 文件职责：审查第 48 批 J 的分享卡片公共算法、渲染与真实客户端工作台生命周期。
@@ -5,25 +6,29 @@
  * 模块边界：不访问账号、私有组件状态或复制生产逻辑；Canvas 操作证明不等同于真实 PNG 像素/浏览器证明。
  */
 import {parseHTML} from 'linkedom';
-import {createRenderer, markRaw, nextTick, reactive, ref, type App} from 'vue';
+import {computed, createRenderer, markRaw, nextTick, reactive, ref, type App} from 'vue';
+import {normalizeUiLanguage, translate} from '@/src/core/i18n';
+import {registerAllUiLanguageBundles} from './helpers/uiLanguageBundles';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {normalizeShareCardPreferences, SHARE_CARD_THEMES} from '@/src/core/config/shareCard';
 import {cardGraphemes, cardSourceDomain, cleanCardText, validateCardExcerpt, wrapCardText} from '@/src/features/share-card/core';
 import {renderShareCard} from '@/src/features/share-card/render';
 import {canCopyCardImage, copyCardImage, shareCardFilename} from '@/src/features/share-card/export';
 
-const ports = vi.hoisted(() => ({config: null as any, ready: Promise.resolve(), patch: vi.fn(), create: vi.fn(), notice: vi.fn(), send: vi.fn()}));
+const ports = vi.hoisted(() => ({config: null as any, ready: Promise.resolve(), patch: vi.fn(), create: vi.fn(), notice: vi.fn(), send: vi.fn(), brandOverride: null as {value: string | undefined} | null}));
 vi.mock('@/src/services/config/store', () => ({get config() {return ports.config;}, get configReady() {return ports.ready;}, requestConfigPatch: ports.patch}));
 vi.mock('webextension-polyfill', () => ({default: {runtime: {sendMessage: ports.send}}}));
 vi.mock('@/src/platform/shadow-ui', () => ({createVueShadowUi: ports.create}));
 vi.mock('@/src/features/page-notice/public', () => ({showPageNotice: ports.notice}));
-vi.mock('@/src/ui/i18n', () => ({useUiI18n: () => ({t: (key: string) => key, language: ref('en')})}));
+vi.mock('@/src/ui/i18n', () => ({useUiI18n: () => ({t: (key: string) => key === 'common.brand' ? ports.brandOverride?.value ?? translate(key, normalizeUiLanguage(ports.config.uiLanguage)) : key, language: computed(() => normalizeUiLanguage(ports.config.uiLanguage))})}));
 let app: App | undefined;
 let runtime: typeof import('@/src/features/share-card/public') | undefined;
 const resources: Array<() => void> = [];
+registerAllUiLanguageBundles();
 function deferred<T>() {let resolve!: (v: T) => void, reject!: (e: unknown) => void; const promise = new Promise<T>((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};}
 async function settle() {for(let i=0;i<12;i++){await Promise.resolve();await nextTick();}}
 beforeEach(() => {
+    ports.brandOverride = ref(undefined);
     ports.config = reactive({on: true, uiLanguage:'en', shareCard:normalizeShareCardPreferences()}); ports.ready = Promise.resolve();
     ports.patch.mockReset().mockImplementation(async ({shareCard}) => {ports.config.shareCard = shareCard;});
     ports.create.mockReset();ports.notice.mockReset();ports.send.mockReset();
@@ -84,8 +89,8 @@ describe('audit48 J complete rendering through controlled Canvas port',()=>{
  });
  it.each(SHARE_CARD_THEMES)('renders %s with columns/alignment/footer and exact literal text',async theme=>{
   const port=canvasPort();const result=await renderShareCard({original:'123 مرحبا',translation:'<svg>',source:'example.test'},normalizeShareCardPreferences({theme,fontSize:'large'}));
-  expect(result.width).toBe(960);expect(result.height).toBeGreaterThanOrEqual(450);expect(result.blob.type).toBe('image/png');
-  expect(port.painted.map(x=>x.text)).toEqual(['123 مرحبا','<svg>','example.test','FluentRead']);
+  expect(result.width).toBe(1280);expect(result.height).toBeGreaterThanOrEqual(600);expect(result.blob.type).toBe('image/png');
+  expect(port.painted.map(x=>x.text)).toEqual(['123 مرحبا','<svg>','example.test']);
   expect(port.painted[0].direction).toBe('rtl');expect(port.painted[0].align).toBe(theme==='sky'||theme==='sunset'?'center':'right');
   expect(port.operations.filter(x=>x[0]==='save')).toHaveLength(1);expect(port.operations.filter(x=>x[0]==='restore')).toHaveLength(1);
  });
@@ -120,7 +125,7 @@ describe('audit48 J complete rendering through controlled Canvas port',()=>{
   expect(remove).toHaveBeenCalledWith('abort',expect.any(Function));expect(port.canvases[0].width).toBe(0);port.encodings[0](new Blob(['late']));await settle();expect(port.canvases[0].height).toBe(0);
  });
  it('detaches cancellation after successful encoding with an active signal',async()=>{
-  canvasPort();const ctl=new AbortController(),remove=vi.spyOn(ctl.signal,'removeEventListener');const output=await renderShareCard({original:'x',translation:'y',source:''},normalizeShareCardPreferences(),ctl.signal);expect(output.width).toBe(960);expect(remove).toHaveBeenCalledWith('abort',expect.any(Function));ctl.abort();expect(output.canvas.width).toBe(960);
+  canvasPort();const ctl=new AbortController(),remove=vi.spyOn(ctl.signal,'removeEventListener');const output=await renderShareCard({original:'x',translation:'y',source:''},normalizeShareCardPreferences(),ctl.signal);expect(output.width).toBe(1280);expect(remove).toHaveBeenCalledWith('abort',expect.any(Function));ctl.abort();expect(output.canvas.width).toBe(1280);
  });
 });
 
@@ -175,6 +180,19 @@ async function client(copyAvailable=true) {
 }
 
 describe('audit48 J actual ShareCardStudio client template and public runtime',()=>{
+ it('工作台不绘制流畅阅读标记且隐藏署名开关，切换语言保持摘录不变',async()=>{
+  ports.config.uiLanguage='zh-CN';const ctx=await client();await ctx.studio.open(ctx.source);await ctx.paint();
+  const first=ctx.port.canvases.at(-1),firstSize=[first.width,first.height],originalText=ctx.source.original;
+  expect(ctx.doc.querySelector('[data-setting="showBrand"]')).toBeNull();
+  expect(ctx.port.painted.map(x=>x.text)).not.toContain('流畅阅读');
+  expect(ctx.port.painted.map(x=>x.text)).not.toContain('FluentRead');
+  expect(ctx.port.painted.map(x=>x.text).join(' ')).toContain(originalText);
+  ports.config.uiLanguage='en-US';await ctx.paint();
+  const foreign=ctx.port.canvases.at(-1);expect([foreign.width,foreign.height]).toEqual(firstSize);
+  expect(ctx.port.painted.map(x=>x.text)).not.toContain('FluentRead');
+  expect(ctx.port.painted.map(x=>x.text).join(' ')).toContain(originalText);
+  ctx.studio.close();await settle();expect(ctx.urls.size).toBe(0);
+ });
  it('waits for config hydration before opening with persisted appearance and preserves the host',async()=>{
   const ready=deferred<void>();ports.ready=ready.promise;const ctx=await client();const opened=ctx.studio.open(ctx.source);await settle();
   expect(ctx.doc.querySelector('dialog')?.hasAttribute('open')).toBe(false);expect(ctx.doc.querySelector('[data-theme]')).toBeNull();
@@ -198,7 +216,7 @@ describe('audit48 J actual ShareCardStudio client template and public runtime',(
  });
  it('edits through actual textarea/switch/size/format controls, rejects invalid content and renders retry',async()=>{
   const ctx=await client();await ctx.studio.open(ctx.source);await ctx.paint();
-  ctx.event('[data-font-size="small"]');ctx.event('[data-format="square"]');ctx.event('[data-setting="showBrand"]','onChange',{target:{checked:false}});ctx.event('.fr-card-edit','onToggle',{target:{open:true}});await ctx.paint();
+  ctx.event('[data-font-size="small"]');ctx.event('[data-format="square"]');ctx.event('[data-setting="translationFirst"]','onChange',{target:{checked:true}});await ctx.paint();
   expect(ctx.doc.querySelector('[data-font-size="small"]')?.getAttribute('aria-pressed')).toBe('true');expect(ctx.doc.querySelector('[data-format="square"]')?.getAttribute('aria-pressed')).toBe('true');
   ctx.input('textarea','');await ctx.paint();expect(ctx.doc.querySelector('.fr-card-feedback')?.textContent).toContain('shareCard.error.empty');expect(ctx.doc.querySelector('.fr-card-primary')?.hasAttribute('disabled')).toBe(true);
   ctx.input('textarea','recovered');await ctx.paint();expect(ctx.doc.querySelector('canvas')?.getAttribute('role')).toBe('img');expect(ctx.doc.querySelector('.fr-card-primary')?.hasAttribute('disabled')).toBe(false);
@@ -229,6 +247,14 @@ describe('audit48 J actual ShareCardStudio client template and public runtime',(
   const create=(ctx.doc.createElement as any).getMockImplementation();vi.spyOn(ctx.doc,'createElement').mockImplementation(((tag:string)=>{const node:any=create(tag);if(tag==='a')node.click=()=>{throw Error('blocked download');};return node;}) as any);
   await ctx.event('.fr-card-primary');await settle();expect(ctx.doc.querySelector('.fr-card-feedback')?.textContent).toContain('shareCard.saveFailed');expect(ctx.doc.querySelector('a')).toBeNull();
  });
+ it('下载节点清理失败时真实组件仍反馈成功并允许再次保存',async()=>{
+  const ctx=await client();await ctx.studio.open(ctx.source);await ctx.paint();
+  const create=(ctx.doc.createElement as any).getMockImplementation();let first=true;const remove=vi.fn(()=>{throw Error('remove failed');});
+  vi.spyOn(ctx.doc,'createElement').mockImplementation(((tag:string)=>{const node:any=create(tag);if(tag==='a'&&first){first=false;const click=node.click;node.click=()=>{click();node.remove=remove;};}return node;}) as any);
+  await ctx.event('.fr-card-primary');await settle();
+  expect(remove).toHaveBeenCalledOnce();expect(ctx.downloads).toHaveLength(1);expect(ctx.doc.querySelector('.fr-card-feedback')?.textContent).toContain('shareCard.saved');
+  await vi.advanceTimersByTimeAsync(401);await ctx.event('.fr-card-primary');await settle();expect(ctx.downloads).toHaveLength(2);
+ });
  it('opens through public runtime with actual client, safe source and late disable/invalidation cleanup',async()=>{
   const ctx=await client();runtime=await import('@/src/features/share-card/public');
   ports.create.mockImplementation(async (_context,options)=>{expect(options.mode).toBe('closed');return {mounted:{instance:ctx.studio},remove(){app?.unmount();app=undefined;}};});
@@ -254,6 +280,12 @@ describe('audit48 J public lifecycle races and remaining real template actions',
    const stopPropagation=vi.fn();ctx.event(selector,key,{stopPropagation});expect(stopPropagation).toHaveBeenCalledOnce();
   }
   expect(ctx.doc.querySelector('#host')?.textContent).toBe('Original host <script>literal</script>');expect(ctx.doc.querySelector('[data-theme="coral"]')?.getAttribute('aria-pressed')).toBe('true');
+  ctx.event('.fr-card-icon-btn');await settle();expect(ctx.doc.querySelector('.fr-card-icon-btn')?.getAttribute('aria-expanded')).toBe('true');
+  ctx.event('.fr-card-icon-btn');await settle();expect(ctx.doc.querySelector('.fr-card-icon-btn')?.getAttribute('aria-expanded')).toBe('false');
+  ctx.input('textarea','',1);await settle();expect(ctx.doc.querySelector('.fr-card-live-translation')?.getAttribute('data-value')).toBe('  ');
+  ports.config.theme='dark';await settle();expect(ctx.doc.querySelector('.fr-card-root')?.className).toContain('fr-card-root--dark');
+  vi.stubGlobal('window',{matchMedia:()=>({matches:true})});ports.config.theme='auto';await settle();expect(ctx.doc.querySelector('.fr-card-root')?.className).toContain('fr-card-root--dark');
+  vi.stubGlobal('window',{matchMedia:()=>({matches:false})});ports.config.theme='light';await settle();ports.config.theme='auto';await settle();expect(ctx.doc.querySelector('.fr-card-root')?.className).not.toContain('fr-card-root--dark');
  });
  it('edits source/translation literally and reports generic encoding errors',async()=>{
   const ctx=await client();await ctx.studio.open(ctx.source);await ctx.paint();
@@ -272,6 +304,25 @@ describe('audit48 J public lifecycle races and remaining real template actions',
  it('keeps preference/copy rejection from changing a later studio session',async()=>{
   const ctx=await client();await ctx.studio.open(ctx.source);await ctx.paint();const pref=deferred<void>(),copy=deferred<void>();ports.patch.mockReturnValueOnce(pref.promise);ctx.event('[data-theme="sky"]');await settle();ctx.write.mockReturnValueOnce(copy.promise);await ctx.paint();const copying=ctx.event('[data-action="copy"]');ctx.studio.close();await ctx.studio.open(ctx.source);pref.reject(Error('late preference'));copy.reject(Error('late clipboard'));await copying;await settle();await ctx.paint();
   expect(ctx.doc.querySelector('.fr-card-feedback')?.textContent||'').not.toContain('shareCard.preferenceFailed');expect(ctx.doc.querySelector('.fr-card-feedback')?.textContent||'').not.toContain('shareCard.copyFailed');
+ });
+ it('finishes preference writes after close without rendering another card',async()=>{
+  const ctx=await client();await ctx.studio.open(ctx.source);await ctx.paint();const pending=deferred<void>();ports.patch.mockReturnValueOnce(pending.promise);
+  ctx.event('[data-theme="sky"]');await settle();ctx.studio.close();await settle();const created=ctx.created.length;
+  pending.resolve();await settle();await vi.runOnlyPendingTimersAsync();
+  expect(ctx.created).toHaveLength(created);expect(ctx.urls.size).toBe(0);expect(ctx.doc.querySelector('[data-theme]')).toBeNull();
+ });
+ it.each([false,true])('does not revive a closed studio when download delivery throws: %s',async throws=>{
+  const ctx=await client();await ctx.studio.open(ctx.source);await ctx.paint();const create=(ctx.doc.createElement as any).getMockImplementation();
+  vi.spyOn(ctx.doc,'createElement').mockImplementation(((tag:string)=>{const node:any=create(tag);if(tag==='a')node.click=()=>{ctx.studio.close();if(throws)throw Error('download interrupted');};return node;}) as any);
+  ctx.event('.fr-card-primary');await settle();await vi.runOnlyPendingTimersAsync();expect(ctx.urls.size).toBe(0);expect(ctx.doc.querySelector('a')).toBeNull();expect(vi.getTimerCount()).toBe(0);
+  await ctx.studio.open(ctx.source);await ctx.paint();expect(ctx.doc.querySelector('.fr-card-feedback')?.textContent||'').not.toContain('shareCard.save');expect(ctx.doc.querySelector('.fr-card-primary')?.hasAttribute('disabled')).toBe(false);
+ });
+ it('ignores an already queued save unlock callback from the previous session',async()=>{
+  const ctx=await client();await ctx.studio.open(ctx.source);await ctx.paint();const schedule=globalThis.setTimeout;let oldUnlock:(()=>void)|undefined;
+  const timer=vi.spyOn(globalThis,'setTimeout').mockImplementation(((callback:any,delay?:number,...args:any[])=>{if(delay===400)oldUnlock=callback;return schedule(callback,delay,...args);}) as any);
+  ctx.event('.fr-card-primary');timer.mockRestore();expect(oldUnlock).toBeTypeOf('function');ctx.studio.close();await ctx.studio.open(ctx.source);await ctx.paint();
+  const copying=deferred<void>();ctx.write.mockReturnValueOnce(copying.promise);const task=ctx.event('[data-action="copy"]');oldUnlock!();ctx.event('.fr-card-primary');
+  expect(ctx.downloads).toHaveLength(1);expect(ctx.write).toHaveBeenCalledOnce();copying.resolve();await task;await settle();expect(ctx.doc.querySelector('.fr-card-feedback')?.textContent).toContain('shareCard.copied');
  });
  it('skips creation when the context invalidates after mounting but before an open',async()=>{
   await client();runtime=await import('@/src/features/share-card/public');const context:any={isInvalid:false};runtime.mountShareCard(context);context.isInvalid=true;await runtime.openShareCard({original:'x',translation:'y'});expect(ports.create).not.toHaveBeenCalled();expect(ports.notice).not.toHaveBeenCalled();

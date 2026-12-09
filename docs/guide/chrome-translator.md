@@ -1,32 +1,36 @@
-# 使用 Chrome 本地翻译
+# 浏览器内置翻译
 
-Chrome 内置翻译使用浏览器的本地模型处理文字。使用前需要确认浏览器支持当前语言组合，并下载相应的模型。
+直接调用桌面版 Chrome 138+ 与 Edge 148+ 自带的 Translator API，免密钥离线翻译网页。
 
-<GuideVisual kind="chrome-local" />
+入口位于**设置 → 基础配置 → 翻译服务 → 浏览器内置翻译**。
 
-## 准备语言
+<LiveDemo kind="chrome-local-live" />
 
-1. 打开 **设置 → 通用设置 → 基础配置**，将 **默认网页翻译服务** 设为 **Chrome内置AI翻译**，确认源语言和目标语言。
-2. 点击 **配置服务** 并在连接设置中点击 **检查连接**。
-3. 按提示等待模型下载，保持设置页打开；下载时提示里会显示进度条和百分比。
-4. 准备好后，回到网页重新翻译。
+## 快速启用
 
-一次准备只对应当前语言组合。换成另一种语言时，可能需要再次准备。使用自动源语言遇到问题时，可以先明确指定原语言重试。
+1. 打开**基础配置 → 翻译服务 → 浏览器内置翻译**，查看当前源语言与目标语言的语言包状态。旧配置中的「Chrome 内置 AI 翻译」会自动迁移为此名称。
+2. 点击**准备语言包**，让浏览器下载并校验该语言对模型。若之前已安装，点击**检查语言包**确认即可。
+3. 状态变为**已就绪**后，点击**设为默认翻译服务**，回到网页即可离线翻译。阅读新语种组合时，按同样步骤再准备对应语言包即可。
 
-<details class="guide-details">
-<summary>显示不可用怎么办？</summary>
+## Firefox 方案
 
-## 显示不可用怎么办？
+Firefox 自带设备端翻译（可通过浏览器菜单使用），但尚未向扩展开放翻译 API。
 
-可用性受 Chrome 版本、设备、浏览器策略、语言和下载状态影响，不是每台电脑都能使用所有语言。先检查网络与浏览器更新；暂时无法准备时，可以换用其他翻译服务继续阅读。
+如果你在 Firefox 中希望文本全程留在设备本地，建议改用[内置本地模型翻译](/config/translation-engines#本地模型翻译)或本机 Ollama。
 
-本地模型的首次下载仍需要联网，不能把尚未准备的语言当作已经离线可用。
+## 可用性与诊断
 
-需要深入排查时，Chrome 的[本地模型帮助](https://developer.chrome.com/docs/ai/debug-built-in-model)提供诊断入口。
+设置页会实时检测当前浏览器是否开放 Translator API。若某个语言对提示不可用，请检查浏览器版本、首次下载时的网络环境或企业策略，也可随时切回**免费翻译服务组合**、云 API 或内置本地模型。
 
-</details>
+- [Chrome Translator API 文档](https://developer.chrome.com/docs/ai/translator-api) · [Chrome 内置模型诊断指南](https://developer.chrome.com/docs/ai/debug-built-in-model)
+- [Microsoft Edge Translator API 文档](https://learn.microsoft.com/microsoft-edge/web-platform/translator-api)
+- [Firefox 本地翻译帮助](https://support.mozilla.org/kb/website-translation)
 
-## 相关文档
-
-- [文档首页](/docs/)
-- [遇到问题](/guide/faq)
+<div class="doc-next">
+  <p class="doc-next-label">继续阅读</p>
+  <div class="doc-next-links">
+    <a href="/config/translation-engines#本地模型翻译">本机离线模型 →</a>
+    <a href="/config/privacy-protection">翻译隐私防护 →</a>
+    <a href="/guide/privacy">隐私政策 →</a>
+  </div>
+</div>

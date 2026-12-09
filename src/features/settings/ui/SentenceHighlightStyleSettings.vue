@@ -1,17 +1,32 @@
 <!--
 @file src/features/settings/ui/SentenceHighlightStyleSettings.vue
 文件职责：在界面风格页独立选择双语逐句高亮外观，与译文整体样式分开设置。
-主要内容：使用统一的下拉选择器保持控件与菜单风格一致；提供默认跟随界面明暗主题且可手动切换的网页交互预览、八种预设、默认折叠的自定义外观控件与 CSS 声明输入，支持命名快照的保存、切换、更新和删除；开关仍由阅读辅助管理。
+主要内容：提供默认跟随界面明暗主题且可手动切换的网页交互预览、八种预设及末尾的“无”选项；选择样式开启高亮，选择“无”关闭并保留上次外观，同时支持默认折叠的自定义控件、CSS 声明和命名快照的保存、切换、更新及删除。
 模块边界：只编辑父级 Config 草稿；与网页共用命名和绘制声明，不请求翻译、不修改宿主 DOM。
 -->
 <template>
-  <SettingsGroup id="translation-sentence-highlight-style" :title="t('sentenceHighlight.title')" :description="t('sentenceHighlight.description')">
-    <div class="sentence-highlight-settings">
+  <SettingsGroup id="translation-sentence-highlight-style" :title="t('settings.general.bilingualSentenceHighlight')" :description="t('settings.general.bilingualSentenceHighlightDescription')">
+    <template #heading-extra>
+      <div id="translation-sentence-highlight" class="sentence-highlight-heading-actions">
+        <FieldHelp :content="t('settings.general.bilingualSentenceHighlightGroupingHint')" :label="t('settings.general.bilingualSentenceHighlight')" />
+        <el-switch
+          v-model="config.bilingualSentenceHighlightEnabled"
+          class="settings-toggle"
+          data-testid="bilingual-sentence-highlight-toggle"
+          :aria-label="t('settings.general.bilingualSentenceHighlight')"
+        />
+      </div>
+    </template>
+    <div v-if="config.bilingualSentenceHighlightEnabled" class="sentence-highlight-settings">
+      <p v-if="config.display === 0" class="sentence-highlight-bilingual-note" role="status">
+        {{ t('settings.translationStyle.bilingualOnly') }}
+        <button type="button" @click="config.display = 1">{{ t('settings.translationStyle.switchToBilingual') }}</button>
+      </p>
       <div class="sentence-highlight-workbench">
         <TranslationStylePreview
           style-class=""
           :appearance-style="{}"
-          :highlight-enabled="true"
+          :highlight-enabled="config.bilingualSentenceHighlightEnabled"
           :highlight-style="config.bilingualSentenceHighlightStyle"
           :highlight-appearance="config.bilingualSentenceHighlightAppearance"
           :initial-sentence="0"
@@ -99,7 +114,6 @@
           </div>
         </div>
       </section>
-      <p class="sentence-highlight-note">{{ t('sentenceHighlight.enableHint') }}</p>
     </div>
   </SettingsGroup>
 </template>
@@ -111,8 +125,10 @@ import {DEFAULT_SENTENCE_HIGHLIGHT_APPEARANCE, MAX_SENTENCE_HIGHLIGHT_PROFILES, 
 import {MAX_TRANSLATION_CUSTOM_CSS_LENGTH, TRANSLATION_FILL_COLOR_SWATCHES, TRANSLATION_LINE_COLOR_SWATCHES} from '@/src/core/config/translationAppearance'
 import {useUiI18n} from '@/src/ui/i18n'
 import SettingsGroup from './components/SettingsGroup.vue'
+import FieldHelp from './components/FieldHelp.vue'
 import TranslationStylePreview from './components/TranslationStylePreview.vue'
 import TranslationColorField from './components/TranslationColorField.vue'
+import '@/src/ui/styles/translation-display.css'
 const props = defineProps<{config: Config}>()
 const {t} = useUiI18n()
 const pageTheme = ref<'light' | 'dark'>('light')
@@ -144,11 +160,21 @@ function resetAppearance(): void {
   props.config.bilingualSentenceHighlightAppearance = {...DEFAULT_SENTENCE_HIGHLIGHT_APPEARANCE}
 }
 function selectPreset(style: SentenceHighlightStyle): void {
+  const resumeRemembered = !props.config.bilingualSentenceHighlightEnabled
+    && !props.config.activeSentenceHighlightProfileId
+    && props.config.bilingualSentenceHighlightStyle === style
+  props.config.bilingualSentenceHighlightEnabled = true
+  // 重新选择关闭前的同一样式只恢复高亮，不清除尚未保存的外观微调。
+  if (resumeRemembered) return
   props.config.activeSentenceHighlightProfileId = ''
   props.config.bilingualSentenceHighlightStyle = style
   resetAppearance()
 }
 function selectProfile(profile: SentenceHighlightProfile): void {
+  const resumeRemembered = !props.config.bilingualSentenceHighlightEnabled
+    && props.config.activeSentenceHighlightProfileId === profile.id
+  props.config.bilingualSentenceHighlightEnabled = true
+  if (resumeRemembered) return
   props.config.bilingualSentenceHighlightStyle = profile.style
   props.config.bilingualSentenceHighlightAppearance = {...profile.appearance}
   props.config.activeSentenceHighlightProfileId = profile.id
@@ -185,12 +211,17 @@ function updateNumber(field: 'backgroundOpacity' | 'lineOpacity' | 'lineThicknes
 }
 </script>
 <style scoped>
+.sentence-highlight-heading-actions { display: inline-flex; align-items: center; gap: 8px; flex: none; margin-left: auto; }
+.sentence-highlight-bilingual-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 14px; padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--brand) 24%, var(--line)); border-radius: 10px; color: var(--ink); background: color-mix(in srgb, var(--brand) 6%, var(--surface)); font-size: 12px; }
+.sentence-highlight-bilingual-note button { border: 0; border-radius: 7px; padding: 5px 10px; color: var(--brand-strong); background: var(--brand-soft); cursor: pointer; font: inherit; font-weight: 650; }
 .sentence-highlight-settings { container-type: inline-size; padding: 16px; }
 .sentence-highlight-workbench { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
 .sentence-highlight-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .sentence-highlight-option { position: relative; display: grid; gap: 7px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); background: var(--surface); cursor: pointer; text-align: start; font: inherit; }
 .sentence-highlight-option:hover { border-color: var(--brand); }
 .sentence-highlight-option.selected { border-color: var(--brand); box-shadow: inset 0 0 0 1px var(--brand); background: var(--brand-soft); }
+.sentence-highlight-option--none:not(.selected) { border-style: dashed; background: var(--surface-soft); }
+.sentence-highlight-option--none small { padding-right: 16px; color: var(--muted); font-size: 10.5px; line-height: 1.45; }
 .sentence-highlight-option:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; }
 .sentence-highlight-option strong { padding-right: 16px; font-size: 12px; }
 .sentence-highlight-swatch { display: block; border-radius: 6px; padding: 10px 8px; background: #fff; color: #1f2328; font-size: 13px; line-height: 1.8; }

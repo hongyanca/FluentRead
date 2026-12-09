@@ -1,73 +1,35 @@
 # Writing assistant
 
-Draft or improve replies beside supported Gmail and GitHub editors. Review the result, insert it, and decide when to send.
+Draft or polish natural replies with thread context beside Gmail, GitHub, X, and other editors—never auto-sends. Press <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>W</kbd> (<kbd>Option</kbd> + <kbd>Shift</kbd> + <kbd>W</kbd> on Mac), or open **Settings → Translation & Interaction → Input & Writing → Writing assistant**.
 
-<GuideVisual kind="writing" en />
+<LiveDemo kind="writing-live" en />
 
-## Before you start
+## Quick start
 
-Open **Settings → Writing assistant**, enable the feature, and choose a compatible AI service and model. Configure missing connection details under [Translation providers](/en/config/translation-engines).
+1. Open **Settings → Translation & Interaction → Input & Writing → Writing assistant**, enable it, and choose an AI provider and model (configure credentials first under [Providers & models](/en/config/translation-engines)).
+2. Click the inline writing button next to Send or Comment on supported sites, or press <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>W</kbd> (<kbd>Option</kbd> + <kbd>Shift</kbd> + <kbd>W</kbd> on Mac) inside any webpage text box.
+3. Add brief notes or keep your draft, choose an intent (Draft, Reply, Polish, Continue, Shorten, Expand, or Translate), language, length, and tone. Review the result, click **Insert reply** or **Insert bilingual reply**, and send when ready.
 
-Choose the output and reference-translation languages, length, style, tone, and role. You can adjust preferences for the current draft too.
+## Supported sites
 
-## Draft a reply
+| Access mode | Platforms |
+| --- | --- |
+| Native inline button (18 sites) | Email: Gmail, Outlook · Dev: GitHub (Issues & PRs) · Social: X (auto-mount off by default; enable or use shortcut), Reddit, LinkedIn · Chat & Docs: Slack, Discord, Notion, and more |
+| Any regular webpage | No floating clutter—focus any `<textarea>` or `contenteditable` box and press <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>W</kbd> on demand |
 
-1. Open a reply editor on a supported Gmail or GitHub page.
-2. Choose the writing entry beside the editor's actions.
-3. An existing draft opens in the improvement flow. With an empty editor and discussion context, the assistant can start drafting; for a new email with no context, add the recipient, purpose, and key points before generating.
-4. Generate and review the draft. Add instructions to refine it.
-5. Choose **Insert reply** to put it in the editor, or **Copy reply** to paste it yourself.
+- GitHub, Reddit, Discord, and Notion preserve Markdown formatting. Complex rich-text editors safely fall back to one-click copy when direct insertion could break formatting.
 
-You still send from the original website. The assistant does not automatically send an email or post a comment.
+## Context & controls
 
-<details class="guide-details">
-<summary>Improve an existing draft</summary>
+- **Inspect context first**: Review the draft and visible thread snippet under **Reference context** before generating. Optional learning-note memory is off by default and never read in private windows.
+- **Stop anytime**: Click Stop, close the panel, or leave the page to halt generation while keeping partial text; drafts remain in the current tab session.
+- **Per-site disable**: Hide or disable the inline button for a site from its menu, or manage disabled sites and custom shortcuts under **Settings → Translation & Interaction → Input & Writing → Writing assistant**.
 
-## Improve an existing draft
-
-Write in the reply box, then open the assistant. Adjust language, length, and tone while keeping your intent. Edit the reference text if you need to start over.
-
-If the original editor changes while you are writing, check the current draft before inserting to avoid overwriting new input.
-
-</details>
-
-<details class="guide-details">
-<summary>Adjust or hide the entry</summary>
-
-## Adjust or hide the entry
-
-The entry menu can close it for this session, disable it on the current site, or turn off the feature. Restore disabled sites under **Settings → Writing assistant**. Saved provider and style preferences remain available.
-
-</details>
-
-## Data
-
-Generating or revising sends the necessary reference text, draft, and instructions to your selected AI provider. Replies are inserted into Gmail as plain text. Check names, facts, and tone before sending.
-
-<details class="guide-details">
-<summary>Bilingual replies</summary>
-
-## Bilingual replies
-
-Choose the output language and a different reference language. Review the translated reference below the draft. **Insert reply** inserts the main text; its menu also offers **Insert bilingual reply**, with the main draft followed by its reference translation. Wait for a complete translation matching the current draft before using bilingual insertion.
-
-Replies keep Markdown formatting in GitHub and use plain text in Gmail. If the original draft contains complex formatting or the editor changed, copy the reply and paste it yourself.
-
-</details>
-
-<details class="guide-details">
-<summary>Reference text and stopping</summary>
-
-## Reference text and stopping
-
-**Reference content** shows the current draft and the visible discussion or email context for this editor. Check it before generating. Optional learning memory follows your saved setting and is not read in private windows.
-
-Stop generation, close the card, or leave the page to cancel the current request. Existing text remains available. Drafts and reference text stay within this page session; writing requests and any permitted memory are sent to your selected AI service.
-
-</details>
-
-## Related guides
-
-- [Input translation](/en/guide/input-translation)
-- [AI provider setup](/en/config/translation-engines)
-- [Privacy policy](/en/guide/privacy)
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/input-translation">Input field translation →</a>
+    <a href="/en/config/translation-engines">Providers &amp; models →</a>
+    <a href="/en/guide/privacy">Privacy policy →</a>
+  </div>
+</div>

@@ -6,6 +6,7 @@ const listeners = new Map<string, Set<StorageListener>>();
 const memoryFallback = new Map<string, unknown>();
 const observedValues = new Map<string, unknown>();
 const readOwners = new Map<string, object>();
+const gmChangeListeners = new Map<string, () => void>();
 let refreshListenersInstalled = false;
 type ConfigPreparationResult = {success: true} | {success: false; error: unknown};
 let settleConfigPreparation: ((result: ConfigPreparationResult) => void) | undefined;
@@ -44,16 +45,27 @@ function decodeStoredValue(value: unknown): unknown {
     }
 }
 
+/** 已提交的 GM 写入与外部变更不能被某个 UI 观察者的异常改判为失败。 */
+function notifyListeners(key: string, nextValue: unknown, previousValue: unknown): void {
+    listeners.get(key)?.forEach(listener => {
+        try {listener(nextValue, previousValue);}
+        catch {console.warn('[FluentRead userscript] 存储订阅回调执行失败');}
+    });
+}
+
 /**
  * GM 存储 API 在不同脚本管理器中可能同步或异步返回；这里统一归一为 Promise。
  * 内存回退仅服务于缺少 GM API 的测试或受限环境，不跨页面持久化。
  */
-export async function getStoredValue<T>(key: string): Promise<T | null> {
+export async function getStoredValue<T>(key: string, options?: {fallback: T}): Promise<T | null> {
+    const missingValue = options ? options.fallback : null;
     const getValue = getUserscriptFunction('GM_getValue', 'getValue');
     if (typeof getValue === 'function') {
-        return decodeStoredValue(await Promise.resolve(getValue(key, null))) as T | null;
+        const value = await Promise.resolve(getValue(key, undefined));
+        // 缺失键与已存 JSON null 不同；默认值也不能按旧存储字符串再次 JSON 解码。
+        return value === undefined ? missingValue : decodeStoredValue(value) as T | null;
     }
-    return (memoryFallback.get(key) ?? null) as T | null;
+    return memoryFallback.has(key) ? memoryFallback.get(key) as T : missingValue;
 }
 
 export async function setStoredValue<T>(key: string, value: T): Promise<void> {
@@ -68,7 +80,7 @@ export async function setStoredValue<T>(key: string, value: T): Promise<void> {
     }
     readOwners.set(key, {});
     observedValues.set(key, value);
-    listeners.get(key)?.forEach((listener) => listener(value, previousValue));
+    notifyListeners(key, value, previousValue);
 }
 
 export async function removeStoredValue(key: string): Promise<void> {
@@ -82,7 +94,7 @@ export async function removeStoredValue(key: string): Promise<void> {
     }
     readOwners.set(key, {});
     observedValues.set(key, null);
-    listeners.get(key)?.forEach((listener) => listener(null, previousValue));
+    notifyListeners(key, null, previousValue);
 }
 
 /** 统一枚举 GM 键；计数等跨页面派生状态只读取自己的命名空间。 */
@@ -103,9 +115,9 @@ function comparable(value: unknown): string {
     }
 }
 
-/** 旧式 GM API 没有可靠的变更监听，因此页面重新获得焦点或可见时主动对比已订阅键。 */
+/** 仅对未建立 GM_addValueChangeListener 的已订阅键执行焦点/可见性回退轮询。 */
 async function refreshWatchedValues(): Promise<void> {
-    await Promise.all([...listeners.keys()].map(async (key) => {
+    await Promise.all([...listeners.keys()].filter((key) => !gmChangeListeners.has(key)).map(async (key) => {
         const bucket = listeners.get(key);
         const owner = {};
         readOwners.set(key, owner);
@@ -114,7 +126,7 @@ async function refreshWatchedValues(): Promise<void> {
         if (readOwners.get(key) !== owner || listeners.get(key) !== bucket) return;
         if (comparable(previousValue) === comparable(nextValue)) return;
         observedValues.set(key, nextValue);
-        listeners.get(key)?.forEach((listener) => listener(nextValue, previousValue));
+        notifyListeners(key, nextValue, previousValue);
     }));
 }
 
@@ -130,6 +142,59 @@ function installRefreshListeners(): void {
     refreshListenersInstalled = true;
     window.addEventListener('focus', refreshOnFocus);
     document.addEventListener('visibilitychange', refreshOnVisible);
+}
+
+function removeRefreshListenersIfUnused(): void {
+    if (!refreshListenersInstalled || [...listeners.keys()].some((key) => !gmChangeListeners.has(key))) return;
+    window.removeEventListener('focus', refreshOnFocus);
+    document.removeEventListener('visibilitychange', refreshOnVisible);
+    refreshListenersInstalled = false;
+}
+
+function installGmValueChangeListener(key: string, bucket: Set<StorageListener>): void {
+    if (gmChangeListeners.has(key)) return;
+    const addListener = getUserscriptFunction('GM_addValueChangeListener', 'addValueChangeListener');
+    if (typeof addListener !== 'function') return;
+    const removeListener = getUserscriptFunction('GM_removeValueChangeListener', 'removeValueChangeListener');
+    let active = true;
+    let listenerId: unknown;
+    let hasListenerId = false;
+    const detach = () => {
+        active = false;
+        if (hasListenerId && typeof removeListener === 'function') {
+            try {
+                void Promise.resolve(removeListener(listenerId)).catch(() => undefined);
+            } catch {
+                // 管理器释放旧监听失败不应阻断其他订阅清理。
+            }
+        }
+    };
+    try {
+        const registration = addListener(key, (_changedKey: string, _oldValue: unknown, rawNewValue: unknown, remote: boolean) => {
+            if (!active || remote === false || listeners.get(key) !== bucket) return;
+            const nextValue = rawNewValue === undefined ? null : decodeStoredValue(rawNewValue);
+            const previousValue = observedValues.get(key);
+            readOwners.set(key, {});
+            if (comparable(previousValue) === comparable(nextValue)) return;
+            observedValues.set(key, nextValue);
+            notifyListeners(key, nextValue, previousValue);
+        });
+        gmChangeListeners.set(key, detach);
+        if (registration && typeof (registration as PromiseLike<unknown>).then === 'function') {
+            void Promise.resolve(registration).then((resolvedId) => {
+                listenerId = resolvedId;
+                hasListenerId = resolvedId !== undefined;
+                if (!active && hasListenerId && typeof removeListener === 'function') {
+                    void Promise.resolve(removeListener(listenerId)).catch(() => undefined);
+                }
+            }).catch(() => undefined);
+        } else {
+            listenerId = registration;
+            hasListenerId = registration !== undefined;
+        }
+    } catch {
+        // 部分脚本管理器声明了监听 API 但运行期不支持；仍可依靠焦点刷新同步。
+    }
 }
 
 export const storage = {
@@ -150,7 +215,8 @@ export const storage = {
         const bucket = listeners.get(key) || new Set<StorageListener>();
         bucket.add(callback as StorageListener);
         listeners.set(key, bucket);
-        installRefreshListeners();
+        installGmValueChangeListener(key, bucket);
+        if (!gmChangeListeners.has(key)) installRefreshListeners();
         if (!observedValues.has(key)) {
             const owner = {};
             readOwners.set(key, owner);
@@ -167,11 +233,10 @@ export const storage = {
             if (bucket.size === 0 && listeners.get(key) === bucket) {
                 listeners.delete(key);
                 readOwners.delete(key);
-                if (listeners.size === 0 && refreshListenersInstalled) {
-                    window.removeEventListener('focus', refreshOnFocus);
-                    document.removeEventListener('visibilitychange', refreshOnVisible);
-                    refreshListenersInstalled = false;
-                }
+                observedValues.delete(key);
+                gmChangeListeners.get(key)?.();
+                gmChangeListeners.delete(key);
+                removeRefreshListenersIfUnused();
             }
         };
     },

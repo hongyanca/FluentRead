@@ -1,5 +1,6 @@
 /**
  * @file src/providers/translation/tongyi.ts
+ * 字幕参考：将后台规范化的相邻 cue 标记交给共用提示模板，供应商协议与返回结构保持原契约。
  *
  * 文件职责：适配阿里云通义千问 OpenAI 兼容接口，并根据模型选择常规或 token-plan 计费端点。
  * 主要内容：从配置快照解析服务、模型、proxy 和 token，使用 tongyiMsgTemplate 生成 payload，通过 runtimeFetch 请求，旁路上报 OpenAI-compatible 用量并读取 choices 译文。 可核对的公开符号包括 default:tongyi。
@@ -9,26 +10,20 @@
 import {currentModelIds, resolveConfiguredModel, services} from "@/src/core/config/catalog";
 import {method, tongyiTokenPlanUrl, urls} from "@/src/core/config/constants";
 import {tongyiMsgTemplate} from '@/src/services/translation/templates';
-import {config} from "@/src/services/config/store";
 import {appendOptionalBearer} from './auth';
-import {createHttpStatusError, createImageInputHttpError, readJsonResponse} from '@/src/platform/http/errors';
 import {abortErrorFromSignal, runtimeFetch} from '@/src/platform/http/runtime';
-import {
-    getTranslationProviderConfig,
-    reportTranslationModelUsage,
-    reportTranslationModelUsageFailure,
-    getTranslationImageInput,
-    type TranslationProviderRequest,
-} from '@/src/services/translation/requestSnapshot';
+import {requireTranslationProviderConfig} from '@/src/services/translation/requestSnapshot';
+import {TRANSLATION_COMPACT_BATCH, type TranslationProviderRequest} from '@/src/services/translation/types';
+import {buildAiTemplateInput, createCompactBatchTruncatedError, executeAiJsonRequest} from './aiHttp';
 import {normalizeOpenAICompatibleUsage} from './usage';
 
 // 文档：https://help.aliyun.com/zh/dashscope/developer-reference/tongyi-thousand-questions-metering-and-billing
 async function tongyi(message: TranslationProviderRequest<string>) {
-    const current = getTranslationProviderConfig(message, config);
+    const current = requireTranslationProviderConfig(message);
     const service = message.serviceOverride || services.tongyi;
     if (message.abortSignal?.aborted) throw abortErrorFromSignal(message.abortSignal);
     // 构建请求头
-    let headers = new Headers();
+    const headers = new Headers();
     headers.append('Content-Type', 'application/json');
     appendOptionalBearer(headers, current.token[service]);
 
@@ -38,50 +33,38 @@ async function tongyi(message: TranslationProviderRequest<string>) {
     const officialUrl = configuredModel === currentModelIds.tongyiTokenPlan
         ? tongyiTokenPlanUrl
         : urls[services.tongyi];
-    const url: string = current.proxy[service] || officialUrl;
+    const url: string = current.proxy[service]?.trim() || officialUrl;
 
-    const body = tongyiMsgTemplate(message.origin, message.pageContext, message.summaryPrompt, message.summarySystemPrompt, service, message.targetLanguage, message.modelOverride, current, message.thinkingOverride, message.sourceLanguage, getTranslationImageInput(message));
-    const startedAt = Date.now();
-    let attemptReported = false;
-    try {
-        const resp = await runtimeFetch(url, {
+    const body = tongyiMsgTemplate({
+        ...buildAiTemplateInput(message, message.origin, service, current),
+        sourceLanguage: message.sourceLanguage,
+    });
+
+    return executeAiJsonRequest({
+        message,
+        current,
+        configuredModel,
+        httpErrorLabel: '翻译失败',
+        invalidJsonMessage: '通义千问返回的不是有效 JSON',
+        fetch: (abortSignal) => runtimeFetch(url, {
             method: method.POST,
-            headers: headers,
+            headers,
             body,
-            signal: message.abortSignal,
-        });
-        if (!resp.ok) {
-            reportTranslationModelUsageFailure(message, undefined, startedAt, configuredModel, resp.status);
-            attemptReported = true;
-            throw getTranslationImageInput(message) ? await createImageInputHttpError(resp, '翻译失败') : createHttpStatusError(resp, '翻译失败');
-        }
-        const result = await readJsonResponse<any>(resp, '通义千问返回的不是有效 JSON');
-        if (message.abortSignal?.aborted) throw abortErrorFromSignal(message.abortSignal);
-        const actualModel = typeof result?.model === 'string' && result.model.trim()
-            ? result.model
-            : configuredModel;
-        const translatedText = result?.choices?.[0]?.message?.content;
-        if (typeof translatedText !== 'string' || !translatedText.trim()) {
-            throw new Error('通义千问返回数据格式异常：缺少文本内容');
-        }
-        reportTranslationModelUsage(message, {
-            ...normalizeOpenAICompatibleUsage(result?.usage, actualModel),
-            startedAt,
-            durationMs: Math.max(0, Date.now() - startedAt),
-            outcome: 'success',
-            statusCode: resp.status,
-        });
-        attemptReported = true;
-        return translatedText;
-    } catch (error) {
-        if (!attemptReported) {
-            reportTranslationModelUsageFailure(message, error, startedAt, configuredModel);
-        }
-        throw error;
-    }
+            signal: abortSignal,
+        }),
+        resolveUsage: (result, actualModel) => normalizeOpenAICompatibleUsage(result?.usage, actualModel),
+        parseResult: (result, status) => {
+            const choice = result?.choices?.[0];
+            if (current[TRANSLATION_COMPACT_BATCH] === true && choice?.finish_reason === 'length') {
+                throw createCompactBatchTruncatedError(status);
+            }
+            const translatedText = choice?.message?.content;
+            if (typeof translatedText !== 'string' || !translatedText.trim()) {
+                throw new Error('通义千问返回数据格式异常：缺少文本内容');
+            }
+            return translatedText;
+        },
+    });
 }
 
 export default tongyi;
-
-
-//

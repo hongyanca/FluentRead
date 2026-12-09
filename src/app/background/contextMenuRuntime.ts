@@ -1,19 +1,21 @@
 /**
  * @file src/app/background/contextMenuRuntime.ts
  * 文件职责：管理后台右键菜单的安装、状态同步和点击路由，让菜单结构随设置重建，让标题随当前标签页的翻译与网站状态更新。
- * 主要内容：等待配置就绪后按菜单结构创建条目，串行执行原生菜单写入与重建，以配置、结构及活动页查询归属屏蔽迟到回复，冷启动点击等待菜单就绪后交给动作模块执行。
+ * 主要内容：等待配置就绪后创建菜单并记录已落地属性，按顺序执行原生写入与重建；Safari 省略不支持的 visible 创建字段并隔离单项创建失败以保留其余菜单。轻量动作直接发往目标 frame，全文和网站开关按文档排队，旧文档回复及失败提示均受归属检查。一键翻译模式在工具栏右键菜单提供快捷面板。
  * 模块边界：这里只编排 browser.contextMenus、tabs 与 app 层状态，不推导菜单结构、不渲染文案、不执行翻译；结构归 core/context-menu，文案归 core/context-menu/presentation，动作归 contextMenuActions。
  */
 import {buildContextMenuPlan, resolveContextMenuPresentation, type ContextMenuPlanItem} from '@/src/core/context-menu/domain';
 import {configReady, subscribeConfig} from '@/src/services/config/store';
-import {runContextMenuAction, type ContextMenuClickInfo, type ContextMenuClickTab} from './contextMenuActions';
+import {handleNativePdfSelectionMenuClick, type ContextMenuClickInfo, type ContextMenuClickTab} from './contextMenuActions';
 import {readContextMenuSettings, type ContextMenuSettingsSnapshot} from './contextMenuPreferences';
 import {renderContextMenuTitle} from '@/src/core/context-menu/presentation';
 import {isBrowserTabId, type TabTranslationState, TabTranslationStateStore} from './tabTranslationState';
 import {createTabTranslationStateReader} from './tabTranslationQuery';
 import {ensureUiLanguageBundle} from '@/src/platform/i18n/uiLanguageBundles';
 import {browserCapabilities} from '@/src/platform/browser/capabilities';
-import {createContextMenuUpdater} from './contextMenuUpdates';
+import {createContextMenuStateCapture, createContextMenuUpdater, type ContextMenuNativePresentation} from './contextMenuUpdates';
+import {createContextMenuClickHandler} from './contextMenuClicks';
+import {createToolbarQuickPanelMenu, handleToolbarQuickPanelClick} from './toolbarActionRuntime';
 
 const NEUTRAL_STATE: TabTranslationState = {isTranslated: false, isSiteDisabled: false};
 
@@ -41,6 +43,7 @@ export function installBackgroundContextMenus(
     let plan: readonly ContextMenuPlanItem[] = [];
     let syncQueue: Promise<void> = Promise.resolve(), initialized: Promise<void> = Promise.resolve();
     let mutationQueue: Promise<void> = Promise.resolve();
+    const appliedPresentations = new Map<string, ContextMenuNativePresentation>();
     const readTabTranslationState = createTabTranslationStateReader(tabTranslationStates);
 
     // 已发出的原生写入无法取消；让后续更新和结构重建排在它之后，保证最新结果最后落地。
@@ -48,79 +51,57 @@ export function installBackgroundContextMenus(
         mutationQueue = mutationQueue.catch(() => undefined).then(work);
         return mutationQueue;
     };
+    const isSafari = browserCapabilities.browser === 'safari';
     const update = createContextMenuUpdater({
-        isSupported, getSettings: () => settings, getPlan: () => plan, mutate, readTabTranslationState,
+        isSupported, supportsVisible: !isSafari, getSettings: () => settings, getPlan: () => plan, mutate, readTabTranslationState, appliedPresentations,
+        captureState: createContextMenuStateCapture(tabTranslationStates),
     });
-
+    const refreshActiveTab = (requested?: ContextMenuSettingsSnapshot): void => {
+        void browser.tabs.query({active: true, lastFocusedWindow: true}).then(async (tabs: ContextMenuClickTab[]) => {
+            if (requested && requested !== settings) return;
+            const active = tabs.find(tab => isBrowserTabId(tab.id));
+            if (active?.id !== undefined) await update(active.id);
+        }).catch((error: unknown) => console.error('Error querying context menu active tab:', error));
+    };
     const createItems = async (snapshot: ContextMenuSettingsSnapshot): Promise<ContextMenuPlanItem[]> => {
-        const items = snapshot.enabled ? [...buildContextMenuPlan(snapshot.toggles)] : [];
+        if (snapshot.toolbarQuickPanel) await createToolbarQuickPanelMenu(snapshot.titleContext.language);
+        const items = snapshot.enabled ? [...buildContextMenuPlan(snapshot.toggles)] : [], created: ContextMenuPlanItem[] = [];
         const initial = resolveContextMenuPresentation(items, NEUTRAL_STATE, snapshot.display);
         for (const [index, item] of items.entries()) {
             if (snapshot !== settings) break;
-            await menus.create({
-                id: item.menuItemId,
-                title: renderContextMenuTitle(initial[index], snapshot.titleContext),
-                visible: initial[index].visible,
-                contexts: [...item.contexts],
-            });
+            const properties = {title: renderContextMenuTitle(initial[index], snapshot.titleContext), visible: initial[index].visible};
+            const descriptor = {id: item.menuItemId, ...(item.parentId ? {parentId: item.parentId} : {}), title: properties.title, ...(isSafari ? {} : {visible: properties.visible}), contexts: [...item.contexts]};
+            if (isSafari) {
+                try { await menus.create(descriptor); } catch (error) { console.warn('[FluentRead] Safari 右键菜单项创建失败，已跳过:', item.menuItemId, error); continue; }
+            } else await menus.create(descriptor);
+            appliedPresentations.set(item.menuItemId, properties);
+            created.push(item);
         }
-        return items;
+        return created;
     };
 
     const sync = (): Promise<void> => {
         const requested = settings;
-        syncQueue = syncQueue
-            .then(async () => {
+        syncQueue = syncQueue.then(async () => {
+            if (requested !== settings) return;
+            await ensureUiLanguageBundle(requested.titleContext.language);
+            if (requested !== settings) return;
+            await mutate(async () => {
                 if (requested !== settings) return;
-                // 菜单标题是一次性写入的原生文案；先取得界面语言资源，避免非中文用户看到中文回退。
-                await ensureUiLanguageBundle(requested.titleContext.language);
-                if (requested !== settings) return;
-                await mutate(async () => {
-                    if (requested !== settings) return;
-                    plan = [];
-                    await menus.removeAll();
-                    const items = await createItems(requested);
-                    // 重建期间设置又变了：撤掉本轮已创建项，让后一次同步重新生成。
-                    if (requested !== settings) {
-                        await menus.removeAll();
-                        return;
-                    }
-                    plan = items;
-                });
-                if (requested !== settings) return;
-                const active = (await browser.tabs.query({active: true, lastFocusedWindow: true}) as ContextMenuClickTab[])
-                    .find((tab) => typeof tab.id === 'number');
-                if (active?.id !== undefined) await update(active.id);
-            })
-            .catch((error) => {
-                // 结构写入前已清空 plan；活动页查询失败则保留已创建的有效路由。
-                console.error('Error syncing context menu:', error);
+                plan = []; appliedPresentations.clear();
+                await menus.removeAll();
+                const items = await createItems(requested);
+                if (requested !== settings) { appliedPresentations.clear(); await menus.removeAll(); return; }
+                plan = items;
             });
+            if (requested !== settings) return;
+            refreshActiveTab(requested);
+        }).catch((error) => { console.error('Error syncing context menu:', error); });
         return syncQueue;
     };
 
-    const handleClick = async (info: ContextMenuClickInfo, tab: ContextMenuClickTab): Promise<void> => {
-        if (!isBrowserTabId(tab.id)) return;
-        const currentDocument = tabTranslationStates.captureDocument(tab.id);
-        try {
-            // 原生菜单在 MV3 worker 休眠后仍存在，唤醒它的首个点击不能被空 plan 丢弃。
-            await initialized; await syncQueue;
-            const snapshot = settings, items = plan;
-            const item = items.find((entry) => entry.menuItemId === info.menuItemId);
-            if (!item || !currentDocument()) return;
-            const state = await readTabTranslationState(tab.id, true);
-            if (!currentDocument() || snapshot !== settings || items !== plan) return;
-            const [presentation] = resolveContextMenuPresentation([item], state, snapshot.display);
-            if (!presentation.visible) return;
-            const result = await runContextMenuAction(presentation.action, tab.id, info, tab, state.isTranslated);
-            if (!currentDocument() || !result.handled) return;
-            if (typeof result.isSiteDisabled === 'boolean') tabTranslationStates.setSiteDisabled(tab.id, result.isSiteDisabled);
-            if (typeof result.isTranslated === 'boolean') tabTranslationStates.setTranslated(tab.id, result.isTranslated);
-            await update(tab.id, tabTranslationStates.get(tab.id));
-        } catch (error) {
-            console.error('Failed to send message to content script:', error);
-        }
-    };
+    const clicks = createContextMenuClickHandler({ready: async () => {await initialized; await syncQueue;},
+        getSettings: () => settings, getPlan: () => plan, tabTranslationStates, readTabTranslationState, update});
 
     if (!isSupported) {
         console.log('不支持右键菜单');
@@ -130,19 +111,26 @@ export function installBackgroundContextMenus(
             const initialSync = sync();
             subscribeConfig(() => {
                 const next = readContextMenuSettings();
-                if (next.signature === settings.signature) return;
-                settings = next;
-                void sync();
+                if (next.signature !== settings.signature) { settings = next; void sync(); return; }
+                if (next.disabledDomainsSignature !== settings.disabledDomainsSignature) { settings = next; refreshActiveTab(next); }
             });
             return initialSync;
         }).catch(error => console.error('Error initializing context menu:', error));
 
-        browser.contextMenus.onClicked.addListener((info: any, tab: any) => void handleClick(info as ContextMenuClickInfo, (tab ?? {}) as ContextMenuClickTab));
+        browser.contextMenus.onClicked.addListener((info: any, tab: any) => {
+            if (handleToolbarQuickPanelClick(info.menuItemId, tab)) return;
+            if (handleNativePdfSelectionMenuClick(info as ContextMenuClickInfo, (tab ?? {}) as ContextMenuClickTab)) return;
+            void clicks.handleClick(info as ContextMenuClickInfo, (tab ?? {}) as ContextMenuClickTab);
+        });
     }
 
     browser.tabs.onActivated.addListener((activeInfo: any) => { if (isSupported) void update(activeInfo.tabId); });
-    browser.tabs.onUpdated.addListener((tabId: any, changeInfo: any) => { if (changeInfo.status !== 'loading') return; tabTranslationStates.reset(tabId); if (isSupported) void update(tabId); });
-    browser.tabs.onRemoved.addListener((tabId: any) => tabTranslationStates.delete(tabId));
+    browser.tabs.onUpdated.addListener((tabId: any, changeInfo: any) => {
+        if (changeInfo.status === 'loading') { clicks.reset(tabId); tabTranslationStates.reset(tabId); if (isSupported) void update(tabId); return; }
+        if (isSupported && (changeInfo.status === 'complete' || typeof changeInfo.url === 'string')) void update(tabId);
+    });
+    browser.tabs.onRemoved.addListener((tabId: any) => {clicks.reset(tabId); tabTranslationStates.delete(tabId);});
+    browser.windows?.onFocusChanged?.addListener((windowId: number) => { if (isSupported && windowId >= 0) refreshActiveTab(); });
 
     return {isSupported, update};
 }

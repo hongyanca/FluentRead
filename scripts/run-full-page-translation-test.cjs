@@ -8,6 +8,7 @@
 // 它不会连接用户正在使用的浏览器 profile，也不会通过 JS 合成键盘事件。
 
 const {guardBrowserClose} = require('./testing/owned-browser-close.cjs');
+const {encodeControlledTranslation} = require('./site-translation/controlled-provider.cjs');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -95,7 +96,7 @@ function createFixtureRequestHandler(html) {
 function buildFixtureMicrosoftResponseBody(payload) {
   const texts = Array.isArray(payload) ? payload.map((value) => String(value)) : [];
   return JSON.stringify(texts.map((text) => ({
-    translations: [{text: `测试译文：${text}`}],
+    translations: [{text: encodeControlledTranslation(text, 'microsoft-escaped-text')}],
   })));
 }
 
@@ -1276,9 +1277,19 @@ function quadBounds(quad) {
   };
 }
 
+const staleFloatingCdpNode = Symbol('stale-floating-cdp-node');
+
 async function computedStyleValues(session, node, names) {
   if (!node) return {};
-  const { computedStyle } = await session.send('CSS.getComputedStyleForNode', { nodeId: node.nodeId });
+  let computedStyle;
+  try {
+    ({ computedStyle } = await session.send('CSS.getComputedStyleForNode', { nodeId: node.nodeId }));
+  } catch (error) {
+    // Vue can remove the check between the document snapshot and style reads.
+    // Keep other parallel CSS failures fatal instead of returning partial styles.
+    if (!/^(?:cdpSession\.send: )?Protocol error \(CSS\.getComputedStyleForNode\): Could not find node with given id$/u.test(error?.message || '')) throw error;
+    return {[staleFloatingCdpNode]: error};
+  }
   return Object.fromEntries(computedStyle
     .filter((entry) => names.includes(entry.name))
     .map((entry) => [entry.name, entry.value]));
@@ -1294,7 +1305,7 @@ async function nodeBounds(session, node) {
   }
 }
 
-async function readFloatingUiState(page) {
+async function readFloatingUiState(page, allowPending = false) {
   const session = await page.context().newCDPSession(page);
   try {
     await session.send('DOM.enable');
@@ -1320,6 +1331,11 @@ async function readFloatingUiState(page) {
       nodeBounds(session, translateTool),
       nodeBounds(session, toolCheck),
     ]);
+    const staleStyle = [mainStyle, toolStyle, checkStyle].find(style => style[staleFloatingCdpNode]);
+    if (staleStyle) {
+      if (allowPending) return null; // Discard the whole sample; the existing waiter refreshes it.
+      throw staleStyle[staleFloatingCdpNode]; // Direct assertions remain strict.
+    }
     const viewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
     const checkVisible = Boolean(toolCheck && Number(toolStyle.opacity) > 0 &&
       toolStyle.visibility === 'visible' && toolStyle.display !== 'none' &&
@@ -1369,8 +1385,8 @@ async function waitForFloatingUiState(page, predicate, timeout, description) {
   const deadline = Date.now() + timeout;
   let state;
   while (Date.now() < deadline) {
-    state = await readFloatingUiState(page);
-    if (predicate(state)) return state;
+    state = await readFloatingUiState(page, true);
+    if (state && predicate(state)) return state;
     await page.waitForTimeout(50);
   }
   throw new Error(`${description}：${JSON.stringify(state)}`);
@@ -2414,6 +2430,8 @@ async function main() {
       clamp.appendChild(paragraph);
       container.appendChild(clamp);
     });
+    // 进度面板专项使用可见区域调度；先让新增候选进入视口，再验证动态 DOM 翻译。
+    await page.locator('#dynamic-paragraph').scrollIntoViewIfNeeded();
     await waitFor(page, () => document.querySelector('#dynamic-paragraph .fluent-read-bilingual-content'), args.timeout);
 
     // React/Vue 页面可能在译文已插入后重建原文节点。确认全文观察器不会把

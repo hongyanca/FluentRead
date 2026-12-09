@@ -2,14 +2,19 @@
  * @file src/core/translation/serialization.ts
  *
  * 文件职责：把候选 DOM 安全序列化为可翻译文本槽，并在异步请求后依据源快照恢复到仍然匹配的真实节点。
- * 主要内容：定义 TranslationTextSlot、TranslationSourceSnapshot 与样式覆盖规则，重导出独立的纯文本槽协议，负责活节点收集（排除候选内的独立 tooltip）、译文写入克隆、可无损拍平骨架的整段原文重建与整块译文纯文本降级、隐藏/编辑/宿主 metadata 省略、可见公式骨架保全、译文产物过滤，以及支持同批样式/几何读数复用，识别 line-clamp 与溢出截断并提供临时解除截断的样式覆盖规则。 可核对的公开符号包括 TranslationTextSlot、TranslationSourceSnapshot、SerializedTranslationSlots、TranslationStyleOverride、translationTruncationStyleOverrides、serializeTranslationSlots、parseTranslationSlots、createTranslationSourceSnapshot、buildWholeBlockTranslationSource。
+ * 主要内容：定义 TranslationTextSlot、TranslationSourceSnapshot 与样式覆盖规则，重导出独立的纯文本槽协议，负责活节点收集（排除候选内的独立 tooltip）、译文写入克隆、可无损拍平骨架的整段原文重建、整块译文纯文本降级与仅译文模式下的中性锚槽分配、隐藏/编辑/宿主 metadata 省略、链接实际颜色与可见公式骨架保全、译文产物过滤，以及支持同批样式/几何读数复用，识别 line-clamp 与溢出截断并提供临时解除截断的样式覆盖规则。 可核对的公开符号包括 TranslationTextSlot、TranslationSourceSnapshot、SerializedTranslationSlots、TranslationStyleOverride、translationTruncationStyleOverrides、serializeTranslationSlots、parseTranslationSlots、createTranslationSourceSnapshot、buildWholeBlockTranslationSource、buildSingleTranslationSlots。
  * 模块边界：本文件属于可独立测试的 core 候选领域；可以读取传入 DOM 以计算结果，但不访问配置存储、不调用 provider、不注册页面监听器，也不负责译文渲染或 feature 生命周期。
  */
 
 import {createTranslationTextProtectionCache, isIdentifierLikeText, isTranslationTextNodeProtected, normalizeTranslationText} from './text';
+import {unwrapWrappedParagraphs} from './wrappedParagraphs';
 import type {TranslationTextProtectionCache} from './text';
 import type {TranslationLayoutMeasurements, TranslationLayoutStyle} from './layoutMeasurements';
 import {
+    createSynchronousDomReadCache,
+    getActiveDomReadCache,
+    getCachedComputedStyle,
+    getElementTagName,
     hasContentEditableMarker,
     isForeignTranslationBoundary,
     isHardPruneTag,
@@ -17,19 +22,44 @@ import {
     isIconFontElement,
     isTextInNestedTranslationTooltip,
     isTranslationTooltip,
+    withSynchronousDomReadCache,
 } from './dom';
 import type {TranslationTextProtectionOptions} from './dom';
+import {cloneTranslationElementInert} from './inertClone';
 
-const translationArtifactSelector = [
-    '.fluent-read-bilingual-content',
-    '.fluent-read-loading',
-    '.fluent-read-retry-wrapper',
-    '[data-fr-translation-owned="true"]',
-].join(',');
+const translationArtifactClasses = [
+    'fluent-read-bilingual-content',
+    'fluent-read-loading',
+    'fluent-read-retry-wrapper',
+] as const;
 
 // 与 renderer 的本地公式白名单保持一致；内部 aria-hidden 常指可视排版副本，
 // 交给公式净化器去掉辅助 MathML/TeX，不能按普通隐藏正文逐节点丢弃。
-const sourceFormulaSelector = 'math, mjx-container, .MathJax, .MathJax_Display, .MathJax_SVG, .MathJax_CHTML, .katex, .mwe-math-element, .ltx_Math';
+const sourceFormulaClasses = [
+    'MathJax', 'MathJax_Display', 'MathJax_SVG', 'MathJax_CHTML',
+    'katex', 'mwe-math-element', 'ltx_Math',
+] as const;
+
+function isTranslationArtifactElement(element: Element): boolean {
+    if (element.getAttribute('data-fr-translation-owned') === 'true') return true;
+    const classList = element.classList;
+    if (classList.length === 0) return false;
+    for (const className of translationArtifactClasses) {
+        if (classList.contains(className)) return true;
+    }
+    return false;
+}
+
+function isSourceFormulaElement(element: Element): boolean {
+    const tag = getElementTagName(element);
+    if (tag === 'math' || tag === 'mjx-container') return true;
+    const classList = element.classList;
+    if (classList.length === 0) return false;
+    for (const className of sourceFormulaClasses) {
+        if (classList.contains(className)) return true;
+    }
+    return false;
+}
 
 export interface TranslationTextSlot {
     node: Text;
@@ -136,6 +166,29 @@ export function hasTranslationHeightOverflow(element: HTMLElement, branch: HTMLE
 
 type TranslationTextSlotParts = Omit<TranslationTextSlot, 'node'>;
 
+function isUnicodeWhitespaceCode(code: number): boolean {
+    if (code <= 0x20) return code === 0x20 || (code >= 0x09 && code <= 0x0D);
+    if (code < 0xA0) return false;
+    return code === 0xA0 || code === 0xFEFF || code === 0x3000 || code === 0x1680
+        || (code >= 0x2000 && code <= 0x200A)
+        || code === 0x2028 || code === 0x2029 || code === 0x202F || code === 0x205F;
+}
+
+/** 零正则按 Unicode 空白拆分前后缀与正文，避免每文本节点执行回溯捕获正则。 */
+function splitSlotWhitespace(value: string): TranslationTextSlotParts | null {
+    const length = value.length;
+    let start = 0;
+    while (start < length && isUnicodeWhitespaceCode(value.charCodeAt(start))) start += 1;
+    if (start === length) return null;
+    let end = length;
+    while (end > start && isUnicodeWhitespaceCode(value.charCodeAt(end - 1))) end -= 1;
+    return {
+        prefix: start === 0 ? '' : value.slice(0, start),
+        source: start === 0 && end === length ? value : value.slice(start, end),
+        suffix: end === length ? '' : value.slice(end),
+    };
+}
+
 function translationTextSlotParts(
     node: Text,
     shouldStayOriginal: ((element: Element) => boolean) | undefined,
@@ -143,9 +196,8 @@ function translationTextSlotParts(
     protectionOptions: TranslationTextProtectionOptions | undefined,
     protectionCache: TranslationTextProtectionCache,
 ): TranslationTextSlotParts | null {
-    const value = node.nodeValue ?? '';
-    const match = value.match(/^(\s*)([\s\S]*?\S)(\s*)$/u);
-    if (!match || isTranslationTextNodeProtected(
+    const parts = splitSlotWhitespace(node.nodeValue ?? '');
+    if (!parts || isTranslationTextNodeProtected(
         node,
         shouldStayOriginal,
         ignoredExtensionElement,
@@ -154,8 +206,8 @@ function translationTextSlotParts(
     )) return null;
     // 纯网址、域名及其他链接标识符只作为可见骨架保留。把它们逐槽发送给
     // 翻译服务既浪费请求，也会把正常的原样返回误判成翻译失败。
-    if (isIdentifierLikeText(match[2]) && node.parentElement?.closest('a[href]')) return null;
-    return {prefix: match[1], source: match[2], suffix: match[3]};
+    if (isIdentifierLikeText(parts.source) && node.parentElement?.closest('a[href]')) return null;
+    return parts;
 }
 
 function collectSlots(
@@ -165,6 +217,10 @@ function collectSlots(
     protectionOptions?: TranslationTextProtectionOptions,
     protectionCache = createTranslationTextProtectionCache(),
 ): TranslationTextSlot[] {
+    if (!getActiveDomReadCache()) {
+        return withSynchronousDomReadCache(createSynchronousDomReadCache(), () =>
+            collectSlots(root, shouldStayOriginal, ignoredExtensionElement, protectionOptions, protectionCache));
+    }
     const slots: TranslationTextSlot[] = [];
     const document = root.ownerDocument;
     if (!document?.createTreeWalker) return slots;
@@ -229,52 +285,61 @@ export function createTranslationSourceSnapshot(
     protectionOptions?: TranslationTextProtectionOptions,
     shouldOmitFromTranslation?: (element: Element) => boolean,
 ): TranslationSourceSnapshot {
-    const clone = node.cloneNode(true) as HTMLElement;
-    // 外部译文属于展示产物，不是需要保留的 code/notranslate 原文。连同其已接管
-    // 的最小来源单元一起省略，防止 sanitizer 去掉标记后再次展示一份旧译文。
-    if (isForeignTranslationBoundary(node)) {
-        clone.replaceChildren();
-        return {clone, slots: []};
-    }
-    // 每个槽都依据实时 composed tree 判断。脱离文档的克隆已失去站点选择器、继承
-    // contenteditable 和 CSS 可见性规则所需的外部祖先，只能作为映射后的输出骨架。
-    const slots = collectSnapshotSlots(
-        node,
-        clone,
-        shouldStayOriginal,
-        ignoredExtensionElement,
-        protectionOptions,
-    );
-    // 先完成文本槽映射，再依据实时状态裁剪展示副本。仅从 provider 槽排除还不够：
-    // sanitizer 会去掉宿主 class/hidden/style，并展开 textarea 等非内联标签，
-    // 原本隐藏的辅助文字和编辑内容因此会意外出现在双语译文中。
-    const liveElements = node.querySelectorAll('*');
-    const clonedElements = clone.querySelectorAll('*');
-    const omittedElements = new WeakSet<Element>();
-    const formulaElements = new WeakSet<Element>();
-    liveElements.forEach((element, index) => {
-        const parent = element.parentElement;
-        if (parent && omittedElements.has(parent)) {
-            omittedElements.add(element);
-            return;
+    return withSynchronousDomReadCache(getActiveDomReadCache() ?? createSynchronousDomReadCache(), () => {
+        const clone = cloneTranslationElementInert(node);
+        // 外部译文属于展示产物，不是需要保留的 code/notranslate 原文。连同其已接管
+        // 的最小来源单元一起省略，防止 sanitizer 去掉标记后再次展示一份旧译文。
+        if (isForeignTranslationBoundary(node)) {
+            clone.replaceChildren();
+            return {clone, slots: []};
         }
-        if (parent && formulaElements.has(parent)) {
-            formulaElements.add(element);
-            return;
+        // 每个槽都依据实时 composed tree 判断。脱离文档的克隆已失去站点选择器、继承
+        // contenteditable 和 CSS 可见性规则所需的外部祖先，只能作为映射后的输出骨架。
+        const slots = collectSnapshotSlots(
+            node,
+            clone,
+            shouldStayOriginal,
+            ignoredExtensionElement,
+            protectionOptions,
+        );
+        // 先完成文本槽映射，再依据实时状态裁剪展示副本。仅从 provider 槽排除还不够：
+        // sanitizer 会去掉宿主 class/hidden/style，并展开 textarea 等非内联标签，
+        // 原本隐藏的辅助文字和编辑内容因此会意外出现在双语译文中。
+        // 同步并行深度优先遍历 live/clone 子树，直接跳过已移除和公式子树，避免全子树 querySelectorAll('*')。
+        const stack: Array<{live: Element | null; cloned: Element | null}> = [
+            {live: node.firstElementChild, cloned: clone.firstElementChild},
+        ];
+        while (stack.length > 0) {
+            const frame = stack[stack.length - 1]!;
+            const element = frame.live;
+            const clonedElement = frame.cloned;
+            if (!element || !clonedElement) {
+                stack.pop();
+                continue;
+            }
+            frame.live = element.nextElementSibling;
+            frame.cloned = clonedElement.nextElementSibling;
+            const formula = isSourceFormulaElement(element);
+            if (isTranslationArtifactElement(element) || isTranslationTooltip(element) ||
+                isForeignTranslationBoundary(element) || isHiddenTranslationElement(element) ||
+                hasContentEditableMarker(element) || isIconFontElement(element) ||
+                shouldOmitFromTranslation?.(element) || (!formula && isHardPruneTag(element))) {
+                clonedElement.remove();
+                continue;
+            }
+            if (formula) continue;
+            if (element.localName === 'a') {
+                // 克隆脱离页面后会失去 class、祖先选择器与继承的颜色；在本地骨架上
+                // 固化原链接的实际颜色，renderer 只放行这一项，不复制宿主的整段样式。
+                const color = getCachedComputedStyle(element)?.color;
+                if (color) (clonedElement as HTMLElement).style.color = color;
+            }
+            if (element.firstElementChild) {
+                stack.push({live: element.firstElementChild, cloned: clonedElement.firstElementChild});
+            }
         }
-        const formula = element.matches(sourceFormulaSelector);
-        if (isTranslationTooltip(element) || isForeignTranslationBoundary(element) ||
-            isHiddenTranslationElement(element) || hasContentEditableMarker(element) ||
-            isIconFontElement(element) || shouldOmitFromTranslation?.(element) ||
-            (!formula && isHardPruneTag(element))) {
-            clonedElements[index]!.remove();
-            omittedElements.add(element);
-        } else if (formula) {
-            formulaElements.add(element);
-        }
+        return {clone, slots};
     });
-    clone.querySelectorAll(translationArtifactSelector).forEach((child) => child.remove());
-    return {clone, slots};
 }
 
 /** 传入缓存只可在判定参数相同的同步只读阶段复用；写 DOM 后必须换新。 */
@@ -310,6 +375,8 @@ const wholeBlockFootnoteMarker = /^\[[^[\]]{1,24}\]$/u;
 export interface WholeBlockTranslationSourceOptions {
     /** 宿主以 pre、pre-wrap 等方式保留源码换行时，文本里的换行本身就是可见断行。 */
     preserveNewlines?: boolean;
+    /** 仅译文不展示原文副本：保留可点击链接与原生 <br> 换行，不把含这些标签的骨架拍平。 */
+    preserveInteractiveAndBreaks?: boolean;
 }
 
 /**
@@ -323,7 +390,11 @@ export function buildWholeBlockTranslationSource(
 ): string | null {
     const document = snapshot.clone.ownerDocument;
     if (snapshot.slots.length < 2 || !document?.createTreeWalker) return null;
-    const slots = new Map(snapshot.slots.map((slot) => [slot.node, slot] as const));
+    const slots = new Map<Text, TranslationTextSlot>();
+    for (let index = 0; index < snapshot.slots.length; index += 1) {
+        const slot = snapshot.slots[index]!;
+        slots.set(slot.node, slot);
+    }
     // 1 | 4 分别是 SHOW_ELEMENT 与 SHOW_TEXT，避免依赖可能缺失的 NodeFilter 全局。
     const walker = document.createTreeWalker(snapshot.clone, 1 | 4);
     const parts: string[] = [];
@@ -339,10 +410,12 @@ export function buildWholeBlockTranslationSource(
             const element = current as Element;
             const tag = element.localName;
             if (tag === 'br') {
+                if (options.preserveInteractiveAndBreaks) return null;
                 newlines += 1;
                 continue;
             }
-            if (!wholeBlockInlineTags.has(tag) || element.matches(sourceFormulaSelector)) return null;
+            if (options.preserveInteractiveAndBreaks && tag === 'a') return null;
+            if (!wholeBlockInlineTags.has(tag) || isSourceFormulaElement(element)) return null;
             if ((tag === 'sup' || tag === 'sub') &&
                 !wholeBlockFootnoteMarker.test(normalizeTranslationText(element.textContent ?? ''))) return null;
             continue;
@@ -363,7 +436,8 @@ export function buildWholeBlockTranslationSource(
             options.preserveNewlines && whitespace.includes('\n') ? '\n' : ' '));
         addGap(slot.suffix);
     }
-    return parts.join('');
+    const joined = parts.join('');
+    return joined.includes('\n') ? unwrapWrappedParagraphs(joined) : joined;
 }
 
 /**
@@ -372,11 +446,52 @@ export function buildWholeBlockTranslationSource(
  * 一串空的内联骨架。只有骨架可无损拍平时才降级，含代码、公式等内容的段落即使
  * 其余槽位恰好为空也保留原骨架。空槽判定按“规范化后为空”，以覆盖空格、换行与 &nbsp;。
  */
-function isWholeBlockTranslation(snapshot: TranslationSourceSnapshot, translations: readonly string[]): boolean {
-    return translations.length === snapshot.slots.length
+function hasWholeBlockSlotShape(slotCount: number, translations: readonly string[]): boolean {
+    return slotCount > 1
+        && translations.length === slotCount
         && Boolean(normalizeTranslationText(translations[0] ?? ''))
-        && translations.slice(1).every((translation) => !normalizeTranslationText(translation))
+        && translations.slice(1).every((translation) => !normalizeTranslationText(translation ?? ''));
+}
+
+function isWholeBlockTranslation(snapshot: TranslationSourceSnapshot, translations: readonly string[]): boolean {
+    return hasWholeBlockSlotShape(snapshot.slots.length, translations)
         && buildWholeBlockTranslationSource(snapshot) !== null;
+}
+
+const singleModeStyledInlineTags = new Set('a abbr b cite code del dfn em font i ins kbd mark q s samp small strong sub sup u var'.split(' '));
+
+function hasStyledInlineAncestor(node: Text, owner: HTMLElement): boolean {
+    let current = node.parentElement;
+    while (current && current !== owner) {
+        if (singleModeStyledInlineTags.has(current.localName)) return true;
+        current = current.parentElement;
+    }
+    return false;
+}
+
+/**
+ * 为仅译文闭合 Shadow 槽构造每个文本节点的展示文本。
+ * 整块译文（首槽承载整段、余槽为空）时，将译文放到首个非强调/非链接的中性槽中，
+ * 避免整段继承首词的斜体、加粗或链接样式，且其余空槽不再输出多余前后空白。
+ */
+export function buildSingleTranslationSlots(
+    owner: HTMLElement,
+    parts: readonly TranslationTextSlot[],
+    translations: readonly string[],
+): Array<{node: Text; text: string}> {
+    if (hasWholeBlockSlotShape(parts.length, translations)) {
+        const neutralIndex = parts.findIndex((part) => !hasStyledInlineAncestor(part.node, owner));
+        const anchorIndex = neutralIndex >= 0 ? neutralIndex : 0;
+        const wholeText = `${parts[0]!.prefix}${translations[0]!}${parts[parts.length - 1]!.suffix}`;
+        return parts.map((part, index) => ({
+            node: part.node,
+            text: index === anchorIndex ? wholeText : '',
+        }));
+    }
+    return parts.map((part, index) => ({
+        node: part.node,
+        text: `${part.prefix}${translations[index] ?? part.source}${part.suffix}`,
+    }));
 }
 
 /**

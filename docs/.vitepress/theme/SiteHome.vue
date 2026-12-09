@@ -8,6 +8,15 @@ import brandTaglines from '../../../src/core/i18n/messages/brand-taglines.json'
 const props = defineProps<{ en?: boolean }>()
 const t = (zh: string, english: string) => (props.en ? english : zh)
 const link = (path: string) => withBase((props.en ? '/en' : '') + path)
+const sponsors = [
+  {
+    name: t('哔哩哔哩', 'bilibili'),
+    project: 'Index-Translate',
+    icon: '/support/bilibili.svg',
+    href: 'https://index-translate.bilibili.com/',
+    recognition: t('首位赞助伙伴', 'First sponsor'),
+  },
+]
 const features = [
   {
     kind: 'webpage',
@@ -22,8 +31,8 @@ const features = [
     kind: 'selection',
     title: t('划词翻译', 'Selection translation'),
     description: t(
-      '选中文字即可查看译文并朗读原文或译文，还可通过卡片查音标、释义，理解句子结构。',
-      'Translate selected text and listen to both languages, with cards for word definitions, pronunciation and sentence structure.'
+      '选中文字后打开翻译卡片，查看译文、朗读原文或译文，还可查音标、释义，理解句子结构。',
+      'Select text and open its translation card to read or listen in both languages, check pronunciation and definitions, and explore sentence structure.'
     ),
     path: '/guide/deepseek-harness',
   },
@@ -31,8 +40,8 @@ const features = [
     kind: 'document',
     title: t('文档翻译', 'Document translation'),
     description: t(
-      '导入 PDF、ePub 或 Word 文件，对照阅读原文与译文，并可校订、下载翻译结果。',
-      'Import PDF, ePub or Word files to read alongside their translations, then edit or download the results.'
+      '支持 PDF（最高 300 MB）、ePub、Office（含原生 .doc/.ppt/.xls）等 19 种格式，本机对照阅读、校订并导出翻译结果。',
+      'Translate 19 local formats including up to 300 MB PDFs, ePub, and native .doc/.ppt/.xls files with side-by-side reading, editing, and export.'
     ),
     path: '/guide/document-translation',
   },
@@ -59,8 +68,8 @@ const faqs = [
   [
     t('免费开源', 'Free and open source'),
     t(
-      '流畅阅读是一款免费的开源插件，安装后即可使用，无需注册流畅阅读账户。内置免费翻译服务可直接使用；连接其他服务时，账户、费用与额度以相应服务商的要求为准。',
-      'FluentRead is free and open source, and you do not need a FluentRead account. Built-in free translation services are ready to use; other providers may require an account and apply their own fees and usage limits.'
+      '流畅阅读是一款免费开源的浏览器插件，安装后即可使用内置免费翻译服务；连接其他服务时，费用与额度以对应服务商的要求为准。',
+      'FluentRead is free and open source with built-in free translation services ready to use; third-party providers apply their own fees and usage limits.'
     ),
     '/config/translation-engines',
     t('选择翻译服务', 'Choose a provider'),
@@ -199,6 +208,44 @@ const faqs = [
       </div>
       <FeatureDemo :kind="feature.kind" :en="en" />
     </section>
+    <section id="sponsors" class="bv-section bv-sponsors" aria-labelledby="bv-sponsors-title">
+      <div>
+        <span class="bv-section-number">{{ t('企业与项目赞助', 'SPONSOR FLUENTREAD') }}</span>
+        <h2 id="bv-sponsors-title">{{ t('支持开源，与流畅阅读同行', 'Support open source with FluentRead') }}</h2>
+        <p>{{
+          t(
+            '项目目前主要由个人支持，每月投入数百美元用于项目维护。我们相信，流畅阅读能为世界带来更多美好。',
+            'The project is currently funded mainly out of pocket, with a few hundred US dollars spent each month on maintenance. We believe FluentRead can make the world a little better.'
+          )
+        }}</p>
+      </div>
+      <div>
+        <ul class="fr-sponsor-grid" :aria-label="t('赞助伙伴', 'Sponsors')">
+          <li v-for="sponsor in sponsors" :key="sponsor.href">
+            <a
+              class="fr-sponsor-tile"
+              :href="sponsor.href"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <img :src="withBase(sponsor.icon)" alt="" width="38" height="38" />
+              <strong>{{ sponsor.name }}</strong>
+              <span>{{ sponsor.project }}</span>
+            </a>
+            <span v-if="sponsor.recognition" class="fr-sponsor-recognition">{{ sponsor.recognition }}</span>
+          </li>
+          <li>
+            <a class="fr-sponsor-tile fr-sponsor-invite" :href="link('/guide/support#sponsorship')">
+              <svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                <circle cx="16" cy="16" r="13" />
+                <path d="M16 10v12m-6-6h12" stroke-linecap="round" />
+              </svg>
+              <strong>{{ t('成为赞助伙伴', 'Become a sponsor') }}</strong>
+            </a>
+          </li>
+        </ul>
+      </div>
+    </section>
     <section class="bv-section bv-faq">
       <div>
         <span class="bv-section-number">{{ t('使用须知', 'GETTING STARTED') }}</span>
@@ -228,7 +275,7 @@ const faqs = [
         <a :href="link('/docs/')">{{ t('使用指南', 'User guide') }}</a
         ><a :href="link('/guide/privacy')">{{ t('隐私政策', 'Privacy policy') }}</a
         ><a href="https://github.com/FluentRead/FluentRead">GitHub</a
-        ><a href="https://github.com/FluentRead/FluentRead#support">{{
+        ><a :href="link('/guide/support')">{{
           t('支持项目', 'Support the project')
         }}</a>
       </div>
@@ -236,3 +283,74 @@ const faqs = [
     </footer>
   </div>
 </template>
+
+<style scoped>
+.fr-sponsor-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.fr-sponsor-grid > li {
+  width: 112px;
+  text-align: center;
+}
+.fr-sponsor-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  aspect-ratio: 1;
+  padding: 10px;
+  border: 1px solid var(--fr-docs-line);
+  border-radius: 14px;
+  background: var(--fr-docs-surface-soft);
+  color: var(--vp-c-text-1);
+  line-height: 1.3;
+  text-decoration: none;
+  transition: border-color 160ms, background-color 160ms;
+}
+.fr-sponsor-tile:hover {
+  border-color: var(--vp-c-brand-1);
+  background: var(--fr-docs-brand-soft);
+}
+.fr-sponsor-tile:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 4px;
+}
+.fr-sponsor-tile img {
+  margin-bottom: 2px;
+}
+.fr-sponsor-tile strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.fr-sponsor-tile > span {
+  color: var(--fr-muted);
+  font-size: 11px;
+}
+.fr-sponsor-invite {
+  gap: 8px;
+  border-color: var(--fr-docs-brand-border);
+  border-style: dashed;
+  background: var(--fr-docs-brand-soft);
+  color: var(--vp-c-brand-1);
+}
+.fr-sponsor-invite:hover {
+  background: var(--fr-docs-brand-soft);
+}
+.fr-sponsor-recognition {
+  display: block;
+  margin-top: 6px;
+  color: var(--vp-c-brand-1);
+  font-size: 12px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fr-sponsor-tile {
+    transition: none;
+  }
+}
+</style>

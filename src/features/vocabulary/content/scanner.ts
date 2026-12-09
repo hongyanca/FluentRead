@@ -1,7 +1,7 @@
 /**
  * @file src/features/vocabulary/content/scanner.ts
  * 文件职责：在阅读期间绘制收藏表达并协调动态网页、滚动、点击与失效清理。
- * 主要内容：按约 4ms 或工作检查点预算分帧扫描并取消旧工作，完成后替换绘制；复用文档公共规则，仅为缺失规则及命中 Shadow 根装样式，避免再次使整页样式失效；完整释放资源并保留宿主点击。
+ * 主要内容：按约 4ms 或工作检查点预算分帧扫描并取消旧工作，支持将遍历和 MutationObserver 严格限定在可选 scopeRoot 内以隔绝外部界面变更，完成后替换绘制；词条身份、表达与顺序未变时复用匹配索引，每次仍复制最新记录并重扫；复用文档公共规则，仅为缺失规则及命中 Shadow 根装样式，完整释放资源并保留宿主点击。
  * 模块边界：不访问数据库、配置或模型，不截获链接、输入或选区，不记录掌握状态；生命周期和卡片展示由内容挂载器注入。
  */
 import {createExpressionIndex, type ReencounterEntry} from '../domain/reencounter';
@@ -16,17 +16,24 @@ export interface ReencounterScanner {
   dispose: () => void;
 }
 
+export interface ReencounterScannerOptions {
+  scopeRoot?: Element;
+}
+
 export function installReencounterScanner(document: Document, callbacks: {
   changed: (occurrences: ReencounterOccurrence[]) => void;
   open: (occurrence: ReencounterOccurrence) => void;
-}): ReencounterScanner {
+}, options?: ReencounterScannerOptions): ReencounterScanner {
   const view = document.defaultView as PaintWindow;
   const registry = view.CSS?.highlights;
   const paint = view.Highlight && registry ? new view.Highlight() : undefined;
   const styles = new Map<Document | ShadowRoot, HTMLStyleElement>();
-  const observers = new Map<Document | ShadowRoot, MutationObserver>();
+  const observers = new Map<Node, MutationObserver>();
+  const primaryObserveRoot: Node = options?.scopeRoot ?? document;
   let entries: readonly ReencounterEntry[] = [];
   let index = createExpressionIndex([]);
+  // 交替保存 id、term 的标量；命中回调可拿到条目对象，不能用那些可变对象判断索引是否仍有效。
+  let indexedTerms: readonly string[] = [];
   const empty: ReencounterOccurrence[] = [];
   let occurrences = empty;
   let notifying = false;
@@ -66,7 +73,7 @@ export function installReencounterScanner(document: Document, callbacks: {
     if (timer !== undefined) return;
     timer = view.setTimeout(scan, 180);
   }
-  function observe(root: Document | ShadowRoot): void {
+  function observe(root: Node): void {
     if (observers.has(root)) return;
     const observer = new view.MutationObserver(records => {
       const relevant = records.filter(record => !irrelevant(record.target) && (record.type !== 'childList'
@@ -82,7 +89,7 @@ export function installReencounterScanner(document: Document, callbacks: {
   function scan(): void {
     timer = undefined;
     if (disposed) return;
-    work = scanReadingExpressionsWork(document, entries, index, observe);
+    work = scanReadingExpressionsWork(document, entries, index, observe, options?.scopeRoot);
     advance(generation);
   }
   function advance(owner: number): void {
@@ -100,11 +107,13 @@ export function installReencounterScanner(document: Document, callbacks: {
     paint?.clear();
     occurrences = result.occurrences.length ? result.occurrences : empty;
     const roots = new Set(result.roots);
+    const observedRoots = new Set<Node>();
+    for (const root of roots) observedRoots.add(root === document ? primaryObserveRoot : root);
     // 核对实际规则内容，不能因宿主恰好使用相同 id 就跳过必要绘制。
     const sharedRules = document.getElementById('fluent-read-page-styles')?.textContent?.includes(css);
     const paintedRoots = new Set<Document | ShadowRoot>();
     for (const occurrence of occurrences) paintedRoots.add(occurrence.root);
-    for (const [root, observer] of observers) if (!roots.has(root)) { observer.disconnect(); observers.delete(root); }
+    for (const [root, observer] of observers) if (!observedRoots.has(root)) { observer.disconnect(); observers.delete(root); }
     for (const [root, style] of styles) if (!paintedRoots.has(root) || (root === document && sharedRules)) { style.remove(); styles.delete(root); }
     for (const root of roots) {
       if (paint && paintedRoots.has(root) && !(root === document && sharedRules) && !styles.has(root)) {
@@ -113,7 +122,7 @@ export function installReencounterScanner(document: Document, callbacks: {
         (root.nodeType === 9 ? document.documentElement : root).appendChild(style);
         styles.set(root, style);
       }
-      observe(root);
+      observe(root === document ? primaryObserveRoot : root);
     }
     if (paint) {
       for (const occurrence of occurrences) for (const range of occurrence.ranges) paint.add(range);
@@ -135,15 +144,37 @@ export function installReencounterScanner(document: Document, callbacks: {
     }));
     if (hit) {try {callbacks.open(hit);} catch { /* 保留宿主点击交付。 */ }}
   }
+  function onScroll(event: Event): void {
+    if (!entries.length) return;
+    const target = event.target;
+    if (target instanceof view.Element && target !== document.documentElement && target !== document.body &&
+      (owned(target) || target.matches('textarea,input,select,pre,code,[contenteditable]:not([contenteditable="false"])'))) {
+      return;
+    }
+    schedule();
+  }
   document.addEventListener('click', click);
-  document.addEventListener('scroll', schedule, {capture: true, passive: true});
+  document.addEventListener('scroll', onScroll, {capture: true, passive: true});
   document.addEventListener('fluentread-route-change', schedule);
   document.addEventListener('fluentread-open-shadow-root', schedule, true);
   view.addEventListener('resize', schedule, {passive: true});
   // 无条目时也观察正文，随后收藏变更通过 setEntries 更新同一实例。
-  observe(document);
+  observe(primaryObserveRoot);
   return {
-    setEntries(next) { if (disposed) return; cancelWork(); entries = next.map(entry => ({...entry})); index = createExpressionIndex(entries); clear(); schedule(); },
+    setEntries(next) {
+      if (disposed) return;
+      cancelWork();
+      entries = next.map(entry => ({...entry}));
+      const sameTerms = indexedTerms.length === entries.length * 2 && entries.every((entry, offset) =>
+        indexedTerms[offset * 2] === entry.id && indexedTerms[offset * 2 + 1] === entry.term);
+      if (!sameTerms) {
+        index = createExpressionIndex(entries);
+        const terms: string[] = [];
+        for (const entry of entries) terms.push(entry.id, entry.term);
+        indexedTerms = terms;
+      }
+      clear(); schedule();
+    },
     refresh: schedule,
     dispose() {
       if (disposed) return;
@@ -157,11 +188,11 @@ export function installReencounterScanner(document: Document, callbacks: {
       styles.clear();
       if (paint && registry?.get(REENCOUNTER_HIGHLIGHT) === paint) registry.delete(REENCOUNTER_HIGHLIGHT);
       document.removeEventListener('click', click);
-      document.removeEventListener('scroll', schedule, true);
+      document.removeEventListener('scroll', onScroll, true);
       document.removeEventListener('fluentread-route-change', schedule);
       document.removeEventListener('fluentread-open-shadow-root', schedule, true);
       view.removeEventListener('resize', schedule);
-      entries = []; index = createExpressionIndex([]);
+      entries = []; indexedTerms = []; index = createExpressionIndex([]);
       clear();
     },
   };

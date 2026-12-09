@@ -20,6 +20,7 @@ import {options} from '@/src/core/config/catalog';
 import {
     acquireTranslationLayoutOverride,
     beginTranslation,
+    consumeBilingualArtifactHostWriteBudget,
     getTranslationState,
     hasTranslationLayoutOverride,
     hasBilingualArtifactHostWriteBudget,
@@ -45,8 +46,10 @@ import {
     consumeOrphanedOwnerClassMutation,
     isTextEquivalentHostReplacement,
     normalizeOrphanedTranslationArtifacts,
+    restorePageTranslationContent,
 } from
     '@/src/features/full-page-translation/content/orphanArtifacts';
+import {preparePageDiscourseContext} from '@/src/services/translation/context/pageDiscourse';
 import {
     hasTranslationHeightOverflow,
     isTranslationHeightBoundary,
@@ -476,12 +479,57 @@ describe('translation truncation layout', () => {
         expect(fragment.childNodes.length).toBe(0);
     });
 
+    it('恢复全文保留真实来源节点，清空写回预算和篇章依据，并解包开放ShadowRoot遗留原文', async () => {
+        const {document} = parseHTML('<html><body><p id="active">Original host source.</p><article><p id="definition">AP means access point.</p><p id="later">AP connects devices.</p></article><div id="shadow-host"></div></body></html>');
+        await withDocumentRealm(document, async () => {
+            const owner = document.querySelector<HTMLElement>('#active')!;
+            const source = owner.firstChild as Text;
+            const attempt = beginTranslation(owner, 'bilingual', 'content', false, source.data, [source])!;
+            expect(markTranslationComplete(owner, attempt.state, attempt.generation)).toBe(true);
+            const wrapper = appendBilingualTranslation(owner, '翻译后的宿主内容。');
+            setBilingualContent(owner, wrapper);
+            expect(consumeBilingualArtifactHostWriteBudget(owner, attempt.state)).toBe(true);
+            expect(hasBilingualArtifactHostWriteBudget(owner)).toBe(true);
+
+            const shadow = document.querySelector('#shadow-host')!.attachShadow({mode: 'open'});
+            shadow.innerHTML = '<p id="legacy"><span data-fr-translation-segment="true"><span class="fluent-read-single-slot" data-fr-translation-owned="true">Shadow original.</span><span data-fr-translation-owned="true">旧扩展译文</span></span><span id="host-label" class="fluent-read-bilingual-content">Host label.</span></p>';
+            const legacy = shadow.querySelector('#legacy')!;
+            const legacySource = legacy.querySelector('.fluent-read-single-slot')!.firstChild!;
+            const hostLabel = shadow.querySelector('#host-label')!;
+
+            const definition = document.querySelector('#definition')!;
+            const later = document.querySelector('#later')!;
+            preparePageDiscourseContext(definition, [definition.textContent!], 'en:zh').commit(['AP 代表接入点。']);
+            expect(preparePageDiscourseContext(later, [later.textContent!], 'en:zh').context).toContain('AP 代表接入点。');
+
+            restorePageTranslationContent();
+
+            expect(owner.firstChild).toBe(source);
+            expect(owner.textContent).toBe('Original host source.');
+            expect(getTranslationState(owner)).toBeUndefined();
+            expect(attempt.state.controller.signal.aborted).toBe(true);
+            expect(hasBilingualArtifactHostWriteBudget(owner)).toBe(false);
+            expect(wrapper.isConnected).toBe(false);
+            expect(legacy.firstChild).toBe(legacySource);
+            expect(legacy.textContent).toBe('Shadow original.Host label.');
+            expect(legacy.querySelector('[data-fr-translation-owned="true"],[data-fr-translation-segment="true"]')).toBeNull();
+            expect(hostLabel.parentNode).toBe(legacy);
+            expect(preparePageDiscourseContext(later, [later.textContent!], 'en:zh').context).not.toContain('AP 代表接入点。');
+            restorePageTranslationContent();
+            expect(owner.firstChild).toBe(source);
+            expect(legacy.firstChild).toBe(legacySource);
+        });
+    });
+
     it('只把同文本 childList 替换识别为页面上下文不变的框架重挂', () => {
         const {document} = parseHTML('<html><body></body></html>');
         const source = document.createElement('p');
         source.textContent = 'Same   source';
         const clone = document.createElement('p');
         clone.textContent = 'Same source';
+        const sourceImage = document.createElement('img'); sourceImage.setAttribute('src', '../source-icon.png');
+        const replacementImage = sourceImage.cloneNode(true) as HTMLImageElement;
+        source.appendChild(sourceImage); clone.appendChild(replacementImage);
         const record = (type: MutationRecordType, added: Node[], removed: Node[]) => ({
             type,
             addedNodes: added as unknown as NodeList,
@@ -493,7 +541,11 @@ describe('translation truncation layout', () => {
         artifact.setAttribute('data-fr-translation-owned', 'true');
         source.appendChild(artifact);
         clone.appendChild(artifact.cloneNode(true));
+        const sourceBefore = source.outerHTML, replacementBefore = clone.outerHTML;
         expect(isTextEquivalentHostReplacement(record('childList', [clone], [source]))).toBe(true);
+        expect(source.outerHTML).toBe(sourceBefore); expect(clone.outerHTML).toBe(replacementBefore);
+        expect(source.querySelector('img')).toBe(sourceImage); expect(clone.querySelector('img')).toBe(replacementImage);
+        expect(replacementImage.getAttribute('src')).toBe('../source-icon.png');
         expect(isTextEquivalentHostReplacement(record(
             'childList',
             [clone, document.createComment('new framework marker')],
@@ -551,11 +603,11 @@ describe('translation truncation layout', () => {
     });
 
     it('逐行标记保留内联译文骨架，恢复时不改变原文节点', async () => {
-        for (const [style, className] of [[10, 'fluent-display-learning-mode'], [11, 'fluent-display-marker']] as const) {
+        for (const [style, className] of [[10, 'fluent-display-learning-mode'], [11, 'fluent-display-marker'], [48, 'fluent-display-spoiler']] as const) {
             const {document, first} = openRouterFixture();
             const originalText = first.firstChild;
             const originalHTML = first.innerHTML;
-            options.styles.push({value: style, label: '', class: className} as never);
+            options.styles.push({value: style, label: '', class: className, inlineText: true} as never);
             try {
                 await withDocumentRealm(document, async () => {
                     beginTranslation(first, 'bilingual');
@@ -694,6 +746,44 @@ describe('translation truncation layout', () => {
             } finally {
                 Object.assign(config, previousConfig);
                 options.styles = previousStyles;
+            }
+        });
+    });
+
+    it('renders raw snapshot links and relative formula images against the current live page base', async () => {
+        const {document} = parseHTML('<html><head><base href="https://host.example/articles/"></head><body><p id="owner">Read <a href="../reference?q=1#part">the reference</a> and <span class="mwe-math-element"><img src="equation.svg" alt="x"></span>.</p></body></html>');
+        const owner = document.querySelector<HTMLElement>('#owner')!;
+        const original = owner.outerHTML;
+        const link = owner.querySelector('a')!;
+        const formulaImage = owner.querySelector('img')!;
+        const previousConfig = {...config};
+
+        await withDocumentRealm(document, async () => {
+            try {
+                Object.assign(config, {to: 'zh'});
+                for (const base of ['https://host.example/articles/', 'https://host.example/updates/']) {
+                    document.querySelector('base')!.setAttribute('href', base);
+                    const snapshot = createTranslationSourceSnapshot(owner);
+                    // A read-only snapshot need not resolve addresses like the live document.
+                    Object.defineProperty(snapshot.clone.ownerDocument, 'baseURI', {
+                        configurable: true, value: 'https://snapshot.invalid/stale/',
+                    });
+                    const html = applyTranslationsToSnapshot(snapshot, snapshot.slots.map(() => '译文'));
+                    const attempt = beginTranslation(owner, 'bilingual')!;
+                    attempt.state.phase = 'translated';
+                    const wrapper = appendBilingualTranslation(owner, html, {sourceSkeleton: snapshot.clone});
+
+                    expect(wrapper.querySelector('a')!.getAttribute('href')).toBe('../reference?q=1#part');
+                    expect(wrapper.querySelector('.mwe-math-element img')!.getAttribute('src'))
+                        .toBe(new URL('equation.svg', base).href);
+                    expect(snapshot.clone.ownerDocument.childNodes).toHaveLength(0);
+                    expect(restoreTranslation(owner)).toBe(true);
+                    expect(owner.outerHTML).toBe(original);
+                    expect(owner.querySelector('a')).toBe(link);
+                    expect(owner.querySelector('img')).toBe(formulaImage);
+                }
+            } finally {
+                Object.assign(config, previousConfig);
             }
         });
     });
@@ -1748,6 +1838,48 @@ describe('source line materialization', () => {
         expect(materializeCandidate({...candidate, nodes: [stale], sourceLine: true})).toBeNull();
         expect(materializeCandidate({...candidate, nodes: new Array<ChildNode>(1)})).toBeNull();
         expect(paragraph.innerHTML).toBe('Replacement line.');
+    });
+
+    it('materializes, translates, restores, and re-discovers inline font br paragraphs cleanly', () => {
+        const {document} = parseHTML(`<html><body><table><tbody><tr><td>
+            <img src="title.gif" alt=""><br><br>
+            <font id="essay" size="2">First paragraph with <a href="/guide">link</a>.<br><br>Second <b>bold</b> paragraph.<br><br>Third paragraph.</font>
+        </td></tr></tbody></table></body></html>`);
+        const font = document.getElementById('essay')!;
+        const original = font.innerHTML;
+        const breaks = Array.from(font.querySelectorAll('br'));
+        const splitRuns = (): ChildNode[][] => {
+            const runs: ChildNode[][] = [];
+            let current: ChildNode[] = [];
+            for (const child of Array.from(font.childNodes)) {
+                if (child.nodeType === 1 && (child as Element).localName === 'br') {
+                    if (current.length) runs.push(current);
+                    current = [];
+                } else {
+                    current.push(child);
+                }
+            }
+            if (current.length) runs.push(current);
+            return runs;
+        };
+
+        const segments: HTMLElement[] = [];
+        for (const nodes of splitRuns()) {
+            const rendered = materializeCandidate({element: font, nodes, kind: 'content', reason: 'test', sourceLine: true})!;
+            expect(rendered.synthetic).toBe(true);
+            rendered.node.setAttribute('data-fr-translation-segment', 'true');
+            const attempt = beginTranslation(rendered.node, 'bilingual', 'content', true, rendered.node.textContent ?? '')!;
+            attempt.state.phase = 'translated';
+            segments.push(rendered.node);
+        }
+        expect(segments).toHaveLength(3);
+        expect(breaks.every(br => br.parentElement === font)).toBe(true);
+        expect(font.querySelector('a')?.getAttribute('href')).toBe('/guide');
+        expect(font.querySelector('b')?.textContent).toBe('bold');
+
+        for (const segment of segments) expect(restoreTranslation(segment)).toBe(true);
+        expect(font.innerHTML).toBe(original);
+        expect(font.querySelector('[data-fr-translation-segment="true"]')).toBeNull();
     });
 });
 

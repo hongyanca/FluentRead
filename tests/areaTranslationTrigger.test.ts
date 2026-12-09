@@ -1,69 +1,16 @@
-import {readFileSync} from 'node:fs';
-import {createRequire} from 'node:module';
-import {resolve} from 'node:path';
-import {parse, compileScript} from 'vue/compiler-sfc';
-import ts from 'typescript';
-import {parseHTML} from 'linkedom';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {hasDistinctTranslation} from '@/src/core/translation/result';
-import * as areaCore from '@/src/features/area-translation/core';
-import * as areaHotkey from '@/src/core/config/areaTranslation';
+import {mountAreaTranslator} from './helpers/areaTranslatorHarness';
+import AreaTranslator from '@/src/features/area-translation/ui/AreaTranslator.vue';
+import {claimPointerSelectionSession} from '@/src/shared/dom/pointerSelectionSession';
 import {shouldStartAreaTranslationFromHotkey} from '@/src/features/area-translation/content/areaHotkey';
 
-const Vue = createRequire(import.meta.url)('vue') as typeof import('vue');
-let app: import('vue').App | undefined;
-afterEach(() => {app?.unmount(); vi.unstubAllGlobals();});
-
+let close: (() => void) | undefined;
+afterEach(() => {close?.(); vi.unstubAllGlobals();});
 function mountTranslator() {
-  const {window, document} = parseHTML('<html><body><h1>Title</h1></body></html>');
-  Object.defineProperty(document, 'visibilityState', {value: 'visible'});
-  Object.assign(window, {innerWidth: 1000, innerHeight: 800, matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}})});
-  vi.stubGlobal('window', window); vi.stubGlobal('document', document);
-  vi.stubGlobal('Node', window.Node); vi.stubGlobal('HTMLElement', window.HTMLElement);
-  vi.stubGlobal('requestAnimationFrame', (callback: () => void) => setTimeout(callback, 0));
-  vi.stubGlobal('cancelAnimationFrame', clearTimeout);
-  let focused: unknown = document.body;
-  Object.defineProperty(document, 'activeElement', {configurable: true, get: () => focused});
-  const config: Record<string, unknown> = {
-    on: true, selectionAreaEnabled: true, animations: true, from: 'auto', theme: 'light',
-    selectionAreaHotkey: 'Shift+Z', customSelectionAreaHotkey: '',
-  };
-  const capture = vi.fn().mockResolvedValue('data:image/png,capture');
-  const translate = vi.fn().mockResolvedValue({
-    image: 'data:image/png,crop', sourceText: 'Source', translatedText: '译文',
-    service: 'microsoft', serviceName: '微软翻译', model: '', mode: 'standard', lines: [], warnings: [],
-  });
-  const modules: Record<string, any> = {
-    // AreaTranslator 自 fe2946df 起依赖译文比较；测试的模块表此前没有同步登记。
-    '@/src/core/translation/result': {hasDistinctTranslation},
-    vue: Vue, 'webextension-polyfill': {default: {runtime: {sendMessage: vi.fn()}}},
-    '@/src/services/config/store': {config, subscribeConfig: () => () => undefined},
-    '@/src/core/config/customOpenAI': {isCustomOpenAIProviderId: () => false},
-    '@/src/ui/i18n': {useUiI18n: () => ({translateLegacy: (text: string) => text})},
-    '@/src/features/area-translation/services/client': {captureVisibleAreaInExtension: capture, translateCapturedAreaInExtension: translate},
-    '@/src/features/area-translation/core': areaCore,
-    '@/src/core/config/areaTranslation': areaHotkey,
-    '@/src/features/image-translation/public': {prepareImageOcrLanguages: vi.fn()},
-    '@/src/ui/components/DownloadProgress.vue': {default: {}},
-    '@/src/features/area-translation/content/contextMenuBridge': {setAreaContextMenuHandler: () => () => undefined},
-  };
-  const filename = resolve('src/features/area-translation/ui/AreaTranslator.vue');
-  const {descriptor} = parse(readFileSync(filename, 'utf8'), {filename});
-  const script = compileScript(descriptor, {id: 'area-trigger'}).content;
-  const js = ts.transpileModule(script, {compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext}}).outputText
-    .replace(/import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"];?/g, (_all, binding, id) => binding.startsWith('{')
-      ? `const ${binding.replace(/\s+as\s+/g, ': ')} = modules[${JSON.stringify(id)}];`
-      : `const ${binding} = modules[${JSON.stringify(id)}].default;`)
-    .replace('export default', 'return');
-  const component = new Function('modules', js)(modules);
-  component.render = () => null;
-  const renderer = Vue.createRenderer<any, any>({patchProp() {}, insert() {}, remove() {}, createElement: () => ({}), createText: () => ({}), createComment: () => ({}), setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null});
-  app = renderer.createApp(component); app.config.warnHandler = () => undefined;
-  const vm = app.mount({});
-  const state = (vm.$ as any).setupState;
-  const focus = (element: unknown) => {focused = element;};
+  const fixture = mountAreaTranslator(AreaTranslator); close = fixture.unmount;
+  const {config, document} = fixture;
   const press = (overrides: Record<string, unknown> = {}) => {
-    const target = overrides.target ?? focused ?? document.body;
+    const target = overrides.target ?? document.activeElement ?? document.body;
     const event = {
       isTrusted: true, key: 'Z', code: 'KeyZ', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false,
       repeat: false, isComposing: false, target, composedPath: () => [target, document.body, document],
@@ -73,14 +20,30 @@ function mountTranslator() {
     if (shouldStartAreaTranslationFromHotkey(event as unknown as KeyboardEvent,
       config as unknown as Parameters<typeof shouldStartAreaTranslationFromHotkey>[1], document as unknown as Document)) {
       event.preventDefault();
-      (vm.$ as any).exposed.beginSelection();
+      fixture.beginSelection();
     }
     return event;
   };
-  return {state, config, document, focus, press, capture, translate};
+  return {...fixture, press};
 }
 
 describe('圈选翻译快捷键触发', () => {
+  it('未确认的圈选与另一种指针选取互斥，已释放的旧会话不影响下一轮', () => {
+    const f = mountTranslator();
+    const cancelTextSelection = vi.fn();
+    const releaseText = claimPointerSelectionSession(cancelTextSelection);
+    f.beginSelection();
+    expect(cancelTextSelection).toHaveBeenCalledOnce();
+    releaseText();
+    const cancelNext = vi.fn();
+    const releaseNext = claimPointerSelectionSession(cancelNext);
+    expect(f.state.phase).toBe('idle');
+    f.state.clearResult();
+    f.beginSelection();
+    expect(cancelNext).toHaveBeenCalledOnce();
+    releaseNext();
+  });
+
   it('默认 Shift+Z 在正文按下时进入选区模式，Esc 退出', () => {
     const f = mountTranslator();
     const event = f.press();
@@ -199,10 +162,94 @@ describe('圈选翻译快捷键触发', () => {
     window.innerWidth = 390;
     window.innerHeight = 600;
     f.state.handleViewportChange({target: f.document.body});
-    const style = f.state.panelStyle({left: 800, top: 700, width: 120, height: 90});
-    expect(style.width).toBe('366px');
-    expect(style.left).toBe('12px');
-    expect(style.top).toBe('360px');
+    const layout = f.state.computePanelLayout({left: 800, top: 700, width: 120, height: 90});
+    expect(layout.style.width).toBe('366px');
+    expect(layout.style.left).toBe('12px');
+    expect(layout.style.top).toBe('');
+    expect(layout.style.bottom).toBe('12px');
+    expect(layout.style.maxHeight).toBe('520px');
+    expect(layout.placement).toBe('above');
     expect(f.state.phase).toBe('selecting');
+  });
+
+  it('下方空间不足时自动翻转至选区上方，满屏选区在视口内安全限高', () => {
+    const f = mountTranslator();
+    expect(f.state.panelLayout).toBeNull();
+    f.state.activeRect = {left: 80, top: 40, width: 200, height: 80};
+    expect(f.state.panelLayout).toEqual({
+      placement: 'below',
+      style: {left: '80px', top: '130px', bottom: '', width: '440px', maxHeight: '520px'},
+    });
+
+    f.state.activeRect = {left: 120, top: 560, width: 200, height: 100};
+    expect(f.state.panelLayout).toEqual({
+      placement: 'above',
+      style: {left: '120px', top: '', bottom: '250px', width: '440px', maxHeight: '520px'},
+    });
+
+    f.state.activeRect = {left: 20, top: 20, width: 600, height: 740};
+    expect(f.state.panelLayout).toEqual({
+      placement: 'clamped',
+      style: {left: '20px', top: '20px', bottom: '', width: '440px', maxHeight: '520px'},
+    });
+  });
+
+  it('法语界面提示中的 Échap 正确拆分为独立键盘按键标签', async () => {
+    const {parseHTML} = await import('linkedom');
+    vi.resetModules();
+    vi.doMock('@/src/ui/i18n', () => ({
+      useUiI18n: () => ({
+        translateLegacy: (text: string) => (
+          text === '拖拽选择区域 · 松开鼠标翻译 · Esc 取消'
+            ? 'Glisser pour sélectionner · Relâcher pour traduire · Échap pour annuler'
+            : text
+        ),
+        t: (key: string) => key,
+      }),
+    }));
+    const {createRenderer, markRaw, nextTick} = await import('vue');
+    const {default: FrenchAreaTranslator} = await import('@/src/features/area-translation/ui/AreaTranslator.vue');
+    const {window, document} = parseHTML('<html><body></body></html>');
+    Object.defineProperty(document, 'visibilityState', {value: 'visible', configurable: true});
+    const media = {matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn()};
+    Object.assign(window, {innerWidth: 1000, innerHeight: 800, matchMedia: () => media});
+    vi.stubGlobal('window', window);
+    vi.stubGlobal('document', document);
+    vi.stubGlobal('Node', window.Node);
+    vi.stubGlobal('HTMLElement', window.HTMLElement);
+    const renderer = createRenderer<any, any>({
+      createElement: (tag, namespace) => markRaw(namespace === 'svg' ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag)),
+      createText: value => document.createTextNode(value),
+      createComment: value => document.createComment(value),
+      setText: (node, value) => {node.nodeValue = value;},
+      setElementText: (node, value) => {node.textContent = value;},
+      parentNode: node => node.parentNode,
+      nextSibling: node => node.nextSibling,
+      insert: (node, parent, anchor) => parent.insertBefore(node, anchor || null),
+      remove: node => node.remove(),
+      patchProp: (node, key, previous, value) => {
+        if (key.startsWith('on')) {const event = key.slice(2).toLowerCase(); if (previous) node.removeEventListener(event, previous); if (value) node.addEventListener(event, value);}
+        else if (key === 'style') Object.assign(node.style, value || {});
+        else if (value == null || value === false && !key.startsWith('aria-')) node.removeAttribute(key);
+        else node.setAttribute(key, String(value));
+      },
+    });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const app = renderer.createApp(FrenchAreaTranslator);
+    app.directive('ui-i18n', {});
+    app.mount(host);
+    const vm = (app as any)._instance.exposed as {beginSelection(): boolean};
+    try {
+      expect(vm.beginSelection()).toBe(true);
+      await nextTick();
+      expect(host.querySelector('.fr-area-kbd')?.textContent).toBe('Échap');
+      expect(host.querySelector('.fr-area-hint')?.textContent).toContain('Glisser pour sélectionner');
+      expect(host.querySelector('.fr-area-hint')?.textContent).toContain('Échap pour annuler');
+    } finally {
+      app.unmount();
+      host.remove();
+      vi.doUnmock('@/src/ui/i18n');
+    }
   });
 });

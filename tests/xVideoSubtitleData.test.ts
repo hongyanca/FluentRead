@@ -16,6 +16,7 @@ import {
   parseXVideoMediaVariants,
   createXVideoBridgeResourcePayload,
   isXVideoBridgeResourceUrl,
+  isSameXVideoPage,
   X_VIDEO_MEDIA_RESOURCES_MESSAGE,
   parseXVideoBridgeMessage,
 } from '@/src/features/video-subtitle/content/xVideoSubtitleData';
@@ -188,6 +189,11 @@ describe('X 视频字幕资源', () => {
   it('覆盖无效时间、无效属性、非法资源和无正文输入', () => {
     expect(parseWebVttSubtitleResponse('WEBVTT\n\n1\n00:xx --> 00:01.000\nx\n\n2\n00:00:01,000 --> 00:00:02,000\n')).toEqual([]);
     expect(parseXSubtitleResource('', 'https://video.twimg.com/a.m3u8')).toEqual({cues: [], resources: []});
+    expect(parseXSubtitleResource('unrecognized body', 'https://video.twimg.com/captions/a.m3u8')).toEqual({cues: [], resources: []});
+    expect(parseXSubtitleResource('#EXT-X-MEDIA:TYPE=SUBTITLES,LANGUAGE="en",URI="segment.vtt"', 'https://video.twimg.com/captions/a.m3u8'))
+      .toMatchObject({resources: [{url: 'https://video.twimg.com/captions/segment.vtt', languageCode: 'en'}]});
+    expect(parseXSubtitleResource('#EXTM3U\n\n#EXTINF:1,\nsegment.vtt', 'https://video.twimg.com/captions/a.m3u8'))
+      .toMatchObject({resources: [{url: 'https://video.twimg.com/captions/segment.vtt'}]});
     expect(parseXSubtitleResource('#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,URI="not a url"\n#EXTINF:x,\nnot-a-url', 'https://video.twimg.com/a.m3u8')).toEqual({cues: [], resources: []});
     expect(parseXSubtitleResource('#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,URI="captions/en.vtt"\n#EXTINF:1,\n#EXT-X-DISCONTINUITY\npart.vtt', 'http://video.twimg.com/a.m3u8')).toEqual({cues: [], resources: []});
     expect(parseXSubtitleResource('WEBVTT\n\n00:00:01.000 --> 00:00:02.000\ncue', 'https://video.twimg.com/a.vtt', 500)).toMatchObject({cues: [{startMs: 1000}]});
@@ -202,11 +208,67 @@ describe('X 视频字幕资源', () => {
     expect(cleanSubtitleText('  a   b<br> c ')).toBe('a b\nc');
     const originalDocument = (globalThis as {document?: unknown}).document;
     (globalThis as {document?: unknown}).document = {
-      createElement: () => ({innerHTML: '', value: '&decoded;'}),
+      createElement: () => {throw new Error('subtitle decoding must not create DOM');},
     };
-    expect(decodeHtmlEntities('&amp;')).toBe('&decoded;');
+    expect(decodeHtmlEntities('&amp;')).toBe('&');
+    expect(decodeHtmlEntities('&NotEqualTilde; &amp;lt;')).toBe('≂̸ &lt;');
     if (originalDocument === undefined) Reflect.deleteProperty(globalThis, 'document');
     else (globalThis as {document?: unknown}).document = originalDocument;
     expect(decodeHtmlEntities('&amp; &lt; &gt; &quot; &#39;', false)).toBe('& < > " \'');
+  });
+
+  it('recognizes same-origin X SPA routes, expanded GraphQL metadata operations, and tweetId extraction/forwarding', () => {
+    expect(isSameXVideoPage('https://x.com/home', 'https://x.com/cerebras/status/123456')).toBe(true);
+    expect(isSameXVideoPage('https://mobile.twitter.com/home', 'https://mobile.twitter.com/u/status/123456')).toBe(true);
+    expect(isSameXVideoPage('https://x.com/home', 'https://twitter.com/home')).toBe(false);
+    expect(isSameXVideoPage('http://x.com/home', 'http://x.com/home')).toBe(false);
+    expect(isSameXVideoPage('https://example.com/a', 'https://example.com/b')).toBe(false);
+    expect(isSameXVideoPage('not a url', 'https://x.com/home')).toBe(false);
+
+    for (const op of ['ExplorePage', 'CommunityTweetsTimeline', 'Likes', 'TweetResultsByRestIds', 'VideoTimeline']) {
+      expect(isXVideoMetadataUrl(`/i/api/graphql/hash/${op}`, 'https://mobile.x.com/home')).toBe(true);
+    }
+
+    const mp4A = 'https://video.twimg.com/ext_tw_video/1001/pu/vid/a.mp4';
+    const mp4B = 'https://video.twimg.com/ext_tw_video/1002/pu/vid/b.mp4';
+    const mp4C = 'https://video.twimg.com/ext_tw_video/1003/pu/vid/c.mp4';
+    const mp4D = 'https://video.twimg.com/ext_tw_video/1004/pu/vid/d.mp4';
+    const graphql = JSON.stringify({
+      entries: [
+        {expanded_url: 'https://x.com/cerebras', __typename: 'User', rest_id: '186070000000', id_str: '186070000001'},
+        {expanded_url: 'https://x.com/cerebras/status/186071111111/video/1', video_info: {variants: [{url: mp4A, content_type: 'video/mp4', bitrate: 256000}]}},
+        {source_status_id_str: '186072222222', video_info: {variants: [{url: mp4B, content_type: 'video/mp4'}]}},
+        {rest_id: '186073333333', legacy: {}, media: [{video_info: {variants: [{url: mp4C, content_type: 'video/mp4'}]}}]},
+        {rest_id: '186073333334', core: {}, media: [{video_info: {variants: []}}]},
+        {__typename: 'Tweet', rest_id: '186073333335', media: [{video_info: {variants: []}}]},
+        {id_str: '186074444444', extended_entities: {media: [{video_info: {variants: [{url: mp4D, content_type: 'video/mp4'}]}}]}},
+        {id_str: '186074444445', entities: {}, video_info: {variants: []}},
+        {id_str: '186074444446', full_text: 'hello', video_info: {variants: []}},
+      ],
+    });
+    const parsed = parseXVideoMediaVariants(graphql);
+    expect(parsed).toEqual(expect.arrayContaining([
+      {url: mp4A, bitrate: 256000, tweetId: '186071111111'},
+      {url: mp4B, tweetId: '186072222222'},
+      {url: mp4C, tweetId: '186073333333'},
+      {url: mp4D, tweetId: '186074444444'},
+    ]));
+
+    const bridged = parseXVideoBridgeMessage({
+      source: 'fluent-read',
+      type: X_VIDEO_MEDIA_RESOURCES_MESSAGE,
+      pageHref: 'https://x.com/home',
+      responseText: JSON.stringify([
+        {url: mp4A, bitrate: 256000, tweetId: '186071111111'},
+        {url: mp4B, tweetId: 'bad-id'},
+      ]),
+    }, {matchesPage: () => true, mediaSource: '', videoCount: () => 2});
+    expect(bridged).toEqual({
+      kind: 'media',
+      variants: [
+        {url: mp4A, bitrate: 256000, tweetId: '186071111111'},
+        {url: mp4B},
+      ],
+    });
   });
 });

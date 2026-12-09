@@ -409,13 +409,19 @@ describe('设置历史的具体修改时间线', () => {
     });
 
     it('统计、迁移标记和凭据不会进入修改摘要，不改变源快照', () => {
-        const before = {...baseConfig, count: 1, token: {openai: 'first-secret'}, customHeaders: {openai: 'Authorization: first-secret'}};
-        const after = {...baseConfig, count: 999, token: {openai: 'second-secret'}, customHeaders: {openai: 'Authorization: second-secret'}};
+        const before = {...baseConfig, count: 1, token: {openai: 'first-secret'}, customHeaders: {openai: 'Authorization: first-secret'},
+            privacyProtectionSecretTerms: ['synthetic-private-term-before']};
+        const after = {...baseConfig, count: 999, token: {openai: 'second-secret'}, customHeaders: {openai: 'Authorization: second-secret'},
+            privacyProtectionSecretTerms: ['synthetic-private-term-after']};
         const source = [{...entry(1), config: before as never}, {...entry(2), config: after as never}];
         const original = JSON.stringify(source);
         const timeline = buildConfigHistoryTimeline(source);
         expect(timeline[0].diff?.changeCount).toBe(0);
-        expect(JSON.stringify(timeline)).not.toContain('secret');
+        const serialized = JSON.stringify(timeline);
+        for (const value of ['first-secret', 'second-secret', ...before.privacyProtectionSecretTerms, ...after.privacyProtectionSecretTerms]) {
+            expect(serialized).not.toContain(value);
+        }
+        expect(timeline[0].config.privacyProtection.categories).toContain('secret');
         expect(JSON.stringify(source)).toBe(original);
     });
 
@@ -426,5 +432,49 @@ describe('设置历史的具体修改时间线', () => {
         expect(timeline[0].diff?.changeCount).toBe(3);
         expect(timeline[0].diff?.groups.map(group => group.id)).toEqual(['general', 'siteRules']);
         expect(buildConfigHistoryTimeline([entry(1), entry(2)])[0].diff?.changeCount).toBe(0);
+    });
+
+    it('敏感键缓存有界淘汰与就地凭据剥离保留数组和共享引用安全', async () => {
+        const {isSensitiveConfigKey} = await import('@/src/core/config/sensitiveKeys');
+        const {isBooleanMapping, normalizeStringList} = await import('@/src/core/config/model/clone');
+        // 超过 1024 个独立键触发有界淘汰，仍保持精确判定
+        for (let i = 0; i < 1030; i += 1) {
+            expect(isSensitiveConfigKey(`safeField_${i}`)).toBe(false);
+        }
+        expect(isSensitiveConfigKey('customApiToken')).toBe(true);
+        expect(isSensitiveConfigKey('requireApiKey')).toBe(false);
+        expect(isBooleanMapping({a: true, b: 'nope'})).toBe(false);
+        expect(normalizeStringList([42, '  ', 'openai', 'openai'])).toEqual(['openai']);
+
+        const sharedNested: Record<string, unknown> = {label: 'ok', apiSecret: 'hidden'};
+        const publicConfig = toPublicConfig({
+            ...baseConfig,
+            customList: [{secretKey: 'drop-me', title: 'keep'}, sharedNested, sharedNested],
+            aliasA: sharedNested,
+            aliasB: sharedNested,
+        });
+        expect((publicConfig as Record<string, unknown>).customList).toEqual([
+            {title: 'keep'},
+            {label: 'ok'},
+            {label: 'ok'},
+        ]);
+        expect((publicConfig as Record<string, unknown>).aliasA).toEqual({label: 'ok'});
+        expect((publicConfig as Record<string, unknown>).aliasB).toEqual({label: 'ok'});
+
+        const normalizedWithDiscovered = toPublicConfig({
+            ...baseConfig,
+            model: {openai: 'discovered-gpt-x', cozecom: 'legacy-model'},
+            discoveredModels: {openai: ['discovered-gpt-x']},
+            customModels: {openai: []},
+        });
+        expect(normalizedWithDiscovered.customModels.openai).toBeUndefined();
+        expect(normalizedWithDiscovered.model).not.toHaveProperty('cozecom');
+
+        const {configPatchValuesEqual} = await import('@/src/core/config/mutations');
+        const cyclicA: Record<string, unknown> = {flag: true};
+        cyclicA.self = cyclicA;
+        const cyclicB: Record<string, unknown> = {flag: true};
+        cyclicB.self = cyclicB;
+        expect(configPatchValuesEqual(cyclicA, cyclicB)).toBe(true);
     });
 });

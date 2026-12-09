@@ -4,6 +4,7 @@
  * 主要内容：规范化模型配置、实际语言与分模块精度诊断，统一生成停止、Worker 墙钟终止和请求预算，给出预计下载体积，拦截异常重复，把多声道 PCM 混音重采样并保守移除外侧数字静音。
  * 模块边界：只处理传入数据，不读取配置仓库、不调用浏览器音频设备，也不下载或初始化模型。
  */
+import type {VideoRecognitionMetadata} from '@/src/core/messaging/video';
 
 export const VIDEO_LOCAL_TRANSCRIPTION_MODELS = [
   {
@@ -33,17 +34,10 @@ export const VIDEO_LOCAL_TRANSCRIPTION_MODELS = [
 ] as const;
 
 export type VideoLocalTranscriptionModel = typeof VIDEO_LOCAL_TRANSCRIPTION_MODELS[number]['value'];
-export type VideoAiModelDtype = 'fp32' | 'q4' | 'q8';
+export type VideoAiModelDtype = NonNullable<VideoRecognitionMetadata['encoderDtype']>;
 
 /** 实际模型调用的诊断；语言 token 概率不能解释为字幕准确率。 */
-export interface VideoAiRecognitionMetadata {
-  detectedLanguage?: string;
-  languageConfidence?: number;
-  languageDetectionMs?: number;
-  encoderReuse?: boolean;
-  encoderDtype?: VideoAiModelDtype;
-  decoderDtype?: VideoAiModelDtype;
-}
+export type VideoAiRecognitionMetadata = VideoRecognitionMetadata;
 
 /** 消息边界只保留真实、有限的诊断值；缺失字段不补造检测结果。 */
 export function normalizeVideoAiRecognitionMetadata(value: unknown): VideoAiRecognitionMetadata {
@@ -185,6 +179,11 @@ export function resampleToWhisperAudio(
   if (!Number.isFinite(sourceSampleRate) || sourceSampleRate <= 0 || sourceSampleRate === targetSampleRate) {
     if (channelCount === 1 && channels[0].length === sourceLength) return channels[0].slice();
     const mono = new Float32Array(sourceLength);
+    if (channelCount === 2 && channels[0].length === sourceLength && channels[1].length === sourceLength) {
+      const left = channels[0], right = channels[1];
+      for (let index = 0; index < sourceLength; index += 1) mono[index] = (left[index] + right[index]) * 0.5;
+      return mono;
+    }
     for (let index = 0; index < sourceLength; index += 1) {
       let sample = 0;
       for (const channel of channels) sample += channel[index] || 0;
@@ -196,19 +195,47 @@ export function resampleToWhisperAudio(
   const outputLength = Math.max(1, Math.round(sourceLength * targetSampleRate / sourceSampleRate));
   const output = new Float32Array(outputLength);
   const ratio = sourceSampleRate / targetSampleRate;
-  for (let index = 0; index < output.length; index += 1) {
+  const maxIndex = sourceLength - 1;
+  if (channelCount === 1 && channels[0].length === sourceLength) {
+    const mono = channels[0];
+    for (let index = 0; index < outputLength; index += 1) {
+      const sourcePosition = index * ratio;
+      const leftIndex = sourcePosition >= maxIndex ? maxIndex : sourcePosition | 0;
+      const rightIndex = leftIndex < maxIndex ? leftIndex + 1 : maxIndex;
+      const fraction = sourcePosition - leftIndex;
+      const leftSample = mono[leftIndex];
+      output[index] = leftSample + (mono[rightIndex] - leftSample) * fraction;
+    }
+    return output;
+  }
+  if (channelCount === 2 && channels[0].length === sourceLength && channels[1].length === sourceLength) {
+    const left = channels[0], right = channels[1];
+    for (let index = 0; index < outputLength; index += 1) {
+      const sourcePosition = index * ratio;
+      const leftIndex = sourcePosition >= maxIndex ? maxIndex : sourcePosition | 0;
+      const rightIndex = leftIndex < maxIndex ? leftIndex + 1 : maxIndex;
+      const fraction = sourcePosition - leftIndex;
+      const leftSample = (left[leftIndex] + right[leftIndex]) * 0.5;
+      const rightSample = (left[rightIndex] + right[rightIndex]) * 0.5;
+      output[index] = leftSample + (rightSample - leftSample) * fraction;
+    }
+    return output;
+  }
+  const invChannels = 1 / channelCount;
+  for (let index = 0; index < outputLength; index += 1) {
     const sourcePosition = index * ratio;
-    const leftIndex = Math.min(Math.floor(sourcePosition), sourceLength - 1);
-    const rightIndex = Math.min(leftIndex + 1, sourceLength - 1);
+    const leftIndex = Math.min(Math.floor(sourcePosition), maxIndex);
+    const rightIndex = Math.min(leftIndex + 1, maxIndex);
     const fraction = sourcePosition - leftIndex;
     let leftSample = 0;
     let rightSample = 0;
-    for (const channel of channels) {
+    for (let c = 0; c < channelCount; c += 1) {
+      const channel = channels[c];
       leftSample += channel[leftIndex] || 0;
       rightSample += channel[rightIndex] || 0;
     }
-    leftSample /= channelCount;
-    rightSample /= channelCount;
+    leftSample *= invChannels;
+    rightSample *= invChannels;
     output[index] = leftSample + (rightSample - leftSample) * fraction;
   }
   return output;

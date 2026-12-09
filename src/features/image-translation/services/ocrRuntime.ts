@@ -1,80 +1,61 @@
 /**
  * @file src/features/image-translation/services/ocrRuntime.ts
- * 文件职责：将 Tesseract.js Worker 适配为图片翻译可调用的 OCR 服务，配置扩展内 worker/core 资源并按源语言串行执行识别或语言包预下载。
- * 主要内容：配置扩展语言资源、转发引擎任务进度与图片/圈选识别策略；保持竖排检测和空结果一次布局重试，坐标映回原图并按策略隔离有界缓存；合并同图在途任务并独立取消，预处理共用可取消的异步 PNG 编码；整图借用预检已解码图片，其他路径限时解码，绘制后立即释放自有源像素。
- * 模块边界：该文件是 Tesseract 基础设施边界，不保存下载状态、不翻译识别文本也不绘制图片；并发所有权由 ocrWorkerRuntime 管理，持久化由后台 repository 负责。
+ * 文件职责：将基于共享 ONNX Runtime Web 的 PaddleOCR 推理运行时适配为图片、圈选与扫描文档统一调用的 OCR 服务。
+ * 返回值隔离：缓存命中和在途共享均独立复制段落框及合并前的物理列框，调用方不能污染其他视图或后续清字坐标。
+ * 主要内容：解码并校验图片尺寸（复用调用方已解码的 HTMLImageElement 或按超时/取消安全加载），按 `image`/`area`/`document` 场景执行白边放大预处理与文档保真后处理，使用紧凑双通道 FNV-1a 指纹作为有界 LRU 完成缓存键并保留按原图长度的字节预算；同时导出 `recognizeDocumentImage` 供扫描 PDF 消费真实的 baseline、fontSize 与 documentReview；预下载入口准备 PaddleOCR 模型并回报真实字节进度，清除入口保留对历史 IndexedDB 缓存键的清理以回收旧版磁盘空间。
+ * 模块边界：不直接引入 Tesseract.js 或访问扩展 storage，不翻译识别文本也不绘制图片；底层推理队列与会话生命周期归 mangaOcr，历史缓存清理归 ocrModelCache。
  */
-import { createWorker, PSM, type Worker } from 'tesseract.js';
-import {
-    getAreaOcrImageSize,
-    getOcrImageSize,
-    getOcrLanguages,
-    normalizeOcrLines,
-    restoreOcrLineCoordinates,
-    type OcrLine,
-} from '@/src/features/image-translation/core';
-import { getImageOcrModelLanguages, type ImageOcrLanguageCode } from '@/src/features/image-translation/ocrLanguages';
+import type {NumericEvidenceOcrLine, OcrLine} from '@/src/features/image-translation/core';
+import {assertLocalOcrLanguageSupported, getImageOcrModelLanguages, type ImageOcrLanguageCode} from '@/src/features/image-translation/ocrLanguages';
 import type {DownloadProgress} from '@/src/core/download/progress';
+import type {DocumentOcrLayout} from './documentOcrPostProcess';
+import {hashOcrImageKey, preparePreprocessedOcrInput, restorePreprocessedOcrLines} from './ocrPreprocess';
+import {mangaOcrRuntime} from './mangaOcr';
+import {loadMangaOcrAssets, MANGA_OCR_MODEL_BYTES} from './mangaOcrAssets';
 import {removeOcrModelFiles} from './ocrModelCache';
-import {prefetchOcrModelFiles} from './ocrModelDownload';
-import { createOcrWorkerRuntime, type OcrWorkerPort } from './ocrWorkerRuntime';
-import {createSharedOcrTasks} from './sharedOcrTasks';
-import {encodeImageCanvas} from './imageEncoding';
-
-function extensionAsset(path: string): string {
-    const getRuntimeUrl = chrome.runtime.getURL as (assetPath: string) => string;
-    return getRuntimeUrl(`/fluent-read-ocr/${path}`);
-}
-
-type TesseractRecognitionResult = Awaited<ReturnType<Worker['recognize']>>;
-// 6.1.2 内置 core 在遍历语言 vector 时追加 CJK 模型声明的竖排子语言，会使迭代器失效并误读为「;」。
-// 所需语言（含 jpn_vert 等竖排模型）已由 getImageOcrModelLanguages 显式传入；初始化时关闭隐式子语言。
-// 上游同类修复：https://github.com/tesseract-ocr/tesseract/issues/4002；JS 类型未列出此 core 初始化参数。
-const OCR_INIT_CONFIG = {tessedit_load_sublangs: ''} as unknown as Parameters<typeof createWorker>[3];
-
-const ocrWorkerRuntime = createOcrWorkerRuntime<TesseractRecognitionResult>({
-    sparseTextMode: PSM.SPARSE_TEXT,
-    createWorker: async (languages, onProgress) => createWorker(languages.split('+'), 1, {
-        workerPath: extensionAsset('worker/worker.min.js'),
-        // 直接指向 SIMD + LSTM 内核：扩展支持的 Chrome/Edge（Offscreen 需 109+）与 Firefox 140+
-        // 均支持 WASM SIMD，且只使用 LSTM 引擎；不再打包永远不会被选中的非 SIMD 变体。
-        corePath: extensionAsset('core/tesseract-core-simd-lstm.wasm.js'),
-        cachePath: 'fluent-read-image-ocr',
-        // 不再把 traineddata 打进扩展；Tesseract.js 会从 jsDelivr 按需下载，
-        // 并将解压后的语言包缓存到 Offscreen Document 的 IndexedDB。
-        // Offscreen 页面拥有扩展源，直接加载本地 worker 可避免 Blob Worker 的 CSP/源限制。
-        workerBlobURL: false,
-        // SDK 已用原始原因拒绝对应任务 Promise；交由 runtime/调用者处理，避免消息回调再抛全局错误。
-        errorHandler: () => {},
-        logger: message => {
-            if (message.status === 'recognizing text') onProgress(message.progress, message.userJobId);
-        },
-    }, OCR_INIT_CONFIG) as unknown as Promise<OcrWorkerPort<TesseractRecognitionResult>>,
-});
+import {createOcrAbortError as abortRecognition, createSharedOcrTasks} from './sharedOcrTasks';
 
 const MAX_CACHED_OCR_IMAGES = 3;
 const MAX_CACHED_OCR_BYTES = 12 * 1024 * 1024;
 const OCR_IMAGE_DECODE_TIMEOUT_MS = 15_000;
-export type OcrRecognitionOptions = {profile?: 'image' | 'area'; onProgress?: (percent: number) => void; decodedImage?: HTMLImageElement};
-const sharedRecognition = createSharedOcrTasks<OcrLine[]>();
-const completedRecognitionCache = new Map<string, {lines: OcrLine[]; bytes: number}>();
+
+export type OcrRecognitionOptions = {
+    useCache?: boolean;
+    profile?: 'image' | 'area' | 'document';
+    documentLayout?: 'auto' | 'sparse';
+    onProgress?: (percent: number) => void;
+    decodedImage?: HTMLImageElement;
+    /** 已知非 SVG 图片尺寸时跳过重复 DOM Image 解码，直接交给底层识别运行时。 */
+    dimensions?: {width: number; height: number};
+    includeMangaNumericConfidence?: boolean;
+    skipImageEvidence?: boolean;
+};
+
+type RecognitionViews = {ordinary: OcrLine[]; manga: NumericEvidenceOcrLine[]};
+
+const sharedRecognition = createSharedOcrTasks<RecognitionViews>();
+const completedRecognitionCache = new Map<string, {views: RecognitionViews; bytes: number}>();
 let cachedRecognitionBytes = 0;
+let uncachedRecognitionSequence = 0;
 
-function abortRecognition(): Error {
-    const error = new Error('图片 OCR 请求已取消');
-    error.name = 'AbortError';
-    return error;
+function copyOcrLines(lines: NumericEvidenceOcrLine[]): NumericEvidenceOcrLine[] {
+    return lines.map(line => ({
+        ...line,
+        bbox: {...line.bbox},
+        ...(line.sourceBoxes ? {sourceBoxes: line.sourceBoxes.map(box => ({...box}))} : {}),
+        ...(line.ruby ? {ruby: line.ruby.map(item => ({...item, bbox: {...item.bbox}}))} : {}),
+    }));
 }
 
-function copyOcrLines(lines: OcrLine[]): OcrLine[] {
-    return lines.map(line => ({...line, bbox: {...line.bbox}}));
-}
-
-function cacheRecognition(key: string, lines: OcrLine[]): void {
-    const bytes = key.length * 2 + lines.reduce((total, line) => total + line.text.length * 2 + 64, 0);
+function cacheRecognition(key: string, views: RecognitionViews, sourceKeyChars: number): void {
+    const lines: NumericEvidenceOcrLine[] = [...views.ordinary, ...views.manga];
+    const bytes = sourceKeyChars * 2 + lines.reduce((total, line) => total + line.text.length * 2 + 64, 0);
     if (bytes > MAX_CACHED_OCR_BYTES) return;
     // 同键在途任务已合并，完成缓存命中直接返回，因此这里只会写入新条目。
-    completedRecognitionCache.set(key, {lines: copyOcrLines(lines), bytes});
+    completedRecognitionCache.set(key, {
+        views: {ordinary: copyOcrLines(views.ordinary), manga: copyOcrLines(views.manga)},
+        bytes,
+    });
     cachedRecognitionBytes += bytes;
     while (completedRecognitionCache.size > MAX_CACHED_OCR_IMAGES || cachedRecognitionBytes > MAX_CACHED_OCR_BYTES) {
         const oldestKey = completedRecognitionCache.keys().next().value!;
@@ -113,104 +94,123 @@ function loadOcrImage(image: string, signal?: AbortSignal): Promise<HTMLImageEle
     });
 }
 
-async function prepareOcrImage(image: string, profile: 'image' | 'area', signal?: AbortSignal, decodedImage?: HTMLImageElement) {
-    const source = decodedImage ?? await loadOcrImage(image, signal);
-    try {
-        if (signal?.aborted) throw abortRecognition();
-        const sourceWidth = source.naturalWidth || source.width;
-        const sourceHeight = source.naturalHeight || source.height;
-        const size = profile === 'area'
-            ? getAreaOcrImageSize(sourceWidth, sourceHeight)
-            : {...getOcrImageSize(sourceWidth, sourceHeight), padding: 0};
-        let recognitionImage = image;
-        // 页面已解码的 AVIF/WebP 等格式不一定被 Tesseract 内核支持；复用位图转为 PNG，尺寸和坐标不变。
-        const needsRasterEncoding = /^data:image\//iu.test(image) && !/^data:image\/(?:png|jpeg|jpg)[;,]/iu.test(image);
-        if (needsRasterEncoding || size.padding || size.width !== sourceWidth || size.height !== sourceHeight) {
-            const canvas = document.createElement('canvas');
-            try {
-                canvas.width = size.width + size.padding * 2;
-                canvas.height = size.height + size.padding * 2;
-                const context = canvas.getContext('2d');
-                if (!context) throw new Error('浏览器不支持图片处理');
-                if (size.padding) {
-                    context.fillStyle = '#ffffff';
-                    context.fillRect(0, 0, canvas.width, canvas.height);
-                }
-                context.imageSmoothingEnabled = true;
-                context.imageSmoothingQuality = 'high';
-                context.drawImage(source, size.padding, size.padding, size.width, size.height);
-                // 本次画布已拥有像素；只释放自己解码的源，调用方借出的源仍用于后续重绘。
-                if (!decodedImage) source.src = '';
-                recognitionImage = await encodeImageCanvas(canvas, signal);
-            } finally {
-                // 绘制或编码失败也释放像素；不与 OCR WebAssembly 长期并存。
-                canvas.width = 0;
-                canvas.height = 0;
-            }
-        }
-        return {recognitionImage, sourceWidth, sourceHeight, size};
-    } finally {
-        // drawImage 和编码完成后即可释放解码源，不等远端/Worker 识别结束。
-        if (!decodedImage) source.src = '';
-    }
-}
-
 export async function recognizeImage(
     image: string,
     sourceLanguage: string,
     signal?: AbortSignal,
     options: OcrRecognitionOptions = {},
-): Promise<OcrLine[]> {
+): Promise<NumericEvidenceOcrLine[]> {
     if (signal?.aborted) throw abortRecognition();
-    const packs = getOcrLanguages(sourceLanguage);
-    const models = getImageOcrModelLanguages(packs);
-    const languages = models.join('+');
-    // PSM 11 不做竖排判定，会把竖列逐行横读成乱序；PSM 12 在同样的稀疏分割上按版面判定方向，
-    // 竖排页交给 *_vert 模型，横排页结果与 PSM 11 一致。缺少 osd 模型只跳过文字方向旋转检测。
-    const layoutMode = models.length > packs.length ? PSM.SPARSE_TEXT_OSD : undefined;
+    assertLocalOcrLanguageSupported(sourceLanguage);
     const profile = options.profile ?? 'image';
-    const cacheKey = `${profile}\0${languages}\0${image}`;
-    const cached = completedRecognitionCache.get(cacheKey);
+    const documentLayout: DocumentOcrLayout = options.documentLayout ?? 'auto';
+    const skipImageEvidence = options.skipImageEvidence ?? profile !== 'image';
+    const layoutSuffix = profile === 'document' ? `:${documentLayout}` : '';
+    const cachePrefix = `${profile}${layoutSuffix}\0${sourceLanguage}\0`;
+    const cacheKey = `${cachePrefix}${hashOcrImageKey(image)}`;
+    const sourceKeyChars = cachePrefix.length + image.length;
+    const cached = options.useCache === false ? undefined : completedRecognitionCache.get(cacheKey);
     if (cached) {
         completedRecognitionCache.delete(cacheKey);
         completedRecognitionCache.set(cacheKey, cached);
-        return copyOcrLines(cached.lines);
+        return copyOcrLines(options.includeMangaNumericConfidence ? cached.views.manga : cached.views.ordinary);
     }
 
-    return copyOcrLines(await sharedRecognition.run(cacheKey, async (signal, onProgress) => {
-        const {recognitionImage, sourceWidth, sourceHeight, size} = await prepareOcrImage(image, profile, signal, options.decodedImage);
-        if (signal?.aborted) throw abortRecognition();
-        const result = await ocrWorkerRuntime.recognize(recognitionImage, languages, signal, layoutMode, onProgress);
-        if (signal?.aborted) throw abortRecognition();
-        const readLines = (recognition: TesseractRecognitionResult) => restoreOcrLineCoordinates(
-            normalizeOcrLines(recognition.data.blocks), sourceWidth, sourceHeight, size.width, size.height, size.padding,
-        );
-        let lines = readLines(result);
-        if (lines.length === 0 && (profile === 'area' || (sourceWidth <= 1000 && sourceHeight <= 500))) {
-            // 圈选与小图片空结果才尝试单块分割，不给大型整页翻倍耗时，不降低噪声阈值。
-            const fallback = await ocrWorkerRuntime.recognize(recognitionImage, languages, signal, PSM.SINGLE_BLOCK);
-            if (signal?.aborted) throw abortRecognition();
-            lines = readLines(fallback);
+    // 显式重识别或借用调用方 decodedImage 时使用独立操作身份，不跨调用共享外部图像生命周期。
+    const operationKey = options.useCache === false || options.decodedImage ? `${cacheKey}\0fresh:${++uncachedRecognitionSequence}` : cacheKey;
+    const canReuseKnownDimensions = !options.decodedImage
+        && options.dimensions !== undefined
+        && !/^data:image\/svg\+xml[;,]/iu.test(image);
+    const views = await sharedRecognition.run(operationKey, async (taskSignal, onProgress) => {
+        const source = canReuseKnownDimensions
+            ? undefined
+            : options.decodedImage ?? await loadOcrImage(image, taskSignal);
+        try {
+            if (taskSignal.aborted) throw abortRecognition();
+            const sourceWidth = source ? (source.naturalWidth || source.width) : options.dimensions!.width;
+            const sourceHeight = source ? (source.naturalHeight || source.height) : options.dimensions!.height;
+            if (!Number.isFinite(sourceWidth) || !Number.isFinite(sourceHeight) || sourceWidth <= 0 || sourceHeight <= 0) {
+                throw new Error('图片尺寸无效');
+            }
+            const preprocessed = preparePreprocessedOcrInput(image, source, sourceWidth, sourceHeight, profile, documentLayout);
+            try {
+                const mangaProfile: 'image' | 'document' = profile === 'document' ? 'document' : 'image';
+                const extraOptions = profile === 'document'
+                    ? {skipImageEvidence: true, documentLayout}
+                    : skipImageEvidence
+                        ? {skipImageEvidence: true}
+                        : undefined;
+                const rawRegions = await mangaOcrRuntime.recognize(
+                    preprocessed.image,
+                    sourceLanguage,
+                    preprocessed.width,
+                    preprocessed.height,
+                    taskSignal,
+                    (_stage, percent) => {
+                        if (typeof percent === 'number') onProgress(percent);
+                    },
+                    preprocessed.plan.needsTransform ? undefined : source,
+                    mangaProfile,
+                    ...(extraOptions ? [extraOptions] : []),
+                );
+                if (taskSignal.aborted) throw abortRecognition();
+                const regions = restorePreprocessedOcrLines(rawRegions, sourceWidth, sourceHeight, preprocessed.plan);
+                const ordinary = regions.filter(line => !line.guardOnly);
+                const resultViews: RecognitionViews = {ordinary, manga: regions};
+                // 空结果不是稳定成功；用户重试时应重新识别，避免暂时失败被负缓存永久复用。
+                if (options.useCache !== false && ordinary.some(line => line.text.trim())) {
+                    cacheRecognition(cacheKey, resultViews, sourceKeyChars);
+                }
+                return resultViews;
+            } finally {
+                preprocessed.dispose();
+            }
+        } finally {
+            if (source && !options.decodedImage) source.src = '';
         }
-        // 空结果不是稳定成功；用户重试时应重新识别，避免暂时失败被负缓存永久复用。
-        if (lines.length > 0) cacheRecognition(cacheKey, lines);
-        return lines;
-    }, signal, options.onProgress));
+    }, signal, options.onProgress);
+    return copyOcrLines(options.includeMangaNumericConfidence ? views.manga : views.ordinary);
+}
+
+/** 扫描文档专用公开识别入口：强制启用 document 保真管线，返回含 baseline、fontSize 与 documentReview 的行列表。 */
+export function recognizeDocumentImage(
+    image: string,
+    sourceLanguage: string,
+    signal?: AbortSignal,
+    options: Omit<OcrRecognitionOptions, 'profile' | 'includeMangaNumericConfidence'> = {},
+): Promise<OcrLine[]> {
+    return recognizeImage(image, sourceLanguage, signal, {
+        ...options,
+        profile: 'document',
+        documentLayout: options.documentLayout ?? 'auto',
+    });
 }
 
 export async function downloadImageOcrLanguages(
-    languages: ImageOcrLanguageCode[],
+    _languages: ImageOcrLanguageCode[],
     signal?: AbortSignal,
     onProgress?: (progress: DownloadProgress) => void,
 ): Promise<void> {
-    const models = getImageOcrModelLanguages(languages);
-    // Tesseract.js 自己下载时不回报字节数；先带进度地写好缓存，随后的加载直接命中缓存并验证模型可用。
-    await prefetchOcrModelFiles(models, {signal, onProgress});
-    await ocrWorkerRuntime.ensureLanguages(models, signal);
+    if (signal?.aborted) throw abortRecognition();
+    await loadMangaOcrAssets(
+        signal,
+        percent => onProgress?.({
+            loaded: Math.round(percent * MANGA_OCR_MODEL_BYTES / 100),
+            total: MANGA_OCR_MODEL_BYTES,
+        }),
+    );
 }
 
+/** 清理历史 Tesseract IndexedDB 缓存文件并清空完成缓存，帮助升级用户回收磁盘空间。 */
 export async function removeImageOcrLanguages(languages: ImageOcrLanguageCode[]): Promise<void> {
-    await ocrWorkerRuntime.clearModels(() => removeOcrModelFiles(getImageOcrModelLanguages(languages)));
+    await removeOcrModelFiles(getImageOcrModelLanguages(languages));
+    completedRecognitionCache.clear();
+    cachedRecognitionBytes = 0;
+}
+
+/** 离屏页面退出时释放底层 OCR 会话与内存结果缓存。 */
+export function disposeImageOcrWorker(): void {
+    void mangaOcrRuntime.dispose().catch(() => undefined);
     completedRecognitionCache.clear();
     cachedRecognitionBytes = 0;
 }

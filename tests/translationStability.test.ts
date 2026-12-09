@@ -1,9 +1,13 @@
 import {collectLiveTranslationTextSlots, extractTranslationText, getCurrentTranslationCore} from '@/src/core/translation/public';
+import {identifyTextLanguage} from '@/src/core/language/identify';
+import {getSupplementalLanguageCandidate} from '@/src/core/language/supplement';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {parseHTML} from 'linkedom';
 import {
     canKeepTranslationAttempt,
+    extractCandidateSourceText,
     getCurrentTranslationStateSourceSnapshot,
+    getCurrentTranslationStateTextNodes,
     createCurrentTranslationStateSourceSnapshotBatch,
     createTranslationMutationStabilityChecks,
     createAcceptedUnchangedCompletion,
@@ -19,6 +23,7 @@ import {
     isTranslationArtifactCurrent,
     isTranslationCandidateCurrent,
     isTranslationStateCandidateCurrent,
+    isTranslationStateSourceCurrent,
     mutationTouchesCurrentTranslationArtifact,
     reboundLiveTextResult,
     statefulSourceAndTextSlotsAreCurrent,
@@ -28,6 +33,7 @@ import {
     discardTranslation,
     getTranslationState,
     markTranslationComplete,
+    setSingleTextSlotHosts,
     restoreTranslation,
     getTranslationOverflowGenerationIdentity,
     getTranslationSourceStructureSignature,
@@ -65,6 +71,30 @@ function childListRecord(
 }
 
 describe('动态翻译稳定性判定', () => {
+    it('来源 HTML 回退复验保留图片与相对链接原属性、实时 Text 身份及宿主节点', () => {
+        const {document} = parseHTML('<html><body><p id="owner"><a href="../paper">Source text.</a>' +
+            '<img src="../icon.png" srcset="../icon@2x.png 2x"></p></body></html>');
+        const owner = document.querySelector<HTMLElement>('#owner')!;
+        const link = owner.querySelector('a')!;
+        const image = owner.querySelector('img')!;
+        const source = link.firstChild as Text;
+        const current = state({phase: 'translated', sourceText: 'Source text.', sourceHTML: owner.innerHTML,
+            sourceTextNodes: [source], sourceStructureSignature: undefined});
+        const wrapper = document.createElement('span');
+        wrapper.className = 'fluent-read-bilingual-content'; wrapper.setAttribute('data-fr-translation-owned', 'true');
+        wrapper.textContent = '译文'; owner.appendChild(wrapper);
+        const before = owner.outerHTML;
+        expect(statefulSourceAndTextSlotsAreCurrent(owner, current)).toBe(true);
+        expect(owner.outerHTML).toBe(before);
+        expect(current.sourceTextNodes).toEqual([source]);
+        expect(owner.querySelector('a')).toBe(link); expect(owner.querySelector('img')).toBe(image);
+        expect(link.getAttribute('href')).toBe('../paper');
+        expect(image.getAttribute('srcset')).toBe('../icon@2x.png 2x');
+        image.setAttribute('src', '../changed-icon.png');
+        expect(statefulSourceAndTextSlotsAreCurrent(owner, current)).toBe(false);
+        expect(link.firstChild).toBe(source); expect(image.parentElement).toBe(owner);
+    });
+
     it('单个直接文本重挂时只遍历一次，并同时取得规范化原文与精确槽身份', () => {
         const {document} = parseHTML('<html><body><p>  Read\n the source.  </p></body></html>');
         const owner = document.querySelector<HTMLElement>('p')!;
@@ -102,6 +132,24 @@ describe('动态翻译稳定性判定', () => {
         expect(isTranslationCandidateCurrent(candidate)).toBe(true);
         owner.remove();
         expect(isTranslationCandidateCurrent(candidate)).toBe(false);
+    });
+
+    it('先前自动外壳许可不适用于当前页面时，同值来源也不能提供重绑文本槽', () => {
+        const {document} = parseHTML('<html><body><main><p>Readable public source.</p></main></body></html>');
+        const owner = document.querySelector<HTMLElement>('p')!;
+        const source = owner.firstChild as Text;
+        const current = state({sourceText: source.data});
+        expect(isTranslationStateSourceCurrent(owner, current)).toBe(true);
+        expect(getCurrentTranslationStateTextNodes(owner, current)).toEqual([source]);
+
+        // 当前普通页面没有原自动站点的授权；原文相同不能把过期能力降级成手动外壳例外。
+        const previousAutomatic = state({sourceText: source.data,
+            allowTopLevelApplicationShell: true, applicationShellPolicyId: 'mastodon'});
+        expect(isTranslationStateSourceCurrent(owner, previousAutomatic)).toBe(false);
+        expect(getCurrentTranslationStateTextNodes(owner, previousAutomatic)).toEqual([]);
+        source.data = 'The website replaced this public source.';
+        expect(isTranslationStateSourceCurrent(owner, current)).toBe(false);
+        expect(getCurrentTranslationStateTextNodes(owner, previousAutomatic)).toEqual([]);
     });
 
     it('视觉手动分块只要仍是已标记的合成段且挂在文档中就保持有效', () => {
@@ -268,6 +316,24 @@ describe('动态翻译稳定性判定', () => {
             if (!element.getAttribute('class')) element.removeAttribute('class');
         }
         expect(isTranslationArtifactCurrent(owner, marked)).toBe(true);
+    });
+
+    it('句子高亮的公式标记不会让双语译文被判为宿主篡改', () => {
+        const {document} = parseHTML('<html><body><p>source</p></body></html>');
+        const owner = document.querySelector<HTMLElement>('p')!;
+        const wrapper = document.createElement('span');
+        wrapper.className = 'fluent-read-bilingual-content';
+        wrapper.setAttribute('data-fr-translation-owned', 'true');
+        wrapper.innerHTML = '译文 <span class="katex">x</span>';
+        owner.appendChild(wrapper);
+        const snapshot = state({phase: 'translated', bilingualContent: wrapper,
+            bilingualHTML: wrapper.innerHTML, bilingualOuterHTML: wrapper.outerHTML,
+            bilingualContentTemplate: wrapper.cloneNode(true) as HTMLElement});
+        const formula = wrapper.querySelector('.katex')!;
+        formula.setAttribute('data-fr-bilingual-sentence-formula', 'true');
+        expect(isTranslationArtifactCurrent(owner, snapshot)).toBe(true);
+        formula.textContent = 'y';
+        expect(isTranslationArtifactCurrent(owner, snapshot)).toBe(false);
     });
 
     it.each([
@@ -1082,6 +1148,35 @@ describe('observer epoch 的真实 owner/state 与独立只读边界', () => {
 
 
 describe('仅译文合成段原文搬移回归', () => {
+    it('数字旁的仅译文槽保持稳定，真实来源变化仍会使其失效', () => {
+        const {document} = parseHTML('<html><body><div class="count"><span>0</span> Comments</div></body></html>');
+        const owner = document.querySelector<HTMLElement>('.count')!;
+        const count = owner.firstElementChild!.firstChild as Text;
+        const source = owner.lastChild as Text;
+        const host = document.createElement('span');
+        host.className = 'fluent-read-single-slot';
+        host.setAttribute('data-fr-translation-owned', 'true');
+        host.setAttribute('translate', 'no');
+        owner.insertBefore(host, source);
+        host.appendChild(source);
+        const current = state({mode: 'single', phase: 'translated', sourceText: 'Comments',
+            sourceTextNodes: [source], singleTextSlotHosts: [{host, source, sourceValue: ' Comments'}]});
+
+        expect(statefulSourceAndTextSlotsAreCurrent(owner, current)).toBe(true);
+        expect(isOwnSingleTextSlotMove(childListRecord(owner, [], [source]), owner, current)).toBe(true);
+        count.data = '1';
+        expect(statefulSourceAndTextSlotsAreCurrent(owner, current)).toBe(true);
+        count.data = 'New';
+        expect(statefulSourceAndTextSlotsAreCurrent(owner, current)).toBe(false);
+        count.data = '1';
+        const added = document.createTextNode(' added by the page');
+        host.appendChild(added);
+        expect(statefulSourceAndTextSlotsAreCurrent(owner, current)).toBe(false);
+        added.remove();
+        source.data = ' Replies';
+        expect(statefulSourceAndTextSlotsAreCurrent(owner, current)).toBe(false);
+    });
+
     it('Latest 原父移除与槽内加入均属于自身操作，真实内容变动仍需重译', () => {
         const {document} = parseHTML('<html><body><div><span data-fr-translation-segment="true"><a href="/releases/latest"><span class="Label">Latest</span></a></span></div></body></html>');
         const owner = document.querySelector<HTMLElement>('[data-fr-translation-segment]')!;
@@ -1240,9 +1335,10 @@ describe('重挂来源快照的祖先预算和隔离', () => {
 const completionUnitOwners = new Set<HTMLElement>();
 function beginCompletionUnit(
     markup = '<p id="completion">Read the same English source.</p>',
-    options: {mode?: 'bilingual' | 'single'; scope?: 'content' | 'all'; synthetic?: boolean; withoutSourceNodes?: boolean; shell?: boolean} = {},
+    options: {mode?: 'bilingual' | 'single'; scope?: 'content' | 'all'; synthetic?: boolean; withoutSourceNodes?: boolean; shell?: boolean; prepareDocument?: (document: Document) => void} = {},
 ) {
     const {document} = parseHTML('<html><body><main' + (options.shell ? ' translate="no"' : '') + '>' + markup + '</main></body></html>');
+    options.prepareDocument?.(document as unknown as Document);
     const owner = document.querySelector<HTMLElement>('#completion')!;
     const scope = options.scope ?? 'content';
     const core = getCurrentTranslationCore(scope);
@@ -1402,11 +1498,24 @@ describe('同值完成证据的真实来源与会话边界', () => {
         const chinese = beginCompletionUnit('<p id="completion">这是已经属于目标语言的完整中文句子。</p>');
         expect(captureCompletionUnit(chinese)).toBeUndefined();
         const english = beginCompletionUnit('<p id="completion">This paragraph explains how the translation extension keeps the original text and shows the translated sentence below it.</p>');
+        expect(identifyTextLanguage(english.state.sourceText).status).toBe('identified');
         expect(captureCompletionUnit(english, undefined, {excludedLanguages: ['en']})).toBeUndefined();
         for (const service of ['openai', 'unknown-client']) {
             expect(captureCompletionUnit(english, undefined, {service})).toBeUndefined();
         }
         expect(captureCompletionUnit(english)).toBeDefined();
+    });
+
+    it('符合补充检测资格的真实长未知正文同值回填不能认证为供应商完成结果', () => {
+        const source = 'Astronomical instruments capture electromagnetic radiation across distant interstellar regions enabling detailed spectroscopic measurements alongside sophisticated computational simulations.';
+        const fixture = beginCompletionUnit('<p id="completion">' + source + '</p>');
+        expect(fixture.state.sourceText).toBe(source);
+        expect(identifyTextLanguage(source).status).toBe('unknown');
+        expect(getSupplementalLanguageCandidate(source)).toBe('en');
+        expect(captureCompletionUnit(fixture, [source], {targetLanguage: 'en'})).toBeUndefined();
+        expect(captureCompletionUnit(fixture, [source])).toBeUndefined();
+        expect(getTranslationState(fixture.owner)).toBe(fixture.state);
+        expect(fixture.owner.textContent).toBe(source);
     });
 
     it('仅译文、按钮、合成段和多个真实槽均不提供 direct single-slot bilingual content 证据', () => {
@@ -1567,5 +1676,135 @@ describe('同值完成证据的真实来源与会话边界', () => {
         expect(completion.read().status).toBe('unavailable');
         artifact.remove();
         expect(completion.read().status).toBe('available');
+    });
+});
+
+// Regression for exact completion-source matching when clipboard feedback is
+// CSS-hidden. Provider output is controlled; no live-provider causation is assumed.
+describe('pubdev caption identical-result source boundary diagnostic', () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+        completionUnitOwners.forEach(owner => restoreTranslation(owner));
+        completionUnitOwners.clear();
+    });
+    const markup = '<h1 id="completion" class="title pub-monochrome-icon-hoverable">provider 6.1.5+1 ' +
+        '<span class="pkg-page-title-copy"><img data-copy-content="provider: ^6.1.5+1" tabindex="0">' +
+        '<div class="pkg-page-title-copy-feedback" style="display:none"><span class="code">provider: ^6.1.5+1</span> copied to clipboard</div></span></h1>';
+    function makeCaption() {
+        return beginCompletionUnit(markup, {prepareDocument(document) {
+            Object.defineProperty(document.defaultView!, 'getComputedStyle', {configurable: true,
+                value: (element: Element) => ({
+                    display: element.matches('.pkg-page-title-copy-feedback')
+                        ? (element as HTMLElement).style.display
+                        : ['SPAN', 'IMG'].includes(element.tagName) ? 'inline' : 'block',
+                    visibility: 'visible', position: 'static', overflow: 'visible', fontFamily: 'Arial',
+                })});
+        }});
+    }
+    it('real source accepts the clean identical caption but cannot certify the raw feedback-polluted query', () => {
+        const fixture = makeCaption();
+        const rawCloneSource = (fixture.owner.cloneNode(true).textContent || '').replace(/\s+/gu, ' ').trim();
+        expect(fixture.state.sourceText).toBe('provider 6.1.5+1');
+        expect(fixture.slots).toHaveLength(1);
+        expect(rawCloneSource).toBe('provider 6.1.5+1 provider: ^6.1.5+1 copied to clipboard');
+        const completion = finishCompletionUnit(fixture);
+        expect(completion.read()).toMatchObject({status: 'available', reason: 'accepted-result-identical',
+            sources: ['provider 6.1.5+1'], outputs: ['provider 6.1.5+1']});
+        expect(completion.read({source: rawCloneSource})).toEqual({status: 'unavailable', reason: 'no-current-accepted-completion'});
+        expect(fixture.owner.querySelector('[data-fr-translation-owned="true"]')).toBeNull();
+    });
+    it('copy-feedback becoming visible invalidates the clean historical receipt; exact source return can reuse it', () => {
+        const fixture = makeCaption(), completion = finishCompletionUnit(fixture);
+        const feedback = fixture.owner.querySelector<HTMLElement>('.pkg-page-title-copy-feedback')!;
+        const exactStyle = feedback.getAttribute('style')!;
+        expect(completion.read().status).toBe('available');
+        feedback.style.display = 'block';
+        expect(completion.read().status).toBe('unavailable');
+        feedback.setAttribute('style', exactStyle);
+        expect(completion.read()).toMatchObject({status: 'available', requestBoundary: 'accepted-same-session-result-reuse'});
+        expect(fixture.owner.querySelector('[data-fr-translation-owned="true"]')).toBeNull();
+    });
+});
+
+describe('仅译文 flex/grid 标签的候选范围复验', () => {
+    it.each(['flex', 'grid'])('%s 原文槽不会使 Latest 失去候选身份，恢复后可再次翻译', (display) => {
+        const {document, window} = parseHTML('<html><body><main><span id="latest">Latest</span></main></body></html>');
+        const owner = document.querySelector<HTMLElement>('#latest')!;
+        const source = owner.firstChild as Text;
+        const originalHTML = owner.innerHTML;
+        const descriptor = Object.getOwnPropertyDescriptor(window, 'getComputedStyle');
+        // 真实浏览器会把 flex/grid 的直接子项 blockify；linkedom 不计算布局。
+        Object.defineProperty(window, 'getComputedStyle', {configurable: true, value: (element: Element) => ({
+            display: element === owner ? display : element.classList.contains('fluent-read-single-slot') ? 'block'
+                : element.localName === 'span' ? 'inline' : 'block',
+        })});
+        const core = getCurrentTranslationCore('content');
+        const render = () => {
+            const candidate = core.inspect(owner).candidate!;
+            expect(candidate).toMatchObject({element: owner, kind: 'content'});
+            const attempt = beginTranslation(owner, 'single', candidate.kind, false, 'Latest', [source], false, undefined, 'content')!;
+            const host = document.createElement('span');
+            host.className = 'fluent-read-single-slot';
+            host.setAttribute('data-fr-translation-owned', 'true');
+            host.setAttribute('translate', 'no');
+            owner.insertBefore(host, source);
+            host.appendChild(source);
+            setSingleTextSlotHosts(owner, [host]);
+            expect(markTranslationComplete(owner, attempt.state, attempt.generation, false)).toBe(true);
+            return {host, state: attempt.state};
+        };
+        try {
+            const current = render();
+            expect(statefulSourceAndTextSlotsAreCurrent(owner, current.state)).toBe(true);
+            for (let index = 0; index < 3; index += 1) {
+                expect(isTranslationStateCandidateCurrent(owner, current.state)).toBe(true);
+            }
+            expect(restoreTranslation(owner)).toBe(true);
+            expect(owner.innerHTML).toBe(originalHTML);
+            expect(owner.firstChild).toBe(source);
+            expect(current.host.isConnected).toBe(false);
+            const next = render();
+            expect(isTranslationStateCandidateCurrent(owner, next.state)).toBe(true);
+
+            // 真实新增正文块仍改变候选边界，不能因为存在自有槽而忽略。
+            const paragraph = document.createElement('p');
+            paragraph.textContent = 'A new readable paragraph.';
+            owner.appendChild(paragraph);
+            expect(isTranslationStateCandidateCurrent(owner, next.state)).toBe(false);
+            paragraph.remove();
+            expect(isTranslationStateCandidateCurrent(owner, next.state)).toBe(true);
+
+            // 来源修改和禁译仍拒绝原候选；同字克隆不继承已验证槽身份。
+            source.data = 'Changed';
+            expect(isTranslationStateCandidateCurrent(owner, next.state)).toBe(false);
+            source.data = 'Latest';
+            owner.setAttribute('translate', 'no');
+            expect(isTranslationStateCandidateCurrent(owner, next.state)).toBe(false);
+            owner.removeAttribute('translate');
+            const clone = next.host.cloneNode(true);
+            next.host.replaceWith(clone);
+            expect(isTranslationStateCandidateCurrent(owner, next.state)).toBe(false);
+        } finally {
+            restoreTranslation(owner);
+            if (descriptor) Object.defineProperty(window, 'getComputedStyle', descriptor);
+            else Reflect.deleteProperty(window, 'getComputedStyle');
+        }
+    });
+
+    it('extractCandidateSourceText 覆盖 visualRange 缓存、Range 读取与异常回退', () => {
+        const {document} = parseHTML('<html><body><p id="v">Hello visual range</p></body></html>');
+        const owner = document.querySelector<HTMLElement>('#v')!;
+        const textNode = owner.firstChild as Text;
+        const core = getCurrentTranslationCore('content');
+        const visualRange = {startContainer: textNode, startOffset: 0, endContainer: textNode, endOffset: 5};
+        expect(extractCandidateSourceText({element: owner, kind: 'content', visualRange, visualSourceText: 'Cached'} as any, core, undefined)).toBe('Cached');
+        const createRangeOrig = document.createRange;
+        (document as any).createRange = () => ({setStart() {}, setEnd() {}, toString: () => 'Hello'});
+        expect(extractCandidateSourceText({element: owner, kind: 'content', visualRange} as any, core, undefined)).toBe('Hello');
+        (document as any).createRange = () => ({setStart() { throw new Error('detached'); }, setEnd() {}, toString: () => ''});
+        expect(extractCandidateSourceText({element: owner, kind: 'content', visualRange} as any, core, undefined)).toBe('');
+        (document as any).createRange = createRangeOrig;
+        expect(extractCandidateSourceText({element: owner, kind: 'content', manualChunk: true} as any, core, undefined)).toBe('Hello visual range');
+        expect(extractCandidateSourceText({element: owner, kind: 'content'} as any, core, undefined)).toBe('Hello visual range');
     });
 });

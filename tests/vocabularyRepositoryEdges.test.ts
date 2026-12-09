@@ -68,6 +68,19 @@ function cloneEntry(entry: VocabularyEntry, overrides: Partial<VocabularyEntry>)
   };
 }
 
+it('preserves a newer translation snapshot when the imported entry has newer unrelated metadata',async()=>{
+  const local=await repository.upsert(baseInput({translation:'newer local translation'}),NOW+100);
+  const incoming=cloneEntry(local,{id:'60000000-0000-4000-8000-000000000001',updatedAt:NOW+200,phonetic:'newer metadata',translations:{'zh-cn':{text:'older imported translation',updatedAt:NOW}}});
+  await repository.importData({format:VOCABULARY_BOOK_EXPORT_FORMAT,version:VOCABULARY_BOOK_EXPORT_VERSION,entries:[incoming],reviewLogs:[]},NOW+300);
+  expect((await repository.get(local.id))?.translations['zh-cn'].text).toBe('newer local translation');
+});
+it('does not attach ambiguous imported review IDs to an already existing entry',async()=>{
+  const local=await repository.upsert(baseInput(),NOW),id='60000000-0000-4000-8000-000000000002';
+  const common=cloneEntry(local,{id}),other=cloneEntry(local,{id,term:'Different',normalizedTerm:'Different',identityKey:'ignored'});
+  const result=await repository.importData({format:VOCABULARY_BOOK_EXPORT_FORMAT,version:VOCABULARY_BOOK_EXPORT_VERSION,entries:[common,other],reviewLogs:[]},NOW+100);
+  expect(result.inserted).toBe(1);expect((await repository.get(local.id))?.term).toBe('Common');
+});
+
 function reviewLog(
   id: string,
   entryId: string,
@@ -526,5 +539,18 @@ describe('vocabulary repository untrusted imports', () => {
     await expect(repository.getByTerm('en', 'rare')).resolves.toMatchObject({lapseCount: 2});
     await expect(repository.getByTerm('en', 'stable')).resolves.toMatchObject({reviewCount: 2});
     await expect(repository.getByTerm('en', 'zebra')).resolves.toMatchObject({lapseCount: 2});
+  });
+
+  it('batch-reads vocabulary entries in one read transaction with defensive clones and empty/missing handling', async () => {
+    expect(await repository.getBatch([])).toEqual({});
+    const first = await repository.upsert(baseInput({term: 'Alpha', translation: '甲'}), NOW);
+    const second = await repository.upsert(baseInput({term: 'Beta', translation: '乙'}), NOW + 1);
+    const batch = await repository.getBatch([first.id, first.id, second.id, 'missing-id']);
+    expect(Object.keys(batch).sort()).toEqual([first.id, second.id].sort());
+    expect(batch[first.id].term).toBe('Alpha');
+    expect(batch[second.id].term).toBe('Beta');
+    // Verify defensive clone
+    batch[first.id].term = 'Mutated';
+    expect((await repository.get(first.id))?.term).toBe('Alpha');
   });
 });

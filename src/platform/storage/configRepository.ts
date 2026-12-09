@@ -57,6 +57,21 @@ function isSessionKey(key: string): boolean {
     return key.startsWith('session:');
 }
 
+function sameEncryptedConfigRecord(
+    left: EncryptedConfigRecord | undefined,
+    right: EncryptedConfigRecord | undefined,
+): boolean {
+    if (left === right) return true;
+    if (!left || !right) return false;
+    return left.key === right.key
+        && left.updatedAt === right.updatedAt
+        && left.payload.format === right.payload.format
+        && left.payload.version === right.payload.version
+        && left.payload.algorithm === right.payload.algorithm
+        && left.payload.iv === right.payload.iv
+        && left.payload.ciphertext === right.payload.ciphertext;
+}
+
 export class EncryptedConfigRepository {
     readonly database: FluentReadConfigDatabase;
     private readonly encrypt: ConfigValueEncryptor;
@@ -111,7 +126,7 @@ export class EncryptedConfigRepository {
             // 清理必须在写事务中核对原密文，不能删除同键的后续替换记录。
             await this.database.transaction('rw', this.database.records, async () => {
                 const current = await this.database.records.get(key);
-                if (JSON.stringify(current) === JSON.stringify(record)) {
+                if (sameEncryptedConfigRecord(current, record)) {
                     await this.database.records.delete(key);
                 }
             });
@@ -135,11 +150,11 @@ export class EncryptedConfigRepository {
         const actual = record
             ? await this.decrypt(record.payload, keyMaterial, this.additionalData(key))
             : null;
-        if (JSON.stringify(actual) !== JSON.stringify(expectedValue)) return false;
+        if (actual !== expectedValue && JSON.stringify(actual) !== JSON.stringify(expectedValue)) return false;
         const payload = await this.encrypt(value, keyMaterial, this.additionalData(key));
         return this.database.transaction('rw', this.database.records, async () => {
             const current = await this.database.records.get(key);
-            if (JSON.stringify(current) !== JSON.stringify(record)) return false;
+            if (!sameEncryptedConfigRecord(current, record)) return false;
             await this.database.records.put({key, payload, updatedAt: this.now()});
             return true;
         });
@@ -199,34 +214,5 @@ export class EncryptedConfigRepository {
             await this.database.records.bulkPut(encryptedEntries);
             return true;
         });
-    }
-
-    /**
-     * 旧存储迁移先在事务外完成全部加密，再用一个 Dexie 事务只补齐缺失键。
-     * 任一加密或写入失败都不会留下半套迁移结果，已有 IndexedDB 数据永远优先。
-     */
-    async importMissing(entries: ReadonlyMap<string, unknown>): Promise<string[]> {
-        const encryptedEntries = await Promise.all([...entries].map(async ([key, value]) => ({
-            key,
-            payload: await this.encrypt(
-                value,
-                await this.keyMaterial(key),
-                this.additionalData(key),
-            ),
-            updatedAt: this.now(),
-        })));
-        const imported: string[] = [];
-        await this.database.transaction('rw', this.database.records, async () => {
-            for (const record of encryptedEntries) {
-                if (await this.database.records.get(record.key) !== undefined) continue;
-                await this.database.records.add(record);
-                imported.push(record.key);
-            }
-        });
-        return imported;
-    }
-
-    async getRawRecord(key: string): Promise<EncryptedConfigRecord | undefined> {
-        return this.database.records.get(key);
     }
 }

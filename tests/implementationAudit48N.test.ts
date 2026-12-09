@@ -1,3 +1,6 @@
+import {translationSnapshot} from './helpers/localInferenceFixtures';
+import {LOCAL_TRANSLATION_MODEL_IDS} from '@/src/core/config/localTranslation';
+let withProviderSnapshot: typeof import('./helpers/providerSnapshot').withProviderSnapshot;
 import {parseHTML} from 'linkedom';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import type {BrowserCapabilities} from '@/src/platform/browser/capabilities';
@@ -24,6 +27,7 @@ afterEach(() => {
 async function browserPort(browser: string, extensionDom?: boolean) {
     vi.resetModules();
     vi.stubEnv('BROWSER', browser);
+    ({withProviderSnapshot} = await import('./helpers/providerSnapshot'));
     const actual = await vi.importActual<typeof import('@/src/platform/browser/capabilities')>(
         '@/src/platform/browser/capabilities',
     );
@@ -47,7 +51,7 @@ async function browserPort(browser: string, extensionDom?: boolean) {
             expect(envelope.target).toBe('offscreen');
             callback(envelope.type === 'FLUENT_READ_OFFSCREEN_READY'
                 ? {success: true, ready: true}
-                : {success: true, result: 'translated locally'});
+                : {success: true, result: 'translated locally', ...translationSnapshot()});
         }),
     };
     const offscreen: OffscreenDocumentApi = {
@@ -67,7 +71,10 @@ describe('implementation audit 48 N: userscript local translation boundary', () 
         const {localTranslationOffscreenAdapter} = await import('@/src/platform/offscreen/localTranslation');
         const send = vi.spyOn(localTranslationOffscreenAdapter, 'translate');
         const {default: translate} = await import('@/src/providers/translation/local-translation');
-        await expect(translate({origin: 'Hello', sourceLanguage: 'en', targetLanguage: 'zh-Hans'}))
+        await expect(translate(withProviderSnapshot({origin: 'Hello', sourceLanguage: 'en', targetLanguage: 'zh-Hans'}, {
+    from: 'auto', to: 'zh-Hans', uiLanguage: 'en-US',
+    model: {localTranslation: 'Xenova/m2m100_418M'}, customModel: {},
+})))
             .rejects.toMatchObject({
                 message: '当前浏览器不支持本地模型翻译，请切换到其他翻译服务',
                 localTranslationErrorKey: 'settings.localTranslation.error.browser',
@@ -80,7 +87,10 @@ describe('implementation audit 48 N: userscript local translation boundary', () 
         const {localTranslationOffscreenAdapter} = await import('@/src/platform/offscreen/localTranslation');
         const send = vi.spyOn(localTranslationOffscreenAdapter, 'translate');
         const {default: translate} = await import('@/src/providers/translation/local-translation');
-        await expect(translate({origin: 'Hello', sourceLanguage: 'en', targetLanguage: 'zh-Hans'}))
+        await expect(translate(withProviderSnapshot({origin: 'Hello', sourceLanguage: 'en', targetLanguage: 'zh-Hans'}, {
+    from: 'auto', to: 'zh-Hans', uiLanguage: 'en-US',
+    model: {localTranslation: 'Xenova/m2m100_418M'}, customModel: {},
+})))
             .rejects.toMatchObject({localTranslationErrorKey: 'settings.localTranslation.error.browser'});
         expect(send).not.toHaveBeenCalled();
     });
@@ -89,8 +99,11 @@ describe('implementation audit 48 N: userscript local translation boundary', () 
         const port = await browserPort(browser);
         const {default: translate} = await import('@/src/providers/translation/local-translation');
         const controller = new AbortController();
-        await expect(translate({origin: 'Hello', sourceLanguage: 'en', targetLanguage: 'zh-Hans',
-            abortSignal: controller.signal, requestTimeoutMs: 12_000}))
+        await expect(translate(withProviderSnapshot({origin: 'Hello', sourceLanguage: 'en', targetLanguage: 'zh-Hans',
+            abortSignal: controller.signal, requestTimeoutMs: 12_000}, {
+    from: 'auto', to: 'zh-Hans', uiLanguage: 'en-US',
+    model: {localTranslation: 'Xenova/m2m100_418M'}, customModel: {},
+})))
             .resolves.toBe('translated locally');
         expect(port.messages.map(message => message.type))
             .toEqual(['FLUENT_READ_OFFSCREEN_READY', 'LOCAL_TRANSLATION_TRANSLATE']);
@@ -131,7 +144,7 @@ describe('implementation audit 48 N: userscript local translation boundary', () 
         expect(createElement).not.toHaveBeenCalled();
         expect(randomUUID).not.toHaveBeenCalled();
         expect(vi.getTimerCount()).toBe(0);
-        await expect(adapter.translate({text: 'Hello'})).resolves.toBe('translated locally');
+        await expect(adapter.translate({model:LOCAL_TRANSLATION_MODEL_IDS.m2m100,text:'Hello',sourceLanguage:'en',targetLanguage:'zh'})).resolves.toBe('translated locally');
         await expect(extensionDomClient.hasDocument()).resolves.toBe(true);
         expect(randomUUID).toHaveBeenCalledOnce();
         expect(port.messages[1]).toMatchObject({type: 'LOCAL_TRANSLATION_TRANSLATE', text: 'Hello'});
@@ -148,7 +161,7 @@ describe('implementation audit 48 N: userscript local translation boundary', () 
             translate: '本地翻译失败', prepare: '本地翻译模型下载失败', status: '无法读取本地翻译模型状态',
             pause: 'LOCAL_TRANSLATION_PAUSE_FAILED', remove: '本地翻译模型清除失败',
         }[operation];
-        const invoke = () => operation === 'translate' ? adapter.translate({text: 'Hello'})
+        const invoke = () => operation === 'translate' ? adapter.translate({model:LOCAL_TRANSLATION_MODEL_IDS.m2m100,text:'Hello',sourceLanguage:'en',targetLanguage:'zh'})
             : operation === 'status' ? adapter.status() : adapter[operation]('Xenova/m2m100_418M');
         for (const response of [{success: false, error: 'executor failed'}, {success: false, error: ''},
             {success: false, error: 42}, undefined]) {
@@ -156,7 +169,7 @@ describe('implementation audit 48 N: userscript local translation boundary', () 
                 callback((message as OffscreenMessage).type === 'FLUENT_READ_OFFSCREEN_READY'
                     ? {success: true, ready: true} : response);
             });
-            await expect(invoke()).rejects.toThrow(response?.error === 'executor failed' ? 'executor failed' : fallback);
+            await expect(invoke()).rejects.toThrow(response && typeof response.error === 'string' ? response.error || fallback : '响应消息格式无效');
         }
         expect(port.offscreen.createDocument).toHaveBeenCalledOnce();
     });

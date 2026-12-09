@@ -1,14 +1,18 @@
+import {siteRuleTextRows} from '@/src/core/i18n/messages/siteRules';
+import {createUiLanguageBundleFiles} from '@/src/core/i18n/bundles';
+import {translateSharedVideoModelText} from '@/src/features/settings/model/sharedVideoModelText';
 import {readdirSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {describe, expect, it} from 'vitest';
 import {createLegacyPatternSet, localizedLegacyPatterns} from '@/src/core/i18n/messages/legacy-patterns';
-import {createRuntimeFeedbackLegacyText, getRuntimeFeedbackSources} from '@/src/core/i18n/messages/runtime-feedback';
-import {createLegacyCorrectionText, getLegacyCorrectionSources} from '@/src/core/i18n/messages/legacy-corrections';
+import {createRuntimeFeedbackLegacyText, runtimeFeedbackRows} from '@/src/core/i18n/messages/runtime-feedback';
+import {createLegacyCorrectionText, correctionRows} from '@/src/core/i18n/messages/legacy-corrections';
 import {runtimeFeedbackPatterns} from '@/src/core/i18n/messages/runtime-feedback-patterns';
+import * as onboardingMessages from '@/src/core/i18n/messages/onboarding';
 
 import {
   DEFAULT_UI_LANGUAGE,
-  getUiLanguageBilingualLabel,
+  getUiLanguageBundlePath,
   getUiLanguageDisplayLabel,
   UI_LANGUAGE_OPTIONS,
   normalizeUiLanguage,
@@ -16,6 +20,7 @@ import {
   translate,
   translateLegacyText,
   registerUiLanguageBundle,
+  type UiLanguageBundle,
 } from '@/src/core/i18n';
 import {enUSLegacyText, enUSMessages} from '@/src/core/i18n/messages/en-US';
 import {esESLegacyText, esESMessages} from '@/src/core/i18n/messages/es-ES';
@@ -24,6 +29,7 @@ import {jaJPLegacyText, jaJPMessages} from '@/src/core/i18n/messages/ja-JP';
 import {koKRLegacyText, koKRMessages} from '@/src/core/i18n/messages/ko-KR';
 import {ruRULegacyText, ruRUMessages} from '@/src/core/i18n/messages/ru-RU';
 import {zhCNMessages} from '@/src/core/i18n/messages/zh-CN';
+import {zhTWLegacyText, zhTWMessages} from '@/src/core/i18n/messages/zh-TW';
 import {Config, normalizeConfig} from '@/src/core/config/model';
 import {translationLoadingStyleOptions} from '@/src/core/config/translationLoadingStyle';
 import {TRANSLATION_STYLE_PRESETS} from '@/src/core/config/translationAppearance';
@@ -37,12 +43,50 @@ import {renderContextMenuTitle} from '@/src/core/context-menu/presentation';
 import {navigationItems} from '@/src/features/settings/model/navigation';
 import {parseHotkey} from '@/src/core/hotkey';
 import {IMAGE_OCR_LANGUAGE_PACKS} from '@/src/features/image-translation/ocrLanguages';
-import {registerAllUiLanguageBundles} from '@/src/core/i18n/bundles';
+import {registerAllUiLanguageBundles} from './helpers/uiLanguageBundles';
+import {translateServiceLabel} from '@/src/core/i18n/serviceLabels';
 
 // 扩展运行时按需加载界面语言；本文件验证全部语言的文案契约，因此一次注册全部资源包。
 registerAllUiLanguageBundles();
 
 describe('界面 i18n 契约', () => {
+  it('两点选取的动态快捷键冲突说明翻译整句和实际占用功能名', () => {
+    const owners = ['鼠标悬停翻译', '全文翻译', '划词翻译', '圈选翻译', '段落复制', '局部翻译', '输入框翻译', '额外翻译方案'];
+    for (const language of ['en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'] as const) {
+      for (const owner of owners) {
+        const translatedOwner = translateLegacyText(owner, language);
+        expect(translatedOwner, `${language} ${owner}`).not.toBe(owner);
+        for (const source of [`快捷键已用于${owner}，请点击快捷键更换后使用`, `此快捷键已用于${owner}，请更换组合键`]) {
+          const result = translateLegacyText(source, language);
+          expect(result, `${language} ${source}`).not.toBe(source);
+          expect(result).toContain(translatedOwner);
+          if (language !== 'ja-JP') expect(result).not.toMatch(/[\u3400-\u9fff]/u);
+        }
+      }
+    }
+    expect(translateLegacyText('快捷键已用于段落复制，请点击快捷键更换后使用', 'en-US')).toBe('This shortcut is used for Paragraph copy. Click the shortcut to change it before use.');
+    expect(translateLegacyText('此快捷键已用于额外翻译方案，请更换组合键', 'en-US')).toBe('This shortcut is already used for Additional translation profile. Choose another combination.');
+  });
+
+  it('原型属性名既不是资源键也不是旧文案，不会被替换为原生函数或对象', () => {
+    for (const key of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+      for (const language of ['zh-CN', 'en-US', 'ja-JP'] as const) {
+        expect(translate(key, language)).toBe(key);
+        expect(translateLegacyText(`  ${key}  `, language)).toBe(`  ${key}  `);
+      }
+    }
+  });
+
+  it('Popup 站点规则的保存、暂停与网站范围反馈覆盖六种语言并保留用户域名', () => {
+    for (const language of ['en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'] as const) {
+      for (const text of ['自动翻译已暂停', '应用于此网站及其子域名，跳转后按新网站规则执行', '禁用会停止此网站的翻译，保留始终翻译偏好', '禁用优先于自动翻译', '恢复扩展后继续自动翻译', '请先恢复扩展', '无法读取当前网站，请重试']) {
+        const translated = translateLegacyText(text, language);expect(translated).not.toBe(text);if (language !== 'ja-JP') expect(translated).not.toMatch(/[\u3400-\u9fff]/u)
+      }
+      for (const text of ['未能保存 example.com 的网站设置，请重试', '已保存 example.com，恢复扩展后生效', 'example.com 已禁用扩展，无法开启始终翻译 · 恢复扩展后继续自动翻译']) {
+        const translated = translateLegacyText(text, language);expect(translated).toContain('example.com');expect(translated).not.toBe(text);if (language !== 'ja-JP') expect(translated).not.toMatch(/[\u3400-\u9fff]/u)
+      }
+    }
+  });
   it('配置云备份和 WebDAV 七种语言的键与插值一致，供应商可互换', () => {
     const languages = ['zh-CN', 'en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'] as const;
     const catalogs = languages.map(language => JSON.parse(readFileSync(join(process.cwd(), 'src/core/i18n/messages/cloud-backup', language + '.json'), 'utf8')).messages as Record<string, string>);
@@ -76,6 +120,7 @@ describe('界面 i18n 契约', () => {
   });
 
   const translatedCatalogs: ReadonlyArray<Readonly<Record<string, string>>> = [
+    zhTWMessages,
     enUSMessages,
     jaJPMessages,
     koKRMessages,
@@ -85,6 +130,7 @@ describe('界面 i18n 契约', () => {
   ];
 
   const translatedLegacyCatalogs = [
+    zhTWLegacyText,
     jaJPLegacyText,
     koKRLegacyText,
     frFRLegacyText,
@@ -98,9 +144,10 @@ describe('界面 i18n 契约', () => {
 
   it('完整本地化写作连接、配置与生成失败状态', () => {
     const errors = ["请先启用写作助手", "请在写作助手设置中选择一个 AI 服务", "请先选择写作模型", "请先在翻译服务中配置这个服务的 API Key", "请先输入草稿", "请先写下要求或提供参考内容", "已停止生成", "写作助手连接中断，请重试", "写作助手仅支持 Gmail 和 GitHub 的 Issue、Pull Request 回复页面", "写作助手已停用", "当前网站已禁用写作助手", "无效的写作请求", "正在处理其他写作请求，请稍后重试", "生成超时，请重试", "生成未完成，请重试", "模型没有返回正文，请重试", "对照译文未完整生成，请重试"];
-    for (const {value: language} of UI_LANGUAGE_OPTIONS.filter(item => item.value !== 'zh-CN')) {
+    for (const {value: language} of UI_LANGUAGE_OPTIONS.filter(item => item.value !== 'zh-CN' && item.value !== 'zh-TW')) {
       for (const error of errors) expect(translateLegacyText(error, language)).not.toBe(error);
     }
+    expect(translateLegacyText('请先启用写作助手', 'zh-TW')).toBe('請先啟用寫作助手');
   });
 
   it('Google Drive 同步完整翻译账号状态、差异数量与隐藏凭据预览', () => {
@@ -146,6 +193,7 @@ describe('界面 i18n 契约', () => {
   it('保留中文默认值，并只接受受支持的界面语言', () => {
     expect(DEFAULT_UI_LANGUAGE).toBe('zh-CN');
     expect(new Config().uiLanguage).toBe('zh-CN');
+    expect(normalizeUiLanguage('zh-TW')).toBe('zh-TW');
     expect(normalizeUiLanguage('en-US')).toBe('en-US');
     expect(normalizeUiLanguage('ja-JP')).toBe('ja-JP');
     expect(normalizeUiLanguage('ko-KR')).toBe('ko-KR');
@@ -193,14 +241,32 @@ describe('界面 i18n 契约', () => {
     expect(resolveUiLanguageFromLocale('fr-FR')).toBe('fr-FR');
     expect(resolveUiLanguageFromLocale('ru-RU')).toBe('ru-RU');
     expect(resolveUiLanguageFromLocale('zh-CN')).toBe('zh-CN');
-    expect(resolveUiLanguageFromLocale('zh-TW')).toBe('zh-CN');
+    expect(resolveUiLanguageFromLocale('zh-SG')).toBe('zh-CN');
+    expect(resolveUiLanguageFromLocale('zh-Hans')).toBe('zh-CN');
+    expect(resolveUiLanguageFromLocale('zh')).toBe('zh-CN');
+    expect(resolveUiLanguageFromLocale('zh-TW')).toBe('zh-TW');
+    expect(resolveUiLanguageFromLocale('zh-HK')).toBe('zh-TW');
+    expect(resolveUiLanguageFromLocale('zh-MO')).toBe('zh-TW');
+    expect(resolveUiLanguageFromLocale('zh-Hant')).toBe('zh-TW');
     expect(resolveUiLanguageFromLocale('es-ES')).toBe('es-ES');
     expect(resolveUiLanguageFromLocale(null)).toBe('zh-CN');
+    expect(resolveUiLanguageFromLocale('ar-EG')).toBe('zh-CN');
+    expect(resolveUiLanguageFromLocale('')).toBe('zh-CN');
     expect(options.to.slice(0, 8).map(item => item.label)).toEqual([
       '简体中文', '繁體中文', 'English', '日本語', '한국어', 'Français', 'Русский', 'Español',
     ]);
     expect(translate('settings.general.defaultTargetLanguage', 'zh-CN')).toBe('翻译语言');
     expect(translate('settings.general.defaultTargetLanguage', 'en-US')).toBe('Translation language');
+  });
+
+  it('繁體中文文案目录与旧文案映射不包含常见简繁误转词', () => {
+    const badTerms = /下划線|復習|重復|復用|失敗回覆公共接口/u;
+    const zhTWEntries = Object.entries(translatedCatalogs[0]);
+    expect(zhTWEntries.filter(([, value]) => badTerms.test(value))).toEqual([]);
+    expect(translate('settings.services.deeplx.endpointHelp', 'zh-TW')).toContain('失敗回退公共介面');
+    expect(translate('sentenceHighlight.lineColor', 'zh-TW')).toBe('底線顏色');
+    expect(translate('commandPalette.notice.actionFailed', 'zh-TW')).not.toBe('commandPalette.notice.actionFailed');
+    expect(translate('scenarioPresets.onboarding.saveFailed', 'zh-TW')).not.toBe('scenarioPresets.onboarding.saveFailed');
   });
 
   it('为目标语言选择器提供中文、英文和原生名称的组合标签', () => {
@@ -215,6 +281,10 @@ describe('界面 i18n 契约', () => {
       'Español / Spanish / 西班牙语',
     ]);
     expect(getMultilingualTargetLanguageLabel('de', 'Deutsch')).toBe('Deutsch / German / 德语');
+    expect(getMultilingualTargetLanguageLabel('pt', 'Português')).toBe('Português / Portuguese / 葡萄牙语');
+    expect(getMultilingualTargetLanguageLabel('it', 'Italiano')).toBe('Italiano / Italian / 意大利语');
+    expect(getMultilingualTargetLanguageLabel('ja', '日本語', 'es-ES')).toBe('Japonés / Japanese / 日本語');
+    expect(getMultilingualTargetLanguageLabel('ja', '日本語', 'de-DE')).toBe('日本語 / Japanese / 日语');
     expect(getMultilingualTargetLanguageLabel('ja', '日本語', 'en-US')).toBe('Japanese');
     expect(getMultilingualTargetLanguageLabel('unknown', 'Custom language', 'en-US')).toBe('Custom language');
     expect(getMultilingualTargetLanguageLabel('unknown', '自定义语言')).toBe('自定义语言');
@@ -223,6 +293,7 @@ describe('界面 i18n 契约', () => {
   it('所有界面语言均独立显示中文简繁译文名称，并识别历史别名', () => {
     const expectedChineseLabels = {
       'zh-CN': ['简体中文 / Simplified Chinese', '繁體中文 / Traditional Chinese'],
+      'zh-TW': ['簡體中文 / Simplified Chinese', '繁體中文 / Traditional Chinese'],
       'en-US': ['Simplified Chinese', 'Traditional Chinese'],
       'ja-JP': ['中国語（簡体字） / Simplified Chinese / 简体中文', '中国語（繁体字） / Traditional Chinese / 繁體中文'],
       'ko-KR': ['중국어 간체 / Simplified Chinese / 简体中文', '중국어 번체 / Traditional Chinese / 繁體中文'],
@@ -249,15 +320,15 @@ describe('界面 i18n 契约', () => {
     expect(getMultilingualTargetLanguageLabel('unknown')).toBe('unknown');
   });
 
-  it('完整本地化 Chrome 具体语言对准备流程及参数化状态', () => {
+  it('完整本地化浏览器语言包的简短状态、进度与操作', () => {
     const actionByLanguage = {
-      'zh-CN': '准备 Chrome 本地翻译',
-      'en-US': 'Prepare Chrome local translation',
-      'ja-JP': 'Chrome ローカル翻訳を準備',
-      'ko-KR': 'Chrome 로컬 번역 준비',
-      'fr-FR': 'Préparer la traduction locale de Chrome',
-      'ru-RU': 'Подготовить локальный перевод Chrome',
-      'es-ES': 'Preparar la traducción local de Chrome',
+      'zh-CN': '准备语言包',
+      'en-US': 'Prepare language pack',
+      'ja-JP': '言語パックを準備',
+      'ko-KR': '언어 팩 준비',
+      'fr-FR': 'Préparer le pack de langue',
+      'ru-RU': 'Подготовить языковой пакет',
+      'es-ES': 'Preparar el paquete de idioma',
     } as const;
     for (const [language, expectedAction] of Object.entries(actionByLanguage)) {
       expect(translate('settings.services.chromePreparation.action', language as keyof typeof actionByLanguage))
@@ -265,21 +336,16 @@ describe('界面 i18n 契约', () => {
       const status = translate(
         'settings.services.chromePreparation.statusDownloadingProgress',
         language as keyof typeof actionByLanguage,
-        {model: 'MODEL', percentage: 42, sourceLanguage: 'fr', targetLanguage: 'en'},
+        {percentage: 42},
       );
-      expect(status).toContain('MODEL');
       expect(status).toContain('42');
-      expect(status).toContain('fr');
-      expect(status).toContain('en');
-      expect(status).not.toMatch(/\{(?:model|percentage|sourceLanguage|targetLanguage)\}/u);
+      expect(status).not.toMatch(/\{\w+\}/u);
 
       const activationError = translate(
         'settings.services.chromePreparation.error.userActivationRequired',
         language as keyof typeof actionByLanguage,
-        {sourceLanguage: 'fr', targetLanguage: 'en'},
       );
-      expect(activationError).toContain('fr');
-      expect(activationError).toContain('en');
+      expect(activationError).toContain(expectedAction);
     }
 
     const englishChromeMessages = Object.entries(enUSMessages).filter(([key]) => (
@@ -290,7 +356,7 @@ describe('界面 i18n 契约', () => {
   });
 
   it.each(['en-US','ja-JP','ko-KR','fr-FR','ru-RU','es-ES'] as const)('图片翻译的准备与各阶段说明在 %s 中完整本地化', language => {
-    for (const source of ["首次使用需准备识别语言包，下载后自动继续", "正在准备识别语言包…", "正在读取图片…", "正在识别图片文字…", "正在翻译文字…", "正在生成译图…", "已翻译 · 点击恢复原图", "查看译图", "翻译设置已更改，请重试", "译图加载超时", "图片读取超时", "图片加载超时"]) {
+    for (const source of ["首次使用需准备识别语言包，下载后自动继续", "翻译中…", "首次准备中…", "排队中…", "识别内容仅供参考，请核对数字与专名", "正在准备识别语言包…", "正在读取图片…", "正在识别图片文字…", "正在翻译文字…", "正在生成译图…", "已翻译 · 点击恢复原图", "查看译图", "翻译设置已更改，请重试", "译图加载超时", "图片读取超时", "图片加载超时"]) {
       const translated = translateLegacyText(source, language);
       expect(translated).not.toBe(source);
       if (language !== 'ja-JP') expect(translated).not.toMatch(/[\u3400-\u9fff]/u);
@@ -331,10 +397,11 @@ describe('界面 i18n 契约', () => {
 
   it('提供可继续扩展的语言选择器和参数插值', () => {
     expect(UI_LANGUAGE_OPTIONS.map((item) => item.value)).toEqual([
-      'zh-CN', 'en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES',
+      'zh-CN', 'zh-TW', 'en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES',
     ]);
     expect(UI_LANGUAGE_OPTIONS.map((item) => getUiLanguageDisplayLabel(item.value, 'zh-CN'))).toEqual([
-      '中文 / Chinese',
+      '简体中文 / Simplified Chinese',
+      '繁體中文 / Traditional Chinese',
       'English / 英语',
       '日本語 / Japanese / 日语',
       '한국어 / Korean / 韩语',
@@ -343,7 +410,8 @@ describe('界面 i18n 契约', () => {
       'Español / Spanish / 西班牙语',
     ]);
     expect(UI_LANGUAGE_OPTIONS.map((item) => getUiLanguageDisplayLabel(item.value, 'en-US'))).toEqual([
-      'Chinese / 中文',
+      'Simplified Chinese / 简体中文',
+      'Traditional Chinese / 繁體中文',
       'English / 英语',
       'Japanese / 日本語',
       'Korean / 한국어',
@@ -351,16 +419,10 @@ describe('界面 i18n 契约', () => {
       'Russian / Русский',
       'Spanish / Español',
     ]);
-    expect(UI_LANGUAGE_OPTIONS.map((item) => getUiLanguageBilingualLabel(item.value))).toEqual([
-      '中文 / Chinese',
-      '英语 / English',
-      '日语 / Japanese',
-      '韩语 / Korean',
-      '法语 / French',
-      '俄语 / Russian',
-      '西班牙语 / Spanish',
-    ]);
     expect(getUiLanguageDisplayLabel('ja-JP', 'es-ES')).toBe('Japonés / Japanese / 日本語');
+    expect(getUiLanguageDisplayLabel('en-US')).toBe('English / 英语');
+    expect(getUiLanguageDisplayLabel('constructor' as never, 'en-US')).toBe('中文');
+    expect(getUiLanguageDisplayLabel('ja-JP', 'constructor' as never)).toBe('日本語 / Japanese / 日语');
     expect(translate('popup.current', 'en-US', {value: 'Ctrl'})).toBe('Current: Ctrl');
     expect(translate('popup.current', 'zh-CN', {value: 'Ctrl'})).toBe('当前：Ctrl');
     expect(translate('popup.current', 'es-ES', {value: 'Ctrl'})).toBe('Actual: Ctrl');
@@ -379,9 +441,9 @@ describe('界面 i18n 契约', () => {
     expect(translate('contextMenu.translatePage', 'en-US')).toBe('Translate the whole page');
     expect(renderContextMenuTitle(
         {menuItemId: 'preview', visible: true, action: 'translatePage',
-            title: {role: 'standalone', state: 'translate', withTargetLanguage: true, withShortcut: true}},
+            title: {role: 'standalone', state: 'translate', withTargetLanguage: false, withShortcut: true}},
         {language: 'en-US', targetLanguage: 'Simplified Chinese', shortcut: 'Alt+T'},
-    )).toBe('Translate the whole page');
+    )).toBe('Translate the whole page · Alt+T');
     expect(renderContextMenuTitle(
         {menuItemId: 'preview', visible: true, action: null,
             title: {role: 'standalone', state: 'enableSite', withTargetLanguage: false, withShortcut: false}},
@@ -389,9 +451,16 @@ describe('界面 i18n 契约', () => {
     )).toBe('Turn back on for this site');
     expect(Object.keys(enUSMessages).sort()).toEqual(Object.keys(zhCNMessages).sort());
     expect(Object.keys(esESMessages).sort()).toEqual(Object.keys(enUSMessages).sort());
-    for (const catalog of [jaJPMessages, koKRMessages, frFRMessages, ruRUMessages]) {
+    for (const catalog of [zhTWMessages, jaJPMessages, koKRMessages, frFRMessages, ruRUMessages]) {
       expect(Object.keys(catalog).sort()).toEqual(Object.keys(enUSMessages).sort());
     }
+    expect(translate('common.brand', 'zh-TW')).toBe('流暢閱讀');
+    expect(translate('popup.current', 'zh-TW', {value: 'Ctrl'})).toBe('目前：Ctrl');
+    expect(translate('settings.general.defaultTargetLanguage', 'zh-TW')).toBe('翻譯語言');
+    expect(translate('commandPalette.title', 'zh-TW')).toBe('全域命令面板');
+    expect(translate('scenarioPresets.settings.title', 'zh-TW')).toBe('情境預設');
+    const differingKeys = Object.keys(zhCNMessages).filter(key => zhTWMessages[key as keyof typeof zhTWMessages] !== zhCNMessages[key as keyof typeof zhCNMessages]);
+    expect(differingKeys.length).toBeGreaterThan(1500);
   });
 
   it('每种正式语言目录都完整，并保留相同的插值参数', () => {
@@ -406,13 +475,14 @@ describe('界面 i18n 契约', () => {
 
   it('用稳定 key 为七种语言提供完整的翻译加载动画文案', () => {
     const expectedStyleLabels = {
-      'zh-CN': ['柔和圆环', '简洁', '跳跃圆点', '行星轨道', '星光', '涟漪扩散', '起伏波形', '光线扫过', '流沙沙漏', '小彗星', '翻转方块', '弹跳小球', '打字光标', '扫描线', '信号柱'],
-      'en-US': ['Soft ring', 'Minimal', 'Bouncing dots', 'Planet orbit', 'Sparkle', 'Ripple pulse', 'Waveform', 'Light sweep', 'Hourglass', 'Little comet', 'Flip square', 'Bouncing ball', 'Typing cursor', 'Scan line', 'Signal bars'],
-      'ja-JP': ['やわらかなリング', 'シンプル', '跳ねるドット', '惑星の軌道', 'きらめき', '波紋パルス', '波形', '光のスイープ', '砂時計', '小さな彗星', '反転スクエア', '跳ねるボール', '入力カーソル', 'スキャンライン', '信号バー'],
-      'ko-KR': ['부드러운 원형', '간결', '통통 튀는 점', '행성 궤도', '별빛', '물결 펄스', '파형', '빛 쓸기', '모래시계', '작은 혜성', '뒤집는 사각형', '통통 튀는 공', '입력 커서', '스캔 라인', '신호 막대'],
-      'fr-FR': ['Anneau discret', 'Minimal', 'Points bondissants', 'Orbite planétaire', 'Étincelles', 'Ondulation', 'Forme d’onde', 'Balayage lumineux', 'Sablier', 'Petite comète', 'Carré retournant', 'Balle rebondissante', 'Curseur de saisie', 'Ligne de balayage', 'Barres de signal'],
-      'ru-RU': ['Мягкое кольцо', 'Минимальный', 'Прыгающие точки', 'Планетарная орбита', 'Искры', 'Пульсация волн', 'Волна', 'Световой проход', 'Песочные часы', 'Маленькая комета', 'Переворачивающийся квадрат', 'Прыгающий шарик', 'Курсор набора', 'Линия сканирования', 'Сигнальные полосы'],
-      'es-ES': ['Anillo suave', 'Minimalista', 'Puntos saltarines', 'Órbita planetaria', 'Destellos', 'Pulso de ondas', 'Forma de onda', 'Barrido de luz', 'Reloj de arena', 'Cometa pequeño', 'Cuadrado que gira', 'Pelota saltarina', 'Cursor de escritura', 'Línea de escaneo', 'Barras de señal'],
+      'zh-CN': ['柔和圆环', '简洁', '跳跃圆点', '行星轨道', '星光', '涟漪扩散', '起伏波形', '光线扫过', '流沙沙漏', '小彗星', '翻转方块', '弹跳小球', '打字光标', '扫描线', '信号柱', '闪耀星星', '彩虹桥', '彩虹光环', '彩色风车', '樱花旋转', '心动节拍', '糖果彩豆', '极光流转'],
+      'zh-TW': ['柔和圓環', '簡潔', '跳躍圓點', '行星軌道', '星光', '漣漪擴散', '起伏波形', '光線掃過', '流沙沙漏', '小彗星', '翻轉方塊', '彈跳小球', '打字游標', '掃描線', '信號柱', '閃耀星星', '彩虹橋', '彩虹光環', '彩色風車', '櫻花旋轉', '心動節拍', '糖果彩豆', '極光流轉'],
+      'en-US': ['Soft ring', 'Minimal', 'Bouncing dots', 'Planet orbit', 'Sparkle', 'Ripple pulse', 'Waveform', 'Light sweep', 'Hourglass', 'Little comet', 'Flip square', 'Bouncing ball', 'Typing cursor', 'Scan line', 'Signal bars', 'Golden star', 'Rainbow arch', 'Rainbow ring', 'Pinwheel', 'Sakura blossom', 'Heartbeat', 'Candy dots', 'Aurora glow'],
+      'ja-JP': ['やわらかなリング', 'シンプル', '跳ねるドット', '惑星の軌道', 'きらめき', '波紋パルス', '波形', '光のスイープ', '砂時計', '小さな彗星', '反転スクエア', '跳ねるボール', '入力カーソル', 'スキャンライン', '信号バー', 'きらめく星', '虹のアーチ', '虹色リング', 'カラフル風車', '桜の回転', 'ハートビート', 'キャンディドット', 'オーロラのゆらぎ'],
+      'ko-KR': ['부드러운 원형', '간결', '통통 튀는 점', '행성 궤도', '별빛', '물결 펄스', '파형', '빛 쓸기', '모래시계', '작은 혜성', '뒤집는 사각형', '통통 튀는 공', '입력 커서', '스캔 라인', '신호 막대', '반짝이는 별', '무지개 다리', '무지개 링', '알록달록 바람개비', '회전 벚꽃', '두근두근 하트', '캔디 컬러 점', '오로라 빛결'],
+      'fr-FR': ['Anneau discret', 'Minimal', 'Points bondissants', 'Orbite planétaire', 'Étincelles', 'Ondulation', 'Forme d’onde', 'Balayage lumineux', 'Sablier', 'Petite comète', 'Carré retournant', 'Balle rebondissante', 'Curseur de saisie', 'Ligne de balayage', 'Barres de signal', 'Étoile dorée', 'Arc-en-ciel', 'Anneau arc-en-ciel', 'Moulinet coloré', 'Fleur de cerisier', 'Battement de cœur', 'Pastilles bonbon', 'Lueur boréale'],
+      'ru-RU': ['Мягкое кольцо', 'Минимальный', 'Прыгающие точки', 'Планетарная орбита', 'Искры', 'Пульсация волн', 'Волна', 'Световой проход', 'Песочные часы', 'Маленькая комета', 'Переворачивающийся квадрат', 'Прыгающий шарик', 'Курсор набора', 'Линия сканирования', 'Сигнальные полосы', 'Золотая звезда', 'Радужная дуга', 'Радужное кольцо', 'Цветная вертушка', 'Цветок сакуры', 'Биение сердца', 'Конфетные бусины', 'Сияние авроры'],
+      'es-ES': ['Anillo suave', 'Minimalista', 'Puntos saltarines', 'Órbita planetaria', 'Destellos', 'Pulso de ondas', 'Forma de onda', 'Barrido de luz', 'Reloj de arena', 'Cometa pequeño', 'Cuadrado que gira', 'Pelota saltarina', 'Cursor de escritura', 'Línea de escaneo', 'Barras de señal', 'Estrella dorada', 'Arcoíris', 'Anillo arcoíris', 'Molinete de colores', 'Flor de cerezo', 'Latido', 'Caramelos saltarines', 'Brillo boreal'],
     } as const;
 
     for (const language of Object.keys(expectedStyleLabels) as Array<keyof typeof expectedStyleLabels>) {
@@ -490,7 +560,6 @@ describe('界面 i18n 契约', () => {
       {key: 'quickTranslation.defaultModel'},
       {key: 'quickTranslation.followServiceDefault'},
       {key: 'quickTranslation.followServiceDefaultModel', params: {model: 'Model'}},
-      {key: 'quickTranslation.serviceRestriction'},
       {key: 'quickTranslation.useDefaults'},
       {key: 'quickTranslation.profileUnavailable', params: {detail: 'English · Bilingual'}},
       {key: 'quickTranslation.profilePaused', params: {detail: 'English · Bilingual'}},
@@ -510,8 +579,6 @@ describe('界面 i18n 契约', () => {
       {key: 'quickTranslation.recordFirst'},
       {key: 'quickTranslation.setFirst'},
       {key: 'quickTranslation.selectionPrecedence'},
-      {key: 'quickTranslation.googleNotice'},
-      {key: 'quickTranslation.googleOnly'},
       {key: 'quickTranslation.conflictProfile', params: {group: 'Extra hover shortcuts'}},
       {key: 'quickTranslation.conflictProfilePopup', params: {group: 'Extra hover shortcuts'}},
       {key: 'quickTranslation.shortcutDisabled'},
@@ -549,9 +616,6 @@ describe('界面 i18n 契约', () => {
     expect(translate('quickTranslation.heading.hover', 'en-US')).toBe('More hover shortcuts');
     expect(translate('popup.quickTranslation.profileCount', 'ja-JP', {count: 3})).toContain('3');
 
-    for (const language of languages) {
-      expect(translate('quickTranslation.serviceRestriction', language)).not.toContain(' · ');
-    }
     const chineseProfileName = translate('quickTranslation.profileName', 'zh-CN', {
       action: translate('quickTranslation.action.hover', 'zh-CN'), index: 1, hotkey: 'Ctrl+T',
     });
@@ -840,6 +904,63 @@ describe('界面 i18n 契约', () => {
     expect(translateLegacyText('最多 8192 字符', 'es-ES')).toBe('Máximo 8192 caracteres');
   });
 
+  it('两点选取的设置、起终点和拒绝原因在六种外语中有真实译文', () => {
+    const sources = [
+      '两点选取',
+      '编辑两点选取快捷键',
+      '开启后按快捷键，再依次点击文字起点和终点，无需按住鼠标；完成自动退出，Esc 取消',
+      '请选择带 Ctrl、Alt 或 Shift 的组合键',
+      '点击文字起点',
+      '点击文字终点',
+      '未点中文字，请点击起点',
+      '未点中文字，请点击终点',
+      '起点与终点相同，请换一个位置',
+      '选区过长，请点击较近的终点',
+      '此范围不支持，请换一个终点',
+      '额外翻译方案',
+    ];
+    expect(runtimeFeedbackRows.filter(row => sources.includes(row[0]))).toEqual([]);
+    for (const source of sources) expect(correctionRows.filter(row => row[0] === source)).toHaveLength(1);
+    for (const language of ['en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'] as const) {
+      for (const source of sources) {
+        const localized = translateLegacyText(source, language);
+        expect(localized, `${language}: ${source}`).not.toBe(source);
+        if (language !== 'ja-JP') expect(localized, `${language}: ${source}`).not.toMatch(/[\u3400-\u9fff]/u);
+      }
+    }
+  });
+
+  it('两点选取复合提示翻译真实状态前缀与 Esc 后缀，并保留扫描占位数字', () => {
+    const cancelSuffixes = {
+      'en-US': 'Esc to cancel',
+      'ja-JP': 'Esc でキャンセル',
+      'ko-KR': 'Esc로 취소',
+      'fr-FR': 'Échap pour annuler',
+      'ru-RU': 'Esc — отмена',
+      'es-ES': 'Esc para cancelar',
+    } as const;
+    for (const language of Object.keys(cancelSuffixes) as Array<keyof typeof cancelSuffixes>) {
+      for (const source of ['点击文字起点', '点击文字终点', '未点中文字，请点击起点', '未点中文字，请点击终点',
+        '起点与终点相同，请换一个位置', '选区过长，请点击较近的终点', '此范围不支持，请换一个终点']) {
+        const localized = translateLegacyText(`${source} · Esc 取消`, language);
+        expect(localized).toBe(`${translateLegacyText(source, language)} · ${cancelSuffixes[language]}`);
+        expect(localized).not.toContain(source);
+        const spacedSource = ` \t${source} · Esc 取消\n`;
+        expect(translateLegacyText(spacedSource, language)).toBe(` \t${localized}\n`);
+        expect(translateLegacyText(spacedSource, 'zh-CN')).toBe(spacedSource);
+      }
+      for (const count of [0, 1, 12, 125, 987654321]) {
+        const source = `${count} · Esc 取消`;
+        const localized = `${count} · ${cancelSuffixes[language]}`;
+        expect(translateLegacyText(source, language)).toBe(localized);
+        expect(translateLegacyText(` \t${source}\n`, language)).toBe(` \t${localized}\n`);
+        expect(translateLegacyText(` \t${source}\n`, 'zh-CN')).toBe(` \t${source}\n`);
+      }
+    }
+    expect(translateLegacyText('点击文字起点 · Esc 取消', 'zh-CN')).toBe('点击文字起点 · Esc 取消');
+    expect(runtimeFeedbackRows.some(row => row[0] === '12 · Esc 取消')).toBe(false);
+  });
+
   it('人工校正容易发生语义误判的高频设置文案', () => {
     expect(translateLegacyText('日本語', 'en-US')).toBe('Japanese');
     expect(translateLegacyText('显示 FluentRead 字幕', 'ja-JP')).toBe('FluentRead 字幕を表示');
@@ -893,9 +1014,11 @@ describe('界面 i18n 契约', () => {
 
     const interfaceAppearanceCopy = [
       '界面与弹窗',
-      '从效率布局到传统色配色，选择适合自己的界面；也可以只留下常用栏目。',
+      '光影与材质',
+      '潮流与个性',
+      '东方与人文',
+      '极简与视界',
       '弹窗风格',
-      '风格只改变扩展界面的呈现，不影响网页翻译效果。',
       '快捷功能栏',
       '显示悬停、划词、图片、视频和文档等快捷入口。',
       '当前网站栏目',
@@ -909,10 +1032,12 @@ describe('界面 i18n 契约', () => {
       }
     }
     expect(translateLegacyText('界面与弹窗', 'en-US')).toBe('Interface and popup');
-    expect(translateLegacyText('默认风格', 'es-ES')).toBe('Estilo predeterminado');
-    expect(translateLegacyText('青花', 'en-US')).toBe('Blue and white (Qinghua)');
-    expect(translateLegacyText('水墨', 'ja-JP')).toBe('水墨（すいぼく）');
-    expect(translateLegacyText('传统色风格', 'fr-FR')).toBe('Couleurs traditionnelles chinoises');
+    expect(translateLegacyText('默认经典', 'en-US')).toBe('FluentRead Default');
+    expect(translateLegacyText('液态玻璃', 'en-US')).toBe('Liquid Glass');
+    expect(translateLegacyText('素净极简', 'en-US')).toBe('Swiss Minimal');
+    expect(translateLegacyText('建筑蓝图', 'en-US')).toBe('Blueprint Grid');
+    expect(translateLegacyText('宇治手账', 'ja-JP')).toBe('宇治抹茶手帳');
+    expect(translateLegacyText('潮流与个性', 'fr-FR')).toBe('Audacieux et pop');
   });
 
   it('把界面语言作为普通可迁移配置保留，并不触碰凭据边界', () => {
@@ -934,37 +1059,74 @@ describe('i18n 全量界面扫描', () => {
   it('Vue 文案和展示注册表在非中文界面有本地化结果', async () => {
     const {collectUiSourceCopy} = await import('../scripts/testing/i18n-source-audit.mjs');
     const audit = collectUiSourceCopy(process.cwd());
+    const extensionCopyOwners = new Set([
+      'src/app/document-translation/DocumentApp.vue',
+      'src/features/settings/ui/SiteAdaptationSettings.vue',
+    ]);
+    const extensionLegacyText = new Map(createUiLanguageBundleFiles().map(({relativeDest, contents}) =>
+      [relativeDest, (JSON.parse(contents) as UiLanguageBundle).legacyText]));
     // 固定的中英术语演示、语言自身名称和装饰图标不属于界面译文。
     const examples = new Set(['中文', 'A中', '語言', '言語', 'large language model → 大语言模型', 'source,target,tgt_lng large language model,大语言模型,zh-Hans']);
+    const readingPreviewFile = 'src/features/settings/ui/VideoSubtitleAppearanceSettings.vue';
+    // 日语原句用于固定排版示例；仅豁免该组件的这句话，并要求保留本地化的演示数据说明。
+    expect(readFileSync(join(process.cwd(), readingPreviewFile), 'utf8'))
+      .toMatch(/data-video-subtitle-reading-sample>\s*\{\{\s*t\('video\.readingAnnotation\.previewSample'\)\s*\}\}/u);
     const missing: string[] = [];
     for (const {source, files} of audit.sources) {
       if (examples.has(source)) continue;
+      if (source === '今日はいい天気ですね。' && files.length === 1 && files[0] === readingPreviewFile) continue;
       for (const locale of ['en-US', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'] as const) {
-        const result = translateLegacyText(source, locale);
-        if (/[\u3400-\u9fff]/u.test(result)) missing.push(`${locale} ${files.join(', ')}: ${source}`);
+        for (const file of files) {
+          // 共享目录文案只由扩展设置加载，按该组件实际使用的本地词典与公共回退共同验收。
+          const local = file === 'src/features/settings/ui/VideoLocalModelSettings.vue'
+            ? translateSharedVideoModelText(source, locale) : undefined;
+          const extension = extensionCopyOwners.has(file) ? extensionLegacyText.get(getUiLanguageBundlePath(locale))?.[source] : undefined;
+          const result = local ?? translateServiceLabel(source, locale) ?? extension ?? translateLegacyText(source, locale);
+          if (/[\u3400-\u9fff]/u.test(result)) missing.push(`${locale} ${file}: ${source}`);
+        }
       }
     }
     expect(audit.files.length).toBeGreaterThan(50);
     expect(missing).toEqual([]);
+    // 扫描器的插值占位不能成为固定译文；实际校订预览必须保留每次计算的句数。
+    for (const locale of ['en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'] as const) {
+      for (const count of [0, 1, 12, 125]) {
+        const source = `当前网页有 ${count} 处相同原句。出现不同的已保存译法时，不会自动采用。`;
+        const translated = translateLegacyText(source, locale);
+        expect(translated, `${locale} ${count}`).not.toBe(source);
+        expect(translated.match(/\d+/gu), `${locale} ${count}`).toEqual([String(count)]);
+        if (locale !== 'ja-JP') expect(translated, `${locale} ${count}`).not.toMatch(/[\u3400-\u9fff]/u);
+      }
+    }
   });
 
   it('新增稳定资源必须提供实际译文，不能继承 English 掩盖遗漏', () => {
-    // ms 是国际通用的毫秒符号，无需在法语或西班牙语中改写。
-    const common = new Set(['inputTranslation.intervalUnit', 'common.brand', 'metadata.popupTitle', 'settings.advanced.translationLoadingStyleOptionAria', 'reading.generatingAction',
+    // ms、token/s 是国际通用的计量符号，无需在各语言中改写。
+    const common = new Set(['inputTranslation.intervalUnit', 'modelUsage.card.speedUnit', 'common.brand', 'metadata.popupTitle', 'settings.advanced.translationLoadingStyleOptionAria', 'reading.generatingAction',
       // 品牌名与纯排版模板在多数语言下与英文一致，强行改写反而破坏菜单文案。
       'settings.interface.font.options.inter.label',
-      'contextMenu.groupPlain', 'contextMenu.standalone', 'contextMenu.withShortcut', 'contextMenu.withLanguage', 'contextMenuSettings.withReason']);
+      'readAlong.backend.kokoroWebgpu', 'readAlong.backend.kokoroWasm',
+      'contextMenu.groupPlain', 'contextMenu.standalone', 'contextMenu.withShortcut', 'contextMenu.withLanguage', 'contextMenuSettings.withReason',
+      // 快捷键徽标 Alt+←、纯数字计数模板与标准本机回环占位地址跨语言保持原样。
+      'paperIndex.returnPill.shortcut', 'writingPrecheck.counter', 'localCompanion.endpointPlaceholder']);
     // “Original” 在法语与西班牙语中拼写与英文相同，视频字幕菜单的短标签沿用该词。
     const videoOriginalLabels = ['video.modeOriginal', 'video.downloadOriginalShort'];
-    const frenchCognates = new Set(['learning.memoryNote', 'document.progressSegments', 'document.pageCount', 'document.pageNumber', 'options.aboutDocs', 'settings.advanced.animations', 'settings.advanced.translationLoadingStyle.minimal.label',
+    // Interface 与 Annotations 也是法语原生用词，PDF 菜单沿用紧凑的标准标签。
+    const frenchCognates = new Set(['document.pdfReading.theme.auto', 'document.pdfReading.annotations', 'learning.memoryNote', 'document.progressSegments', 'document.pageCount', 'document.pageNumber', 'options.aboutDocs', 'settings.advanced.animations', 'settings.advanced.translationLoadingStyle.minimal.label',
       // Style、Format、Original 同样是自然的法语短标签。
       'shareCard.style', 'shareCard.format', 'shareCard.original',
-      // Page、Zoom 与 Original 也是 PDF 阅读器中自然的法语短标签。
+      // Page、Zoom 与 Original 也是 PDF 阅读器中自然的法语短标签；Pause 与 Original 也是听读条的自然法语标签。
       'document.pdfReading.pageLabel', 'document.pdfReading.pageNumber', 'document.pdfReading.zoom', 'document.pdfReading.original',
-      'translationStats.filter.service', 'translationStats.source.network', 'translationStats.log.image', 'translationStats.routes.column.route', ...videoOriginalLabels]);
-    const spanishCognates = new Set([...videoOriginalLabels, 'shareCard.original', 'shareCard.theme.coral', 'document.pdfReading.zoom', 'document.pdfReading.original',
+      'paperIndex.meta.page', 'paperIndex.meta.occurrences',
+      'readAlong.pause', 'readAlong.track.source',
+      'translationStats.filter.service', 'translationStats.source.network', 'translationStats.log.image', 'translationStats.routes.column.route',
+      'translationStats.services.column.requests', 'translationStats.log.source', 'translationStats.log.column.size',
+      'modelUsage.filter.service', 'modelUsage.log.cache', 'modelUsage.log.tokenCache', 'modelUsage.log.tokenTotal', ...videoOriginalLabels]);
+    // Sepia、Tokens、Total 与 Error 是西班牙语中与英文同形的标准用词。
+    const spanishCognates = new Set(['document.pdfReading.theme.sepia', ...videoOriginalLabels, 'shareCard.original', 'shareCard.theme.coral', 'document.pdfReading.zoom', 'document.pdfReading.original',
+      'readAlong.track.source',
       // Color 是自然的西班牙语短标签，与英文同形。
-      'informationHighlight.color']);
+      'informationHighlight.color', 'modelUsage.trend.metric.tokens', 'modelUsage.trend.tokensUnit', 'modelUsage.log.column.tokens', 'modelUsage.log.tokenTotal', 'modelUsage.outcome.error']);
     for (const [locale, catalog] of Object.entries({'ja-JP': jaJPMessages, 'ko-KR': koKRMessages, 'fr-FR': frFRMessages, 'ru-RU': ruRUMessages, 'es-ES': esESMessages})) {
       const untranslated = Object.entries(enUSMessages).filter(([key, source]) => (
         !key.startsWith('language.') && !common.has(key) && !(locale === 'fr-FR' && frenchCognates.has(key))
@@ -1058,8 +1220,9 @@ describe('运行期反馈文案资源', () => {
   const han = /[㐀-鿿]/u;
 
   it('每条精确反馈都来自真实源码，不重复，并在每种界面语言中完整本地化', () => {
-    const sourceText = collectSourceText('src', (path) => !path.includes('/i18n/messages/'));
-    const sources = getRuntimeFeedbackSources();
+    const sourceText = collectSourceText('src', (path) => !path.includes('/i18n/messages/'))
+      + collectSourceText('userscript', () => true);
+    const sources = runtimeFeedbackRows.map(row => row[0]);
     expect(new Set(sources).size).toBe(sources.length);
     expect(sources.filter((source) => !sourceText.includes(source))).toEqual([]);
     for (const locale of locales) {
@@ -1077,7 +1240,7 @@ describe('运行期反馈文案资源', () => {
     const sampleOf = (pattern: string) => pattern.slice(1, -1)
       .replaceAll('(\\d+(?:\\.\\d+)?)', '12')
       .replaceAll('(\\d+)', '12')
-      .replaceAll('(PDF|ePub|DOCX)', 'PDF')
+      .replaceAll('(PDF|ePub|DOCX|PPTX|XLSX)', 'PDF')
       .replaceAll('(主网页 RPC|备用网页 RPC)', '主网页 RPC')
       .replaceAll('[：:]\\s*', '：')
       .replaceAll('([^：]+)', 'https://example.test/model.onnx')
@@ -1109,11 +1272,38 @@ describe('运行期反馈文案资源', () => {
 
 // 机器补齐的旧译文会人工校正；校正层必须对应仍在使用的界面原文，并在最终资源包中生效。
 describe('旧界面译文人工校正', () => {
+  const availableServiceOptions = options.services.filter((option) => !option.disabled);
+  const unavailableServiceKey = 'quickTranslation.serviceUnavailable';
+
+  it('不可用服务提示由八语键和完整服务目录生成，并保留本地化服务名称', () => {
+    const catalogs = { 'zh-CN': zhCNMessages, 'zh-TW': zhTWMessages, 'en-US': enUSMessages, 'ja-JP': jaJPMessages,
+      'ko-KR': koKRMessages, 'fr-FR': frFRMessages, 'ru-RU': ruRUMessages, 'es-ES': esESMessages };
+    for (const {value: locale} of UI_LANGUAGE_OPTIONS) {
+      const template = catalogs[locale][unavailableServiceKey];
+      expect(template, locale).toBeTruthy();
+      expect([...template.matchAll(/\{(\w+)\}/gu)].map((match) => match[1]), locale).toEqual(['service']);
+      for (const option of availableServiceOptions) {
+        const label = translateServiceLabel(option.label, locale) ?? translateLegacyText(option.label, locale);
+        const message = translate(unavailableServiceKey, locale, {service: label});
+        expect(message, `${locale} ${option.value}`).toContain(label);
+        expect(message, `${locale} ${option.value}`).not.toContain('{service}');
+        expect(message, `${locale} ${option.value}`).not.toBe(label);
+        if (locale !== 'zh-CN' && locale !== 'zh-TW' && locale !== 'ja-JP') expect(message, `${locale} ${option.value}`).not.toMatch(/[\u3400-\u9fff]/u);
+      }
+    }
+  });
+
   it('校正原文仍在界面源码中使用，不重复，并覆盖此前的译文', () => {
     const sourceText = collectSourceText('src', (path) => !path.includes('/i18n/messages/'));
-    const sources = getLegacyCorrectionSources();
+    // QuickTranslationProfiles 将目录名称传给 key 化提示；完整句没有对应的源码字面量。
+    // 从真实 key 与完整目录登记合成文案，而不是把校正字典本身当成使用证据。
+    const generatedServiceSources = availableServiceOptions.map((option) => (
+      translate(unavailableServiceKey, 'zh-CN', {service: option.label})
+    ));
+    const generatedSourceText = generatedServiceSources.join('\n');
+    const sources = [...correctionRows, ...siteRuleTextRows].map(row => row[0]);
     expect(new Set(sources).size).toBe(sources.length);
-    expect(sources.filter((source) => !sourceText.includes(source))).toEqual([]);
+    expect(sources.filter((source) => !sourceText.includes(source) && !generatedSourceText.includes(source))).toEqual([]);
     for (const locale of ['en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'] as const) {
       const catalog = createLegacyCorrectionText(locale);
       for (const source of sources) {
@@ -1142,4 +1332,288 @@ it('localizes word-class labels and learning explanations from the shared regist
             expect(translateLegacyText(part.description, language)).not.toBe(part.description);
         }
     }
+});
+
+it('中文展示使用流畅阅读，首启七语品牌与正式目录一致并保留外部身份和技术路径', () => {
+    const localizedKeys = [
+        'settings.backup.restoreHint', 'options.userscriptUnavailableDescription', 'glossary.builtin.source',
+        'language.settingsDescription', 'language.onboardingWelcomeTitle', 'language.onboardingDescription',
+        'language.onboardingSuccessDescription', 'video.panelAriaLabel', 'video.translationOverlayAriaLabel',
+        'video.buttonAriaLabel', 'video.globalDisabled', 'metadata.optionsTitle', 'metadata.popupTitle',
+        'metadata.documentTitle', 'document.fileLimitNote', 'options.aboutThanks', 'popup.donationTitle',
+        'shareCard.showBrand', 'learning.collection.fileReadFailed', 'settings.cloud.privacyWebDavStorage',
+    ];
+    for (const key of localizedKeys) {
+        expect(translate(key, 'zh-CN'), key).toContain('流畅阅读');
+        expect(translate(key, 'zh-CN'), key).not.toContain('FluentRead');
+    }
+    expect(translate('options.userscriptUnavailableDescription', 'zh-CN')).toBe('此功能需要浏览器扩展的运行环境。请安装流畅阅读浏览器扩展后使用。');
+    expect(translate('metadata.optionsTitle', 'zh-CN')).toBe('流畅阅读 · 设置');
+    expect(translate('metadata.popupTitle', 'zh-CN')).toBe('流畅阅读');
+    expect(translate('metadata.documentTitle', 'zh-CN')).toBe('流畅阅读 · 文档翻译');
+    expect(translate('settings.cloud.deleteManualDrive', 'zh-CN')).toBe('请前往 Google Drive 设置 → 管理应用 → FluentRead，清理该应用的数据。');
+    expect(translate('settings.cloud.deleteManualWebDav', 'zh-CN')).toBe('请在已配置的 WebDAV 备份目录中只删除 fluentread-config.encrypted.json。');
+    for (const {value} of UI_LANGUAGE_OPTIONS) {
+        expect(onboardingMessages.onboardingProductNames[value], value).toBe(translate('common.brand', value));
+        expect(translate('common.brand', value)).toBe(value === 'zh-CN' ? '流畅阅读' : value === 'zh-TW' ? '流暢閱讀' : 'FluentRead');
+        expect(translateLegacyText(translate('video.panelAriaLabel', 'zh-CN'), value), value).toBe(translate('video.panelAriaLabel', value));
+    }
+    expect(translateLegacyText('用户输入 FluentRead', 'zh-CN')).toBe('用户输入 FluentRead');
+});
+
+
+// 保留上方全部 i18n owner；仅补充源码审计对显式只读 locale 字面量表的边界。
+describe('源码审计的只读本地语言表', () => {
+  const locales = ['zh-CN', 'zh-TW', 'en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'];
+  const importType = "import type {UiLanguage} from '@/src/core/i18n/language';";
+  const entries = "'zh-CN': '清空', 'zh-TW': '清空', 'en-US': 'Clear', 'ja-JP': 'クリア', 'ko-KR': '초기화', 'fr-FR': 'Effacer', 'ru-RU': 'Очистить', 'es-ES': 'Despejar'";
+  const table = `{${entries}}`;
+  const readonlyType = 'Readonly<Record<UiLanguage, string>>';
+  const standard = `const labels = ${table} as const satisfies ${readonlyType};`;
+  async function auditFixture(script: string, template = '<div title="模板提示">模板正文</div>') {
+    const {mkdtempSync, mkdirSync, writeFileSync, rmSync} = await import('node:fs');
+    const {tmpdir} = await import('node:os');
+    const {dirname} = await import('node:path');
+    const {collectUiSourceCopy} = await import('../scripts/testing/i18n-source-audit.mjs');
+    const fixtureRoot = mkdtempSync(join(tmpdir(), 'fluentread-localized-source-audit-'));
+    try {
+      mkdirSync(join(fixtureRoot, 'src'), {recursive: true});
+      writeFileSync(join(fixtureRoot, 'src/Fixture.vue'), `<template>${template}</template><script setup lang="ts">${script}</script>`);
+      for (const relative of [
+        'src/features/settings/model/navigation.ts', 'src/features/document-translation/ui/presentation.ts',
+        'src/core/config/interfaceAppearance.ts', 'src/core/config/translationLoadingStyle.ts',
+        'src/core/config/translationAppearance.ts', 'src/core/config/writingPreview.ts',
+        'src/core/config/videoSubtitleAppearance.ts', 'src/core/config/harness.ts', 'src/core/config/diff.ts',
+        'src/features/image-translation/content/controls.ts', 'src/features/video-subtitle/transcription.ts',
+      ]) {
+        const file = join(fixtureRoot, relative); mkdirSync(dirname(file), {recursive: true}); writeFileSync(file, '');
+      }
+      return collectUiSourceCopy(fixtureRoot);
+    } finally {rmSync(fixtureRoot, {recursive: true, force: true});}
+  }
+  const accepted = [
+    ['as const satisfies Readonly', `${importType}${standard}`],
+    ['as const satisfies Record', `${importType}const labels = ${table} as const satisfies Record<UiLanguage, string>;`],
+    ['Readonly variable annotation', `${importType}const labels: ${readonlyType} = ${table};`],
+    ['canonical aliased types import', `import type {UiLanguage as DisplayLanguage} from '@/src/core/i18n/types';const labels = ${table} as const satisfies Record<DisplayLanguage, string>;`],
+    ['canonical root import', `import type {UiLanguage} from '@/src/core/i18n';${standard}`],
+    ['relative canonical import and Japanese kanji', `import type {UiLanguage} from './core/i18n/language';${standard.replace("'クリア'", "'消去'")}`],
+  ];
+  it.each(accepted)('%s 直接核完整七语且保留其他脚本与模板文案', async (_name, source) => {
+    expect(UI_LANGUAGE_OPTIONS.map(option => option.value)).toEqual(locales);
+    const audit = await auditFixture(`${source}const unrelated = '普通文案';`);
+    expect(audit.sources.map(item => item.source).sort()).toEqual(['普通文案', '模板正文', '模板提示'].sort());
+    expect(audit.files).toContain('src/Fixture.vue');
+  });
+  const rejected = [
+    ['missing locale', standard.replace("'en-US': 'Clear', ", '')],
+    ['duplicate locale', standard.replace("'es-ES': 'Despejar'", "'en-US': 'Another clear'")],
+    ['extra locale', standard.replace(table, `{${entries}, 'de-DE': 'Leeren'}`)],
+    ['spread', standard.replace(table, `{...otherLabels, ${entries}}`)],
+    ['dynamic value', standard.replace("'en-US': 'Clear'", "'en-US': currentEnglish")],
+    ['blank value', standard.replace("'en-US': 'Clear'", "'en-US': '   '")],
+    ['foreign Chinese', standard.replace("'en-US': 'Clear'", "'en-US': '清空'")],
+    ['computed locale key', standard.replace("'en-US':", "['en-US']:")],
+    ['untyped map', `const labels = ${table};`],
+    ['satisfies without as const', standard.replace(' as const', '')],
+    ['mutable Record annotation', `const labels: Record<UiLanguage, string> = ${table};`],
+    ['mutable annotation despite as const', `const labels: Record<UiLanguage, string> = ${table} as const satisfies ${readonlyType};`],
+    ['let despite Readonly annotation', `let labels: ${readonlyType} = ${table};`],
+    ['await using is not const', `await using labels: ${readonlyType} = ${table};`],
+    ['Readonly assertion instead of const', `const labels = ${table} as ${readonlyType};`],
+    ['nested same-name type shadow', `function nested() {type UiLanguage = string;${standard}}`],
+    ['top-level same-name type shadow', `type UiLanguage = string;${standard}`],
+    ['Readonly utility shadow', `type Readonly<T> = T;${standard}`],
+  ];
+  it.each(rejected)('%s 保守保留中文来源供原有本地化审计', async (_name, source) => {
+    const audit = await auditFixture(`${importType}${source}`);
+    expect(audit.sources.map(item => item.source)).toContain('清空');
+  });
+  it.each([
+    ['fake local UiLanguage', `type UiLanguage = string;${standard}`],
+    ['foreign module UiLanguage', `import type {UiLanguage} from './fake-language';${standard}`],
+    ['wrong canonical export alias', `import type {OtherLanguage as UiLanguage} from '@/src/core/i18n/types';${standard}`],
+    ['canonical import shadows Record', `import type {UiLanguage as Record} from '@/src/core/i18n/language';const labels = ${table} as const satisfies Record<Record, string>;`],
+    ['canonical import shadows Readonly', `import type {UiLanguage as Readonly} from '@/src/core/i18n/language';const labels = ${table} as const satisfies Readonly<Record<Readonly, string>>;`],
+  ])('%s 不靠同名类型豁免原有中文', async (_name, source) => {
+    const audit = await auditFixture(source);
+    expect(audit.sources.map(item => item.source)).toContain('清空');
+  });
+  it('完整表之外同字脚本与模板仍收集，不按字串或文件豁免', async () => {
+    const audit = await auditFixture(`${importType}${standard}const rawLabel = '清空';`, '<button title="清空">清空</button>');
+    expect(audit.sources.find(item => item.source === '清空')?.files).toEqual(['src/Fixture.vue']);
+  });
+});
+
+
+describe('legacy compound whitespace boundaries', () => {
+  it('preserves blank compound segments while translating their registered neighbors', () => {
+    registerUiLanguageBundle('en-US', {messages: {}, legacyText: {'前': 'Before', '后': 'After'}, legacyPatterns: {early: [], late: []}});
+    try {
+      expect(translateLegacyText('前 ·  · 后', 'en-US')).toBe('Before ·  · After');
+      expect(translateLegacyText(' \t前\n', 'en-US')).toBe(' \tBefore\n');
+    } finally {registerAllUiLanguageBundles();}
+  });
+
+  it('legacy pattern dispatch index preserves exact first-match order across first-char, last-char, required-literal, and alternation patterns', () => {
+    registerUiLanguageBundle('en-US', {
+      messages: {},
+      legacyText: {'内部错误': 'Internal error', '前': 'Before', '后': 'After'},
+      legacyPatterns: {
+        early: [
+          ['^(.+) 尾部固定$', 'LastCharFirst: {1}', [1]],
+          ['^前缀 (.+) 尾部固定$', 'FirstCharSecond: {1}'],
+          ['^先首字 (.+)$', 'FirstCharFirst: {1}'],
+          ['^(.+) 后尾字$', 'LastCharSecond: {1}'],
+          ['^([A-Z]+)\\s*中段标记\\s*(.+)$', 'LiteralSkip: {1}={2}'],
+          ['^A|B$', 'TopLevelAlt'],
+          ['^x?optional$', 'OptionalPrefix'],
+          ['^y{0,1}optional$', 'OptionalBrace'],
+          ['^[a-z]class$', 'CharClass'],
+          ['^(.+)\\)$', 'EscapedEnd: {1}'],
+          ['无锚点', 'Unanchored'],
+          ['^\\d{2,5}(.+)$', 'QuantifierEscape: {1}'],
+          ['^\\u4e2d(.+)$', 'Unicode4: {1}'],
+          ['^\\p{Script=Han}prop(.+)$', 'PropLower: {1}'],
+          ['^\\P{ASCII}prop(.+)$', 'PropUpper: {1}'],
+          ['^\\u{1F600}(.+)$', 'UnicodeBrace: {1}'],
+          ['^\\x43(.+)$', 'HexStart: {1}'],
+          ['^(.+)\\x44$', 'HexEnd: {1}'],
+          ['^(.+)\\u0045$', 'Unicode4End: {1}'],
+          ['^(.+)\\cA$', 'CtrlEnd: {1}'],
+          ['^(?<g>q)\\k<g>$', 'NamedBackref'],
+          ['^(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\\10$', 'NumericBackref10'],
+          ['^(v)\\1a$', 'BackrefAlpha'],
+          ['(w)\\1', 'EndBackref'],
+        ],
+        late: [
+          ['^延迟：(.+)$', 'LateNested: {1}', [1]],
+          ['^(.+) 兜底$', 'LateFallback: {1}'],
+          ['^(.+) · (.+) 整句$', 'WholeLate: {1}+{2}'],
+        ],
+      },
+    });
+    try {
+      expect(translateLegacyText('   ', 'en-US')).toBe('   ');
+      // order=0 (byLastChar) must beat order=1 (byFirstChar)
+      expect(translateLegacyText('前缀 内部错误 尾部固定', 'en-US')).toBe('LastCharFirst: 前缀 内部错误');
+      // order=2 (byFirstChar) must beat order=3 (byLastChar)
+      expect(translateLegacyText('先首字 后尾字', 'en-US')).toBe('FirstCharFirst: 后尾字');
+      // unindexed requiredLiteral skips non-matching input and matches when literal is present
+      expect(translateLegacyText('ABC 中段标记 123', 'en-US')).toBe('LiteralSkip: ABC=123');
+      expect(translateLegacyText('A', 'en-US')).toBe('TopLevelAlt');
+      expect(translateLegacyText('optional', 'en-US')).toBe('OptionalPrefix');
+      expect(translateLegacyText('yoptional', 'en-US')).toBe('OptionalBrace');
+      expect(translateLegacyText('zclass', 'en-US')).toBe('CharClass');
+      expect(translateLegacyText('ok)', 'en-US')).toBe('EscapedEnd: ok');
+      expect(translateLegacyText('包含无锚点文本', 'en-US')).toBe('Unanchored');
+      // {m,n} quantifiers and multi-char escapes must not forge requiredLiteral or lastChar
+      expect(translateLegacyText('99items', 'en-US')).toBe('QuantifierEscape: items');
+      expect(translateLegacyText('中rest', 'en-US')).toBe('Unicode4: rest');
+      expect(translateLegacyText('汉propRest', 'en-US')).toBe('PropLower: Rest');
+      expect(translateLegacyText('€propEuro', 'en-US')).toBe('PropUpper: Euro');
+      expect(translateLegacyText('😀smile', 'en-US')).toBe('UnicodeBrace: smile');
+      expect(translateLegacyText('Cstart', 'en-US')).toBe('HexStart: start');
+      expect(translateLegacyText('endD', 'en-US')).toBe('HexEnd: end');
+      expect(translateLegacyText('endE', 'en-US')).toBe('Unicode4End: end');
+      expect(translateLegacyText('ctrl\x01', 'en-US')).toBe('CtrlEnd: ctrl');
+      expect(translateLegacyText('qq', 'en-US')).toBe('NamedBackref');
+      expect(translateLegacyText('abcdefghijj', 'en-US')).toBe('NumericBackref10');
+      expect(translateLegacyText('vva', 'en-US')).toBe('BackrefAlpha');
+      expect(translateLegacyText('ww', 'en-US')).toBe('EndBackref');
+      // rootLateHit with localized capture (CJK exact + non-CJK earlyNoCjk pattern)
+      expect(translateLegacyText('延迟：内部错误', 'en-US')).toBe('LateNested: Internal error');
+      expect(translateLegacyText('延迟：Cstart', 'en-US')).toBe('LateNested: HexStart: start');
+      // compound segment where nested capture itself is compound
+      expect(translateLegacyText('前 · 未知 兜底', 'en-US')).toBe('Before · LateFallback: 未知');
+      expect(translateLegacyText('未知A · 未知B 兜底', 'en-US')).toBe('未知A · LateFallback: 未知B');
+      // compound with no translated segment falls through to whole-compound late pattern
+      expect(translateLegacyText('未知A · 未知B 整句', 'en-US')).toBe('WholeLate: 未知A+未知B');
+    } finally {registerAllUiLanguageBundles();}
+  });
+
+  it('紧凑语言包在短语表为空时仍正确执行字符映射与增量补丁', async () => {
+    const {expandCompactUiLanguageBundle} = await import('@/src/core/i18n/remoteLanguagePacks');
+    const expanded = expandCompactUiLanguageBundle({
+      format: 'compact-v1',
+      messages: {'popup.title': '測試'},
+      legacyText: {'固定': 'Fixed'},
+      legacyCodec: {
+        charMap: ['简测', '簡測'],
+        phrases: [],
+        auto: ['简测', 'ASCII'],
+        patch: {'简测前': [0, 0, '前：']},
+      },
+      legacyPatterns: {early: [], late: []},
+    });
+    expect(expanded.legacyText['简测']).toBe('簡測');
+    expect(expanded.legacyText['ASCII']).toBe('ASCII');
+    expect(expanded.legacyText['简测前']).toBe('前：簡測前');
+    expect(expanded.legacyText['固定']).toBe('Fixed');
+  });
+});
+
+describe('写作就绪、配置差异、归档与繁中/韩语质量契约', () => {
+  it('写作就绪提示、配置差异标签与运行期反馈覆盖全部七种非简中界面语言', () => {
+    const sources = [
+      '请在「通用设置 → 按功能选择翻译服务」中为写作助手选择 AI 服务',
+      '请先选择写作模型',
+      '请先在翻译服务中配置这个服务的 API Key',
+      '所选翻译服务已关闭。请在翻译服务设置的「自定义服务」中恢复，或选择其他服务。',
+      'HTML 双语归档',
+      '文档翻译请求及重试已超时，请重试或更换服务',
+      '漫画阅读编码超时',
+      '收藏或恢复记录空间已满，请先处理已有记录',
+      '收藏操作未确认，请检查收藏后重试',
+      '无痕窗口不能管理撤销记录',
+      '操作进行中，请稍后重试',
+      '仅自动调节思考档位',
+      '按复杂度分级切换服务',
+      '混合（分级服务 + 思考档位）',
+      '智能分级路由开关',
+      '智能路由模式',
+      '快速档服务',
+      '深度档服务',
+      '分级思考档位',
+      '失败回退主服务',
+      '简单文本字符上限',
+      '复杂文本字符下限',
+      '开启',
+      '关闭',
+      '听力练习（关 → 原文 → 双语）',
+      '显示 ↔ 关闭',
+      '双语 → 译文 → 原文 → 关闭',
+    ];
+    for (const locale of ['zh-TW', 'en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'] as const) {
+      for (const source of sources) {
+        const translated = translateLegacyText(source, locale);
+        expect(translated, `${locale}: ${source}`).not.toBe(source);
+        if (locale !== 'zh-TW' && locale !== 'ja-JP') {
+          expect(translated, `${locale}: ${source}`).not.toMatch(/[\u4e00-\u9fff]/u);
+        }
+      }
+      expect(translate('settings.services.library.chooseAvailableAbove', locale))
+        .not.toBe('settings.services.library.chooseAvailableAbove');
+    }
+    expect(translate('settings.floatingBall.hoverDelayHelp', 'zh-TW')).not.toContain('錶示');
+    expect(translate('settings.cloud.legacySensitive', 'zh-TW')).toContain('雲端備份裡');
+    expect(translate('settings.webdav.error.failure', 'ko-KR')).not.toContain('。');
+    expect(translate('shareCard.error.canvas', 'ko-KR')).not.toContain('。');
+    const diffSummary = 'enabled：关闭；mode：mask；categories：5 项：email、phone、id_card、bank_card 等';
+    expect(translateLegacyText(diffSummary, 'en-US')).toBe('enabled: Off; mode: mask; categories: 5 items: email, phone, id_card, bank_card, etc.');
+    const visibilityDiff = '当前网站栏目开启、快捷功能栏关闭、底部信息栏开启';
+    expect(translateLegacyText(visibilityDiff, 'en-US')).toBe('Current website: On, Quick features: Off, Footer: On');
+    const quickFeatureDiff = '鼠标悬停翻译：显示、划词翻译：显示、译文显示：隐藏、图片翻译：显示、文档翻译：显示';
+    expect(translateLegacyText(quickFeatureDiff, 'en-US')).not.toMatch(/[\u4e00-\u9fff、：]/u);
+    for (const locale of ['zh-TW', 'en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'] as const) {
+      for (const sample of [diffSummary, visibilityDiff, quickFeatureDiff]) {
+        const translated = translateLegacyText(sample, locale);
+        expect(translated, `${locale}: ${sample}`).not.toBe(sample);
+        if (locale !== 'zh-TW' && locale !== 'ja-JP') {
+          expect(translated, `${locale}: ${sample}`).not.toMatch(/[\u4e00-\u9fff]/u);
+          expect(translated, `${locale}: ${sample}`).not.toContain('、');
+        }
+      }
+    }
+  });
 });

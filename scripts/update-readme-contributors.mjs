@@ -24,7 +24,7 @@ export async function fetchContributors(repo = REPO, {token, fetchImpl = fetch} 
     return contributors;
 }
 
-// 与陪读蛙相同：整块链接到贡献者页面，头像放在单格表格中。
+// 整块链接到贡献者页面，头像放在单格表格中。
 export function buildContributorAvatars(contributors, repo = REPO) {
     const images = contributors.map(({login, id}) =>
         `<img src="https://avatars.githubusercontent.com/u/${id}?s=96&v=4" width="48" height="48" alt="${login}">`,

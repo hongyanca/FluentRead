@@ -14,10 +14,13 @@ import {getTranslationLanguages} from '@/src/services/translation/languages';
 import {createTranslationBroker} from '@/src/services/translation/broker';
 import {buildTranslationCacheKey, translationCache} from '@/src/services/translation/cache';
 import {createTranslationCachePolicyBinding} from '@/src/services/translation/cachePolicyBinding';
-import {modelUsageRepository} from '@/src/platform/storage/modelUsageRepository';
-import {translationStatsRepository} from '@/src/platform/storage/translationStatsRepository';
+import {getModelUsageRepository} from '@/src/platform/storage/modelUsageRepository';
+import {getTranslationStatsRepository} from '@/src/platform/storage/translationStatsRepository';
+import {getPrivacyActivityRepository} from '@/src/platform/storage/privacyActivityRepository';
 import {createTranslationRequestScheduler} from '@/src/services/translation/requestScheduler';
 import {createTranslationAvailability} from '@/src/services/translation/availability';
+import {createTranslationProviderConfigSnapshot} from '@/src/services/translation/requestSnapshot';
+import type {TranslationProviderConfigSnapshot} from '@/src/services/translation/types';
 
 function isExtensionModelUsageRuntime(): boolean {
     const protocol = globalThis.location?.protocol;
@@ -39,9 +42,15 @@ export const translationRequestScheduler = createTranslationRequestScheduler(
     () => config,
 );
 
+let cachedConfigSnapshot: TranslationProviderConfigSnapshot | undefined;
+subscribeConfig(() => { cachedConfigSnapshot = undefined; });
+function getConfigSnapshot(): TranslationProviderConfigSnapshot {
+    return cachedConfigSnapshot ??= createTranslationProviderConfigSnapshot(config);
+}
+
 const broker = createTranslationBroker({
     ready: cachePolicy.ready,
-    getConfig: () => config,
+    getConfig: getConfigSnapshot,
     providers: translationProviderRegistry,
     cache: translationCache,
     serviceTypes: servicesType,
@@ -57,17 +66,29 @@ const broker = createTranslationBroker({
     getTranslationLanguages,
     resolveConfiguredModel,
     buildTranslationCacheKey,
-    captureModelUsageGeneration: () => isExtensionModelUsageRuntime()
-        ? modelUsageRepository.captureGeneration()
-        : 0,
-    recordModelUsage: async (events, generation) => {
-        if (!isExtensionModelUsageRuntime()) return;
-        await modelUsageRepository.recordMany(events, generation);
-    },
-    captureTranslationStatsGeneration: () => translationStatsRepository.captureGeneration(),
-    recordTranslationRequest: (event, generation) => {
-        if (isExtensionModelUsageRuntime()) translationStatsRepository.record(event, generation);
-    },
+    // 在组合边界按构建能力移除统计依赖；broker 未注入的统计旁路默认不采集，代次为 0。
+    // 扩展构建仍检查实际 origin，防止内容页把统计分散写入网页的 IndexedDB。
+    ...(import.meta.env.BROWSER === 'userscript' ? {} : {
+        captureModelUsageGeneration: () => isExtensionModelUsageRuntime()
+            ? getModelUsageRepository().captureGeneration()
+            : 0,
+        recordModelUsage: async (events, generation) => {
+            if (!isExtensionModelUsageRuntime()) return;
+            getModelUsageRepository().recordBuffered(events, generation);
+        },
+        captureTranslationStatsGeneration: () => isExtensionModelUsageRuntime()
+            ? getTranslationStatsRepository().captureGeneration()
+            : 0,
+        recordTranslationRequest: (event, generation) => {
+            if (isExtensionModelUsageRuntime()) getTranslationStatsRepository().record(event, generation);
+        },
+        capturePrivacyActivityGeneration: () => isExtensionModelUsageRuntime()
+            ? getPrivacyActivityRepository().captureGeneration()
+            : 0,
+        recordPrivacyActivity: (event, generation) => {
+            if (isExtensionModelUsageRuntime()) void getPrivacyActivityRepository().record(event, generation);
+        },
+    }),
     requestScheduler: translationRequestScheduler,
 });
 

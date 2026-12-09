@@ -1,8 +1,8 @@
 /**
  * @file src/features/page-notice/content/notice.ts
  * 文件职责：在任意宿主页面的隔离 Shadow Root 中显示 FluentRead 成功或错误通知，并把缺少 API 凭据的错误转换为可直接前往设置的提醒。
- * 主要内容：包含凭据文案识别、通知标题与详情生成、扩展上下文失效时的本地品牌占位、宿主抗样式污染、堆栈复用、进入/离场计时和关闭按钮，导出 showPageNotice 与一秒节流的 sendErrorMessage。
- * 模块边界：本文件只拥有通知 DOM 和打开设置消息，不记录凭据、不处理翻译重试；外观来自 notice.css，后台 openOptions handler 处理导航，调用方传入的文本一律通过 textContent 展示。
+ * 主要内容：包含凭据文案识别、通知标题与详情生成、扩展上下文失效时的本地品牌占位、宿主抗样式污染与设置主题、全屏顶层 Popover/降级迁移同步、堆栈复用、有界停留时长、悬停和键盘焦点暂停、局部 Escape 关闭（全屏不阻断退出）与焦点返回，导出 showPageNotice、按功能 key 撤销的 dismissPageNotice 与一秒节流的 sendErrorMessage。
+ * 模块边界：本文件只拥有通知 DOM 和打开设置消息，不记录凭据、不处理翻译重试、不跨 feature 导入其他业务模块；外观来自 notice.css，后台 openOptions handler 处理导航，调用方传入的文本一律通过 textContent 展示。
  */
 import {throttle} from '@/src/shared/function/throttle';
 import {config} from '@/src/services/config/store';
@@ -20,12 +20,15 @@ interface MissingCredentialNotice {
 const PAGE_NOTICE_HOST_ID = 'fluent-read-page-notice-host';
 const NOTICE_EXIT_DURATION = 180;
 const MAX_PAGE_NOTICES = 3;
+const MIN_READING_REMAINDER = 1500;
 
 export interface PageNoticeOptions {
     /** 同一功能的反馈原地更新；独立提示仍保留自己的内容。 */
     key?: string;
     /** 功能结束时立即撤销它拥有的反馈。 */
     signal?: AbortSignal;
+    /** 明确的阅读时长；有限正数限制在 1–30 秒，无效值沿用默认时长。 */
+    durationMs?: number;
 }
 interface NoticeEntry {
     node: HTMLElement;
@@ -45,12 +48,74 @@ interface NoticeEntry {
     exitTimer?: number;
     revealFrame?: number;
     reveal?: () => void;
+    remainingMs: number;
+    dismissAt: number;
+    hovered: boolean;
+    focused: boolean;
+    returnFocus: HTMLElement | null;
+    interactions: Array<readonly [string, EventListener]>;
     signal?: AbortSignal;
     abort?: () => void;
 }
 const entries = new Map<HTMLElement, NoticeEntry>();
 let noticeHost: HTMLElement | null = null;
 let noticeStack: HTMLElement | null = null;
+let detachFullscreenListener: (() => void) | null = null;
+
+type PrefixedFullscreenDocument = Document & {webkitFullscreenElement?: Element | null};
+
+const NON_CONTAINER_FULLSCREEN_TAGS = new Set(['VIDEO', 'AUDIO', 'IFRAME', 'OBJECT', 'EMBED', 'CANVAS', 'IMG']);
+
+function getFullscreenTarget(): Element | null {
+    return document.fullscreenElement || (document as PrefixedFullscreenDocument).webkitFullscreenElement || null;
+}
+
+function isPopoverOpen(host: HTMLElement): boolean {
+    try {
+        return Boolean(host.matches?.(':popover-open'));
+    } catch {
+        return false;
+    }
+}
+
+function syncNoticeHostLayer(host: HTMLElement, forcePromote: boolean): void {
+    if (typeof host.showPopover === 'function') {
+        if (host.parentNode !== document.documentElement) document.documentElement.appendChild(host);
+        if (forcePromote || !isPopoverOpen(host)) {
+            try {
+                if (typeof host.hidePopover === 'function') host.hidePopover();
+            } catch {
+                // 节点尚未进入顶层或已脱离顶层时静默忽略。
+            }
+            try {
+                host.showPopover();
+            } catch {
+                // 宿主限制顶层或环境不支持时回退固定定位。
+            }
+        }
+        return;
+    }
+    const fs = getFullscreenTarget();
+    const targetParent = fs && !NON_CONTAINER_FULLSCREEN_TAGS.has(fs.tagName) ? fs : document.documentElement;
+    if (host.parentNode !== targetParent) targetParent.appendChild(host);
+}
+
+function releaseNoticeHost(): void {
+    detachFullscreenListener?.();
+    detachFullscreenListener = null;
+    const host = noticeHost;
+    noticeHost = null;
+    noticeStack = null;
+    if (!host) return;
+    if (typeof host.hidePopover === 'function') {
+        try {
+            host.hidePopover();
+        } catch {
+            // 节点已脱离顶层或被宿主移除时忽略。
+        }
+    }
+    host.remove();
+}
 
 function getMissingCredentialNotice(message: string): MissingCredentialNotice | null {
     const match = message.match(/^(.+?)\s+需要\s+(.+?)，当前尚未(?:完整)?配置(?:[；。]|$)/u);
@@ -104,6 +169,7 @@ function createNoticeMark(language: Parameters<typeof translate>[1]): HTMLElemen
         mark.className = 'notice-mark';
         mark.src = iconUrl;
         mark.alt = translate('common.brand', language);
+        mark.setAttribute('aria-hidden', 'true');
         return mark;
     }
 
@@ -114,29 +180,60 @@ function createNoticeMark(language: Parameters<typeof translate>[1]): HTMLElemen
     return fallback;
 }
 
+const HOST_IMPORTANT_STYLES: ReadonlyArray<readonly [string, string]> = [
+    ['display', 'block'],
+    ['position', 'fixed'],
+    ['top', '0'],
+    ['left', '0'],
+    ['right', 'auto'],
+    ['bottom', 'auto'],
+    ['width', '0'],
+    ['height', '0'],
+    ['margin', '0'],
+    ['padding', '0'],
+    ['border', '0'],
+    ['background', 'transparent'],
+    ['overflow', 'visible'],
+    ['opacity', '1'],
+    ['visibility', 'visible'],
+    ['transform', 'none'],
+    ['pointer-events', 'none'],
+    ['z-index', '2147483647'],
+];
+
+const sharedNoticeStylesheets = new WeakMap<Document, CSSStyleSheet>();
+
+function adoptSharedNoticeStylesheet(shadow: ShadowRoot, ownerDocument: Document): boolean {
+    let sheet = sharedNoticeStylesheets.get(ownerDocument);
+    if (!sheet) {
+        const Ctor = (ownerDocument.defaultView as (Window & {CSSStyleSheet?: typeof CSSStyleSheet}) | null)?.CSSStyleSheet;
+        if (typeof Ctor !== 'function') return false;
+        try {
+            const candidate = new Ctor();
+            if (typeof candidate.replaceSync !== 'function') return false;
+            candidate.replaceSync(noticeStyles);
+            sharedNoticeStylesheets.set(ownerDocument, candidate);
+            sheet = candidate;
+        } catch {
+            return false;
+        }
+    }
+    try {
+        const adopted = shadow.adoptedStyleSheets;
+        if (!Array.isArray(adopted)) return false;
+        shadow.adoptedStyleSheets = [...adopted, sheet];
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 function applyHostStyles(host: HTMLElement): void {
     // 宿主页样式不能把通知重新放回文档流，也不能用 transform/overflow
     // 截断它。关键布局使用 inline !important，具体外观留在 Shadow Root。
-    const importantStyles: Record<string, string> = {
-        display: 'block',
-        position: 'fixed',
-        top: '0',
-        left: '0',
-        width: '0',
-        height: '0',
-        margin: '0',
-        padding: '0',
-        border: '0',
-        overflow: 'visible',
-        opacity: '1',
-        visibility: 'visible',
-        transform: 'none',
-        'pointer-events': 'none',
-        'z-index': '2147483647',
-    };
-    Object.entries(importantStyles).forEach(([property, value]) => {
+    for (const [property, value] of HOST_IMPORTANT_STYLES) {
         host.style.setProperty(property, value, 'important');
-    });
+    }
 }
 
 function getNoticeStack(): HTMLElement {
@@ -144,30 +241,45 @@ function getNoticeStack(): HTMLElement {
         for (const entry of entries.values()) {
             if (entry.node.parentElement !== noticeStack) disposeNotice(entry);
         }
-        if (noticeStack) return noticeStack;
+        if (noticeStack) {
+            syncNoticeHostLayer(noticeHost!, false);
+            return noticeStack;
+        }
     }
 
-    // 宿主移除 host、内部堆栈或更换文档后，先释放旧实例持有的任务和 signal。
+    // 宿主移除 host、内部堆栈或更换文档后，先释放旧实例持有的任务、监听和 signal。
     for (const entry of entries.values()) disposeNotice(entry);
-    noticeHost = null;
-    noticeStack = null;
+    releaseNoticeHost();
     const host = document.createElement('fluent-read-page-notice');
     host.id = PAGE_NOTICE_HOST_ID;
     host.setAttribute('data-fr-page-notice-host', 'true');
     host.setAttribute('data-fluent-read-ui', '');
     host.setAttribute('translate', 'no');
+    if (typeof host.showPopover === 'function') host.setAttribute('popover', 'manual');
     applyHostStyles(host);
 
     const shadow = host.attachShadow({mode: 'open'});
-    const style = document.createElement('style');
-    style.textContent = noticeStyles;
     const stack = document.createElement('div');
     stack.className = 'notice-stack';
-    shadow.append(style, stack);
+    if (adoptSharedNoticeStylesheet(shadow, document)) {
+        shadow.append(stack);
+    } else {
+        const style = document.createElement('style');
+        style.textContent = noticeStyles;
+        shadow.append(style, stack);
+    }
 
-    document.documentElement.appendChild(host);
     noticeHost = host;
     noticeStack = stack;
+    syncNoticeHostLayer(host, true);
+    const ownerDoc = document;
+    const onFullscreen = () => syncNoticeHostLayer(host, true);
+    ownerDoc.addEventListener('fullscreenchange', onFullscreen);
+    ownerDoc.addEventListener('webkitfullscreenchange', onFullscreen);
+    detachFullscreenListener = () => {
+        ownerDoc.removeEventListener('fullscreenchange', onFullscreen);
+        ownerDoc.removeEventListener('webkitfullscreenchange', onFullscreen);
+    };
     return stack;
 }
 
@@ -195,13 +307,13 @@ function clearNoticeTasks(entry: NoticeEntry): void {
 function disposeNotice(entry: NoticeEntry): void {
     if (entries.get(entry.node) !== entry) return;
     clearNoticeTasks(entry);
+    for (const [type, listener] of entry.interactions) entry.node.removeEventListener(type, listener);
     if (entry.abort) entry.signal?.removeEventListener('abort', entry.abort);
     entries.delete(entry.node);
+    restoreNoticeFocus(entry);
     entry.node.remove();
     if (entries.size === 0 && entry.stack === noticeStack) {
-        noticeHost?.remove();
-        noticeHost = null;
-        noticeStack = null;
+        releaseNoticeHost();
     }
 }
 
@@ -211,6 +323,61 @@ function removeNotice(entry: NoticeEntry): void {
     entry.node.classList.remove('is-visible');
     entry.node.classList.add('is-leaving');
     entry.exitTimer = window.setTimeout(() => disposeNotice(entry), NOTICE_EXIT_DURATION);
+    restoreNoticeFocus(entry);
+}
+
+function restoreNoticeFocus(entry: NoticeEntry): void {
+    if (!entry.node.contains(deepActiveElement(document))) return;
+    const target = entry.returnFocus;
+    if (target?.isConnected && target.ownerDocument === document && typeof target.focus === 'function') {
+        target.focus({preventScroll: true});
+    }
+}
+
+function scheduleNoticeDismissal(entry: NoticeEntry): void {
+    if (entry.hovered || entry.focused) return;
+    entry.dismissAt = Date.now() + entry.remainingMs;
+    entry.dismissTimer = window.setTimeout(() => removeNotice(entry), entry.remainingMs);
+}
+
+function updateNoticeInteraction(entry: NoticeEntry, kind: 'hovered' | 'focused', active: boolean): void {
+    if (entries.get(entry.node) !== entry) return;
+    entry[kind] = active;
+    if (entry.exitTimer !== undefined) return;
+    if (entry.hovered || entry.focused) {
+        if (entry.dismissTimer !== undefined) {
+            entry.remainingMs = Math.max(0, entry.dismissAt - Date.now());
+            window.clearTimeout(entry.dismissTimer);
+            entry.dismissTimer = undefined;
+        }
+    } else if (entry.dismissTimer === undefined) {
+        entry.remainingMs = Math.max(MIN_READING_REMAINDER, entry.remainingMs);
+        scheduleNoticeDismissal(entry);
+    }
+}
+
+function bindNoticeInteractions(entry: NoticeEntry): void {
+    const focusWithin = (target: EventTarget | null) => target !== null && entry.node.contains(target as Node);
+    const listeners: Array<readonly [string, EventListener]> = [
+        ['mouseenter', () => updateNoticeInteraction(entry, 'hovered', true)],
+        ['mouseleave', () => updateNoticeInteraction(entry, 'hovered', false)],
+        ['focusin', event => {
+            const previous = (event as FocusEvent).relatedTarget;
+            if (previous && !focusWithin(previous)) entry.returnFocus = previous as HTMLElement;
+            updateNoticeInteraction(entry, 'focused', true);
+        }],
+        ['focusout', event => {
+            if (!focusWithin((event as FocusEvent).relatedTarget)) updateNoticeInteraction(entry, 'focused', false);
+        }],
+        ['keydown', event => {
+            if ((event as KeyboardEvent).key !== 'Escape') return;
+            if (!getFullscreenTarget()) event.preventDefault();
+            event.stopPropagation();
+            removeNotice(entry);
+        }],
+    ];
+    for (const [type, listener] of listeners) entry.node.addEventListener(type, listener);
+    entry.interactions = listeners;
 }
 
 function bindNoticeSignal(entry: NoticeEntry, signal?: AbortSignal): void {
@@ -223,12 +390,14 @@ function bindNoticeSignal(entry: NoticeEntry, signal?: AbortSignal): void {
     if (entry.abort) signal!.addEventListener('abort', entry.abort, {once: true});
 }
 
-function paintNotice(entry: NoticeEntry, message: string, type: NoticeType): void {
+function paintNotice(entry: NoticeEntry, message: string, type: NoticeType, durationMs?: number): void {
     const language = normalizeUiLanguage(config.uiLanguage);
-    const missingCredential = getMissingCredentialNotice(message);
+    const missingCredential = type === 'success' ? null : getMissingCredentialNotice(message);
     const credential = missingCredential !== null;
     const tone = credential ? 'warning' : type;
     const node = entry.node;
+    const theme = config.theme === 'light' || config.theme === 'dark' ? config.theme : 'auto';
+    if (noticeHost!.getAttribute('data-fr-theme') !== theme) noticeHost!.setAttribute('data-fr-theme', theme);
     const visible = node.classList.contains('is-visible');
     const className = `page-notice page-notice-${tone}${visible ? ' is-visible' : ''}`;
     if (node.className !== className) node.className = className;
@@ -276,13 +445,16 @@ function paintNotice(entry: NoticeEntry, message: string, type: NoticeType): voi
     if (entry.dismissTimer !== undefined) window.clearTimeout(entry.dismissTimer);
     if (entry.exitTimer !== undefined) window.clearTimeout(entry.exitTimer);
     entry.exitTimer = undefined;
-    entry.dismissTimer = window.setTimeout(() => removeNotice(entry), credential ? 6500 : 3500);
+    entry.dismissTimer = undefined;
+    entry.remainingMs = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0
+        ? Math.min(30_000, Math.max(1000, durationMs)) : credential ? 6500 : 3500;
+    scheduleNoticeDismissal(entry);
     if (visible || entry.reveal) return;
     const reveal = () => {
         if (entry.reveal !== reveal) return;
         entry.reveal = undefined;
         entry.revealFrame = undefined;
-        if (entries.get(node) === entry && entry.dismissTimer !== undefined && node.isConnected) node.classList.add('is-visible');
+        if (entries.get(node) === entry && entry.exitTimer === undefined && node.isConnected) node.classList.add('is-visible');
     };
     entry.reveal = reveal;
     if (typeof window.requestAnimationFrame === 'function') entry.revealFrame = window.requestAnimationFrame(reveal);
@@ -304,7 +476,7 @@ export function showPageNotice(message: string, type: NoticeType, options: PageN
             : !entry.key && entry.message === message && entry.type === type && entry.language === language;
         if (!sameFeedback) continue;
         bindNoticeSignal(entry, options.signal);
-        paintNotice(entry, message, type);
+        paintNotice(entry, message, type, options.durationMs);
         return entry.node;
     }
     if (entries.size >= MAX_PAGE_NOTICES) {
@@ -325,12 +497,22 @@ export function showPageNotice(message: string, type: NoticeType, options: PageN
     copy.append(heading, body);
     const close = document.createElement('button');close.className = 'notice-close';close.type = 'button';close.textContent = '×';
     notice.append(mark, copy, close);stack.appendChild(notice);
-    const entry: NoticeEntry = {node: notice, stack, key: options.key, message, type, language, brand, title, detail, body, mark, close};
+    const entry: NoticeEntry = {node: notice, stack, key: options.key, message, type, language, brand, title, detail, body, mark, close,
+        remainingMs: 0, dismissAt: 0, hovered: false, focused: false, returnFocus: deepActiveElement(document) as HTMLElement | null, interactions: []};
     entries.set(notice, entry);
+    bindNoticeInteractions(entry);
     close.addEventListener('click', () => removeNotice(entry));
     bindNoticeSignal(entry, options.signal);
-    paintNotice(entry, message, type);
+    paintNotice(entry, message, type, options.durationMs);
     return notice;
+}
+
+/** 功能成功开始后撤销它的旧反馈，保留页面上其他功能拥有的通知。 */
+export function dismissPageNotice(key: string): void {
+    if (!key) return;
+    for (const entry of entries.values()) {
+        if (entry.key === key) removeNotice(entry);
+    }
 }
 
 function _sendErrorMessage(message: string): void {

@@ -14,7 +14,7 @@ const source = path.resolve(arg('extension-dir', '.output/chrome-mv3'));
 const artifacts = path.resolve(arg('artifacts-dir', '/private/tmp/fluentread-ort-smoke'));
 const prototype = process.argv.includes('--prototype');
 const diagnostics = process.argv.includes('--diagnostics');
-const {chromium} = require(path.join(arg('playwright-root', '/Users/thinkstu/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules'), 'playwright'));
+const {chromium} = require(path.join(arg('playwright-root', (process.env?.FLUENTREAD_PLAYWRIGHT_ROOT || path.resolve(__dirname, '../../node_modules'))), 'playwright'));
 const {launchFocusSafePersistentContext, newPageWithoutForeground} = require(arg('focus-safe-helper', path.join(__dirname, 'focus-safe-browser.cjs')));
 let profile, fixture;
 fs.mkdirSync(artifacts, {recursive: true});
@@ -41,9 +41,12 @@ const model = Buffer.concat([scalar(1, 8), message(7, graph), message(8, scalar(
 fs.writeFileSync(path.join(fixture, 'probe-model.onnx'), model);
 fs.writeFileSync(path.join(fixture, 'probe.html'), '<!doctype html><title>ORT packaged runtime verification</title><h1>ORT packaged runtime verification</h1>');
 
+const detectedRuntimeName = fs.existsSync(path.join(source, 'fluent-read-ai/ort-wasm-simd-threaded.jspi.wasm'))
+  ? 'ort-wasm-simd-threaded.jspi'
+  : 'ort-wasm-simd-threaded.asyncify';
 for (const label of ['opus-whisper', 'kokoro', 'paddle']) {
   const prefix = '';
-  const runtimeName = 'ort-wasm-simd-threaded.asyncify';
+  const runtimeName = detectedRuntimeName;
   const packageRoot = fs.realpathSync(path.resolve('node_modules/@huggingface/transformers-kokoro'));
   const req = createRequire(path.join(packageRoot, 'package.json'));
   const dist = path.dirname(req.resolve('onnxruntime-web/webgpu'));

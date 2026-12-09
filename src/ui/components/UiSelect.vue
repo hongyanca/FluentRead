@@ -1,14 +1,14 @@
 <!--
  * @file src/ui/components/UiSelect.vue
  * 文件职责：提供扩展界面统一的下拉选择外观，避免浏览器原生菜单破坏品牌风格。
- * 主要内容：复用 Element Plus 的选择、筛选、多选、键盘与弹层定位，支持按调用方需要独立关闭搜索装饰，单选长标签在关闭时自然换行，透传属性、事件和插槽；仅为 Shadow Root 菜单监听窄屏变化，缓存停用时关闭菜单并清理监听。
+ * 主要内容：复用 Element Plus 的选择、筛选、多选、键盘与弹层定位，支持按调用方需要独立关闭搜索装饰，单选长标签在关闭时自然换行，透传属性、事件和插槽；仅为 Shadow Root 菜单监听窄屏变化，以实例局部指令保留鼠标目标与外部传播，缓存停用时关闭菜单并清理监听。
  * 模块边界：不解释选项、不读写配置；选项内容和挂载容器由调用方提供，不用于宿主网页原生控件。
  -->
 <template>
   <ElSelect
     ref="select"
     class="fluentread-select"
-    :class="{'fluentread-select--wrap-label': wrapLabel && !multiple && !menuOpen}"
+    :class="{'fluentread-select--wrap-label': wrapLabel && !multiple && !menuOpen, 'fluentread-select--menu-open': menuOpen}"
     :show-arrow="false"
     :offset="6"
     :fit-input-width="true"
@@ -36,7 +36,8 @@
 </template>
 <script setup lang="ts">
 import {computed, getCurrentInstance, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useSlots, type Slots} from 'vue';
-import {ElSelect} from 'element-plus';
+import {ClickOutside, ElSelect as ElementSelect} from 'element-plus';
+import {createShadowSelectOutside} from '@/src/ui/shadowSelectOutside';
 import {useUiI18n} from '@/src/ui/i18n';
 import 'element-plus/es/components/select/style/css';
 defineOptions({inheritAttrs: false});
@@ -51,7 +52,10 @@ withDefaults(defineProps<{
 const {t} = useUiI18n();
 const menuOpen = ref(false);
 const slots: Slots = useSlots();
-const select = ref<InstanceType<typeof ElSelect>>();
+const select = ref<InstanceType<typeof ElementSelect>>();
+const shadowOutside = createShadowSelectOutside(ClickOutside);
+// 仅替换本实例的指令定义，保留原选择器与全局 ClickOutside。
+const ElSelect = {...ElementSelect, directives: {...ElementSelect.directives, ClickOutside: shadowOutside.directive}};
 const teleported = ref(true);
 const componentInstance = getCurrentInstance();
 const narrowViewport = ref(false);
@@ -80,14 +84,16 @@ onMounted(() => {
     teleported.value = false;
   }
   startViewportListener();
+  shadowOutside.start();
 });
-onActivated(startViewportListener);
+onActivated(() => {startViewportListener();shadowOutside.start();});
 onDeactivated(() => {
   select.value?.blur();
   menuOpen.value = false;
   stopViewportListener();
+  shadowOutside.stop();
 });
-onBeforeUnmount(stopViewportListener);
+onBeforeUnmount(() => {stopViewportListener();shadowOutside.stop();});
 defineExpose({
   focus: () => select.value?.focus(),
   blur: () => select.value?.blur(),
@@ -103,28 +109,29 @@ defineExpose({
   --el-fill-color-blank: var(--surface, #fff);
 }
 .fluentread-select .el-select__wrapper {
-  min-height: 38px;
+  min-height: var(--fr-control-min-height, 38px);
   padding: 6px 12px;
-  border: 1px solid var(--line, #e5e8ef);
-  border-radius: 12px;
-  background: var(--surface-soft, #f7f8fb);
+  border: 1px solid var(--line, #e3e6ed);
+  border-radius: var(--fr-control-radius, 8px);
+  background: var(--surface-soft, #f6f7f9);
   box-shadow: none;
-  transition: border-color 160ms ease, background 160ms ease, box-shadow 160ms ease;
+  transition: border-color var(--fr-duration-instant, 120ms) var(--fr-ease-out, ease), background-color var(--fr-duration-instant, 120ms) var(--fr-ease-out, ease), box-shadow var(--fr-duration-instant, 120ms) var(--fr-ease-out, ease);
 }
 .fluentread-select .el-select__wrapper:not(.is-disabled):hover {
-  border-color: color-mix(in srgb, var(--muted, #737c8f) 48%, var(--line, #e5e8ef));
+  border-color: var(--fr-color-line-strong, var(--line));
   background: var(--surface, #fff);
 }
 .fluentread-select .el-select__wrapper.is-focused:not(.is-disabled) {
-  border-color: color-mix(in srgb, var(--brand, #ef4776) 65%, var(--line, #e5e8ef));
+  border-color: var(--brand-strong, #d4235a);
   background: var(--surface, #fff);
-  box-shadow: 0 0 0 2px var(--brand-soft, #fff0f4);
+  box-shadow: var(--fr-focus-ring);
 }
 .fluentread-select .el-select__wrapper.is-disabled { opacity: .6; cursor: not-allowed; }
 .fluentread-select .el-select__selected-item,
 .fluentread-select .el-select__input { color: var(--ink, #172033); font-size: 13px; }
-/* 焦点由外层完整控件显示；皮肤的全局输入焦点规则也不能在内部重复绘制矩形。 */
+/* 焦点由外层完整控件显示；皮肤的全局输入焦点规则也不能在内部重复绘制矩形；菜单关闭时隐藏筛选输入光标避免遮挡当前选项。 */
 .fluentread-select .el-select__input:focus-visible { outline: none !important; }
+.fluentread-select:not(.fluentread-select--menu-open) .el-select__input { caret-color: transparent; }
 .fluentread-select .el-select__placeholder.is-transparent { color: var(--muted, #737c8f); }
 .fluentread-select .el-select__caret { color: var(--muted, #737c8f); font-size: 14px; }
 .fluentread-select--wrap-label .el-select__selection { align-items: center; }
@@ -157,6 +164,8 @@ defineExpose({
   --el-text-color-placeholder: var(--muted, #737c8f);
   --el-fill-color-light: var(--surface-soft, #f7f8fb);
 }
+/* 退场菜单及时让出鼠标命中，避免切换选择器时截走松开事件。 */
+.fluentread-select-popper.el-zoom-in-top-leave-active { pointer-events: none; }
 .fluentread-select-popper .el-select-dropdown { max-width: calc(100vw - 26px); border-radius: inherit; }
 .fluentread-select-popper--searchable .el-select-dropdown { min-width: min(220px, calc(100vw - 26px)); }
 .fluentread-select-popper .el-select-dropdown__wrap { max-height: min(320px, 50vh); overscroll-behavior: contain; }

@@ -2,13 +2,16 @@
  * @file src/platform/offscreen/client.ts
  *
  * 文件职责：统一管理扩展自有 DOM 的创建、复用与消息发送，为 OCR、内置翻译和音频等后台能力提供基础设施客户端。
- * 主要内容：定义 runtime/document 依赖端口和 OffscreenClient，串行创建文档、等待接收端 ready 握手，并在接收端丢失时受控重建一次，恢复请求的取消信号贯穿排队和文档变更边界；准备超时后继续持有未结束的原生创建或关闭操作，避免迟到文档与后续重建重叠。默认 chromeOffscreenClient 连接浏览器 API。
+ * 主要内容：为 requests.ts 的已知消息端口及其它能力提供同一底层传输，定义 runtime/document 依赖端口和 OffscreenClient，串行创建文档、以有上限指数退避等待接收端 ready 握手；通过单调递增的 documentEpoch 保护就绪状态，仅在无文档变更且 epoch 一致的 READY 握手确认后置位，已确认就绪且无在途准备时 send() 走快速路径直发消息，跳过重复的 getContexts 与 READY 探测；而在接收端丢失、准备失败、文档重建、变更或查询到空文档集合时立即失效就绪标记并递增 epoch，sendIfPresent 不提升就绪状态，接收端丢失或消息端口异常关闭时受控重建一次，恢复请求的取消信号贯穿排队和文档变更边界；ensureDocument() 仍执行权威探测；准备超时后继续持有未结束的原生创建或关闭操作，避免迟到文档与后续重建重叠。默认 chromeOffscreenClient 连接浏览器 API。
  * 模块边界：只封装文档生命周期与消息可靠性；默认连接 Chrome Offscreen，Firefox 注入文档容器与查询端口，不复制任务调度或业务逻辑。
  */
 
+import {createAbortError as createNamedAbortError, isAbortError} from '@/src/shared/function/abort';
+import {getErrorMessage as errorMessage} from '@/src/shared/function/guards';
+
 export interface OffscreenMessage {
     readonly type: string;
-    readonly [field: string]: unknown;
+    readonly target?: string;
 }
 
 export const OFFSCREEN_READY_MESSAGE_TYPE = 'FLUENT_READ_OFFSCREEN_READY' as const;
@@ -16,10 +19,6 @@ export const OFFSCREEN_CANCEL_CHROME_TRANSLATION_MESSAGE_TYPE = 'CANCEL_CHROME_T
 export const OFFSCREEN_CANCEL_LOCAL_TRANSLATION_MESSAGE_TYPE = 'CANCEL_LOCAL_TRANSLATION_OFFSCREEN' as const;
 export const OFFSCREEN_CANCEL_LOCAL_TTS_MESSAGE_TYPE = 'CANCEL_LOCAL_TTS_OFFSCREEN' as const;
 export const OFFSCREEN_CANCEL_IMAGE_OPERATION_MESSAGE_TYPE = 'CANCEL_IMAGE_OPERATION_OFFSCREEN' as const;
-
-export type OffscreenMessageEnvelope<TMessage extends OffscreenMessage> = TMessage & {
-    readonly target: 'offscreen';
-};
 
 export interface OffscreenRuntimeApi {
     readonly lastError?: {readonly message?: string};
@@ -57,7 +56,7 @@ export interface OffscreenSendOptions {
     /** 整次 prepare/rebuild/send 共用的相对预算，client 会在入口换算成绝对截止时间。 */
     readonly timeoutMs?: number;
     /** 请求取消或超时时尽力发送的纯数据清理消息。 */
-    readonly cancelMessage?: OffscreenMessage;
+    readonly cancelMessage?: OffscreenMessage & Readonly<Record<string, unknown>>;
 }
 
 export interface OffscreenClient {
@@ -77,17 +76,23 @@ export interface OffscreenClient {
 }
 
 const DEFAULT_PREPARATION_TIMEOUT_MS = 10_000;
+const DEFAULT_READY_RETRY_ATTEMPTS = 12;
+const DEFAULT_READY_RETRY_BASE_MS = 25;
+const DEFAULT_READY_RETRY_MAX_MS = 400;
 // 大模型下载可以显式申请十分钟加三十秒收尾；默认准备及其他请求的较短预算保持独立。
 const MAX_OFFSCREEN_TIMEOUT_MS = 630_000;
 
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
+type RecoverableOffscreenError = Error & {unresponsiveExistingDocument?: true};
+
+function isUnresponsiveExistingDocumentError(error: unknown): boolean {
+    return error instanceof Error && (error as RecoverableOffscreenError).unresponsiveExistingDocument === true;
 }
 
 function isMissingReceiverError(error: unknown): boolean {
     const message = errorMessage(error);
     return message.includes('Receiving end does not exist')
-        || message.includes('Could not establish connection');
+        || message.includes('Could not establish connection')
+        || message.includes('message port closed before a response was received');
 }
 
 function normalizeTimeoutMs(value: number | undefined, fallback: number): number {
@@ -95,15 +100,7 @@ function normalizeTimeoutMs(value: number | undefined, fallback: number): number
     return Math.min(MAX_OFFSCREEN_TIMEOUT_MS, Math.max(1, Math.floor(value)));
 }
 
-function createAbortError(): Error {
-    const error = new Error('Offscreen 请求已取消');
-    error.name = 'AbortError';
-    return error;
-}
-
-function isAbortError(error: unknown): boolean {
-    return error instanceof Error && error.name === 'AbortError';
-}
+const createAbortError = (): Error => createNamedAbortError('Offscreen 请求已取消');
 
 function throwIfAborted(signal: AbortSignal): void {
     if (signal.aborted) throw createAbortError();
@@ -118,9 +115,14 @@ export function createOffscreenClient(dependencies: OffscreenClientDependencies)
         promise: Promise<DocumentPreparationResult>;
     } | null = null;
     let documentMutation: Promise<void> | null = null;
-    const readyRetryAttempts = Math.max(1, Math.floor(dependencies.readyRetryAttempts ?? 40));
-    const readyRetryDelay = dependencies.readyRetryDelay
-        ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 25)));
+    let documentReady = false;
+    let documentEpoch = 0;
+    const invalidateDocumentReady = (): void => {
+        documentReady = false;
+        documentEpoch += 1;
+    };
+    const readyRetryAttempts = Math.max(1, Math.floor(dependencies.readyRetryAttempts ?? DEFAULT_READY_RETRY_ATTEMPTS));
+    const customReadyRetryDelay = dependencies.readyRetryDelay;
     const preparationTimeoutMs = normalizeTimeoutMs(
         dependencies.preparationTimeoutMs,
         DEFAULT_PREPARATION_TIMEOUT_MS,
@@ -191,6 +193,7 @@ export function createOffscreenClient(dependencies: OffscreenClientDependencies)
         if (!dependencies.getOffscreen()
             || (!dependencies.getDocumentContexts && typeof runtime.getContexts !== 'function')) return false;
         const contexts = await getExistingContexts();
+        if (contexts.length === 0) invalidateDocumentReady();
         return contexts.length > 0;
     };
 
@@ -208,7 +211,9 @@ export function createOffscreenClient(dependencies: OffscreenClientDependencies)
             runtime.sendMessage({...message, target: 'offscreen'}, (response) => {
                 const runtimeError = dependencies.getRuntime().lastError;
                 if (runtimeError) {
-                    reject(new Error(runtimeError.message || 'Offscreen 消息发送失败'));
+                    const error = new Error(runtimeError.message || 'Offscreen 消息发送失败');
+                    if (isMissingReceiverError(error)) invalidateDocumentReady();
+                    reject(error);
                 } else {
                     resolve(response as TResponse);
                 }
@@ -231,30 +236,68 @@ export function createOffscreenClient(dependencies: OffscreenClientDependencies)
         onCancel,
     );
 
+    const readyBackoffMs = (attempt: number): number => Math.min(
+        DEFAULT_READY_RETRY_MAX_MS,
+        DEFAULT_READY_RETRY_BASE_MS * (2 ** Math.min(attempt, 4)),
+    );
+
+    const waitForReadyBackoff = (attempt: number, deadlineAt: number, signal: AbortSignal): Promise<void> => {
+        if (customReadyRetryDelay) {
+            return runWithinDeadline(customReadyRetryDelay, deadlineAt, 'Offscreen 文档准备超时', signal);
+        }
+        const backoffMs = readyBackoffMs(attempt);
+        let delayTimer: ReturnType<typeof setTimeout> | undefined;
+        return runWithinDeadline(
+            () => new Promise<void>((resolve) => {
+                delayTimer = setTimeout(() => {
+                    delayTimer = undefined;
+                    resolve();
+                }, backoffMs);
+            }),
+            deadlineAt,
+            'Offscreen 文档准备超时',
+            signal,
+            () => {
+                clearTimeout(delayTimer);
+                delayTimer = undefined;
+            },
+        );
+    };
+
     const waitForReceiver = async (signal: AbortSignal, deadlineAt: number): Promise<void> => {
         let lastError: unknown = new Error('Offscreen 文档尚未就绪');
         for (let attempt = 0; attempt < readyRetryAttempts; attempt += 1) {
+            const epoch = documentEpoch;
             try {
                 const response = await sendWithoutCreating<{
                     success?: boolean;
                     ready?: boolean;
                 }, OffscreenMessage>({type: OFFSCREEN_READY_MESSAGE_TYPE}, deadlineAt, signal);
-                if (response?.success === true && response.ready === true) return;
+                if (response?.success === true && response.ready === true) {
+                    if (documentEpoch === epoch) documentReady = true;
+                    return;
+                }
                 lastError = new Error('Offscreen 文档未确认接收端就绪');
             } catch (error) {
                 if (!isMissingReceiverError(error)) throw error;
                 lastError = error;
             }
             if (attempt + 1 < readyRetryAttempts) {
-                await runWithinDeadline(readyRetryDelay, deadlineAt, 'Offscreen 文档准备超时', signal);
+                if (!customReadyRetryDelay && isMissingReceiverError(lastError)
+                    && Date.now() + readyBackoffMs(attempt) >= deadlineAt) {
+                    throw lastError;
+                }
+                await waitForReadyBackoff(attempt, deadlineAt, signal);
             }
         }
         throw lastError;
     };
 
     const mutateDocument = (operation: () => Promise<void>): Promise<void> => {
+        invalidateDocumentReady();
         const pending = operation().finally(() => {
-            if (documentMutation === pending) documentMutation = null;
+            // 准备队列等待实际文档操作结束后才准入下一次变更。
+            documentMutation = null;
         });
         documentMutation = pending;
         return pending;
@@ -264,6 +307,7 @@ export function createOffscreenClient(dependencies: OffscreenClientDependencies)
         forceRecreate: boolean,
         signal: AbortSignal,
         deadlineAt: number,
+        state: {checkingExistingReceiver: boolean},
     ): Promise<DocumentPreparationResult> => {
         const offscreen = dependencies.getOffscreen();
         if (!offscreen || typeof offscreen.createDocument !== 'function') {
@@ -297,7 +341,9 @@ export function createOffscreenClient(dependencies: OffscreenClientDependencies)
             }));
             throwIfAborted(signal);
         }
+        if (!createdDocument) state.checkingExistingReceiver = true;
         await waitForReceiver(signal, deadlineAt);
+        state.checkingExistingReceiver = false;
         return {createdDocument};
     };
 
@@ -305,6 +351,7 @@ export function createOffscreenClient(dependencies: OffscreenClientDependencies)
         forceRecreate: boolean,
         rebuildSignal?: AbortSignal,
     ): Promise<DocumentPreparationResult> => {
+        if (forceRecreate) invalidateDocumentReady();
         const currentPreparation = preparingDocument;
         if (currentPreparation) {
             // 强制重建可以同时满足普通探测，但业务消息丢失接收端后，普通探测绝不能
@@ -337,14 +384,26 @@ export function createOffscreenClient(dependencies: OffscreenClientDependencies)
         // 排队、getContexts、closeDocument 和 createDocument 的每个 await 边界。
         // 文档准备是共享资源，不能继承首个调用方可能只剩数毫秒的业务预算。
         const deadlineAt = Date.now() + preparationTimeoutMs;
+        const state = {checkingExistingReceiver: false};
         const promise = runWithinDeadline(
-            () => prepareDocument(forceRecreate, controller.signal, deadlineAt),
+            () => prepareDocument(forceRecreate, controller.signal, deadlineAt, state),
             deadlineAt,
             'Offscreen 文档准备超时',
             rebuildSignal,
             () => controller.abort(),
-        ).finally(() => {
-            if (preparingDocument?.promise === promise) preparingDocument = null;
+        ).catch((error) => {
+            documentReady = false;
+            const offscreen = dependencies.getOffscreen();
+            if (state.checkingExistingReceiver && !forceRecreate
+                && typeof offscreen?.closeDocument === 'function'
+                && error instanceof Error && !isAbortError(error) && !isMissingReceiverError(error)
+                && new Set(['Offscreen 消息响应超时', 'Offscreen 文档准备超时', 'Offscreen 文档未确认接收端就绪']).has(error.message)) {
+                (error as RecoverableOffscreenError).unresponsiveExistingDocument = true;
+            }
+            throw error;
+        }).finally(() => {
+            // 在途准备只能被复用或等待；只有本次 finally 可以释放槽位。
+            preparingDocument = null;
         });
         preparingDocument = {forceRecreate, ownerSignal: rebuildSignal, promise};
         return promise;
@@ -369,7 +428,7 @@ export function createOffscreenClient(dependencies: OffscreenClientDependencies)
             );
         } catch (error) {
             if (isAbortError(error)) throw error;
-            if (!isMissingReceiverError(error)) {
+            if (!isMissingReceiverError(error) && !isUnresponsiveExistingDocumentError(error)) {
                 throw new Error(`无法创建 Offscreen 文档：${errorMessage(error)}`);
             }
             try {
@@ -415,14 +474,20 @@ export function createOffscreenClient(dependencies: OffscreenClientDependencies)
                 ? messageTimeoutMs
                 : normalizeTimeoutMs(options.timeoutMs, MAX_OFFSCREEN_TIMEOUT_MS);
             const deadlineAt = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
-            const preparationDeadlineAt = deadlineAt ?? Date.now() + preparationTimeoutMs;
+            const maxPreparationBudgetMs = preparationTimeoutMs * 2;
+            const preparationDeadlineAt = deadlineAt === undefined
+                ? Date.now() + maxPreparationBudgetMs
+                : Math.min(deadlineAt, Date.now() + maxPreparationBudgetMs);
             const cancel = () => sendCancellation(options.cancelMessage);
-            await ensureDocumentWithin(preparationDeadlineAt, options.signal, cancel);
+            if (!documentReady || preparingDocument) {
+                await ensureDocumentWithin(preparationDeadlineAt, options.signal, cancel);
+            }
             try {
                 return await sendWithoutCreating<TResponse, TMessage>(message, deadlineAt, options.signal, cancel);
             } catch (error) {
                 if (options.signal?.aborted || isAbortError(error)) throw error;
                 if (!isMissingReceiverError(error)) throw error;
+                invalidateDocumentReady();
                 const rebuildDeadlineAt = deadlineAt ?? Date.now() + preparationTimeoutMs;
                 await runWithinDeadline(
                     () => rebuildDocument(options.signal),

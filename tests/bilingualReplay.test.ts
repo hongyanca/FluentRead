@@ -26,6 +26,7 @@ import {
     beginTranslation,
     ensureTranslationTruncationLayout,
     hasBilingualArtifactHostWriteBudget,
+    getTranslationState,
     isBilingualArtifactDriftOnly,
     isBilingualArtifactHostWriteBudgetCapitulated,
     markTranslationComplete,
@@ -42,6 +43,8 @@ import {isTranslationArtifactCurrent} from
 async function withDocumentRealm<T>(
     document: Document,
     callback: () => T | Promise<T>,
+    readInlineStyles = false,
+    computedColor?: (element: HTMLElement) => string,
 ): Promise<T> {
     const realm = document.defaultView as unknown as Record<string, unknown>;
     const globalRecord = globalThis as unknown as Record<string, unknown>;
@@ -58,6 +61,14 @@ async function withDocumentRealm<T>(
         MutationObserver: realm.MutationObserver,
         Node: realm.Node,
         ShadowRoot: realm.ShadowRoot,
+        // linkedom 不计算 CSS；新保护用例依据真实 inline style 提供所需读数。
+        ...(readInlineStyles ? {getComputedStyle: (element: HTMLElement) => ({
+            display: element.style.display || 'block', visibility: element.style.visibility || 'visible',
+            color: computedColor?.(element) ?? element.style.color ?? '',
+            position: 'static', overflow: 'visible', overflowY: 'visible', height: 'auto',
+            maxHeight: 'none', webkitLineClamp: 'none',
+            getPropertyValue: (name: string) => element.style.getPropertyValue(name) || '',
+        })} : {}),
     };
     const previousDescriptors = new Map<string, PropertyDescriptor | undefined>();
 
@@ -156,6 +167,23 @@ function createCommittedReplayFixture(
     return {owner, state: attempt.state, wrapper, sources, translations};
 }
 
+it('个人来源标记随扩展骨架重放保留，油猴重放与直接渲染都不携带扩展校订标记', async () => {
+    const {document} = parseHTML('<html><head></head><body></body></html>');
+    try {
+        await withDocumentRealm(document, () => {
+            const fixture = createCommittedReplayFixture(document);
+            fixture.state.bilingualReplay!.personalCorrectionId = 'confirmed-record';
+            expect(refreshBilingualTranslationSkeleton(fixture.owner, fixture.state)).toBe(true);
+            expect(fixture.state.bilingualContent!.getAttribute('data-fr-personal-correction')).toBe('true');
+            vi.stubEnv('BROWSER', 'userscript');
+            expect(refreshBilingualTranslationSkeleton(fixture.owner, fixture.state)).toBe(true);
+            expect(fixture.state.bilingualContent!.hasAttribute('data-fr-personal-correction')).toBe(false);
+            const direct = document.createElement('p'); direct.textContent = 'Source';
+            expect(appendBilingualTranslation(direct, '译文', {personalCorrectionId: 'confirmed-record'}).hasAttribute('data-fr-personal-correction')).toBe(false);
+        });
+    } finally {vi.unstubAllEnvs();}
+});
+
 /**
  * 单槽候选：整段可见文本就是一个链接。多槽候选会把整段译文降级成纯文本，
  * 这里的骨架仍然携带复制来的内联节点，用于验证宿主改写这些节点属性时的行为。
@@ -191,6 +219,38 @@ function createCommittedSingleSlotFixture(
     return {owner, state: attempt.state, wrapper, sources, translations};
 }
 
+function createCommittedMixedSourceFixture(
+    document: Document, markup: string, tag: 'h3' | 'p' = 'h3',
+): CommittedReplayFixture {
+    document.body.innerHTML = `<section class="markdown-body"><${tag} id="owner">${markup}</${tag}></section>`;
+    const owner = document.querySelector<HTMLElement>('#owner')!;
+    const core = getCurrentTranslationCore();
+    const options = {protectedElement: owner};
+    const snapshot = createTranslationSourceSnapshot(owner, core.shouldStayOriginal, undefined, options);
+    const liveSlots = collectLiveTranslationTextSlots(owner, core.shouldStayOriginal, undefined, options);
+    const sources = snapshot.slots.map(slot => slot.source);
+    const translations = sources.map((_, index) => `译文${index + 1}`);
+    const attempt = beginTranslation(owner, 'bilingual', 'content', false, sources.join(' '),
+        liveSlots.map(slot => slot.node))!;
+    expect(markTranslationComplete(owner, attempt.state, attempt.generation, false)).toBe(true);
+    const html = applyTranslationsToSnapshot(snapshot, translations);
+    const wrapper = appendBilingualTranslation(owner, html, {
+        sourceSkeleton: snapshot.clone, targetLanguage: 'zh-Hans', style: 1, longParagraphLineBreak: false,
+    });
+    setBilingualContent(owner, wrapper, {sources, translations, targetLanguage: 'zh-Hans', style: 1, longParagraphLineBreak: false});
+    setRenderedStyleAttribute(owner);
+    return {owner, state: attempt.state, wrapper, sources, translations};
+}
+
+/** 回归失败时最多重放四次，然后沿生产恢复路径退出；真实 MO 不会拖死测试进程。 */
+function boundedReplayHook() {
+    let calls = 0;
+    const hook = vi.fn((owner: HTMLElement, state: TranslationState) =>
+        ++calls <= 4 && refreshBilingualTranslationSkeleton(owner, state));
+    setBilingualSkeletonRefreshHandler(hook);
+    return hook;
+}
+
 /**
  * 布局观察器使用 realm 自身的 MutationObserver，linkedom 会异步投递记录，
  * 因此宿主 mutation 之后需要让出几个宏任务，等观察器与状态机的微任务都执行完。
@@ -201,7 +261,299 @@ async function flushLayoutRefresh(): Promise<void> {
     }
 }
 
+/**
+ * Issue #969 screenshot paragraph, from
+ * https://github.com/nicobailon/pi-subagents/blob/main/docs/models.md
+ * License: https://github.com/nicobailon/pi-subagents/blob/main/LICENSE
+ *
+ * MIT License
+ * Copyright (c) 2026 Nico Bailon
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+const githubModelsParagraph =
+    '<code>subagents.defaultModel</code> and <code>subagents.defaultProvider</code> apply to builtin, package, user, project, and runtime-registered agents. ' +
+    '<code>defaultModel</code> fills only agents that do not set <code>model</code> in frontmatter or in their runtime definition. ' +
+    '<code>defaultProvider</code> is also applied to frontmatter and override models so bare ids resolve against the intended provider. ' +
+    'Per-run model overrides and <code>agentOverrides.&lt;name&gt;.model</code> win over frontmatter and the global default. ' +
+    'The same <code>agentOverrides</code> block can change <code>tools</code>, <code>skills</code>, inherited context, prompt text, or disable an agent ' +
+    '(see <a href="https://github.com/nicobailon/pi-subagents/blob/main/docs/agents.md">agents.md</a>); matching custom-agent frontmatter is replaced for any field set by the override. ' +
+    'Runtime-registered agents take only <code>model</code>, <code>defaultProvider</code>, <code>fast</code>, and <code>thinking</code> ' +
+    'from <code>agentOverrides.&lt;name&gt;</code>; their other definition fields stay owned by the registering extension.';
+
 describe('双语译文骨架重放', () => {
+    it('首次翻译与骨架重放均读取当前链接颜色，保留译文及宿主链接节点', async () => {
+        const {document} = parseHTML('<html><head></head><body></body></html>');
+        let color = 'rgb(220, 38, 38)';
+        await withDocumentRealm(document, () => {
+            const fixture = createCommittedMixedSourceFixture(document,
+                'Read <a id="source-link" href="https://example.com/guide" class="host-accent"><span>@steipete</span></a> <code>npm install</code>', 'p');
+            const link = fixture.owner.querySelector<HTMLAnchorElement>('#source-link')!;
+            const sourceText = link.firstChild;
+            const translations = [...fixture.state.bilingualReplay!.translations];
+            const translatedText = fixture.wrapper.textContent;
+            expect(fixture.wrapper.querySelector<HTMLAnchorElement>('a')?.style.color).toBe('rgb(220, 38, 38)');
+
+            link.className = 'host-accent-updated';
+            color = 'rgb(31, 111, 235)';
+            expect(refreshBilingualTranslationSkeleton(fixture.owner, fixture.state)).toBe(true);
+            expect(fixture.state.bilingualContent).toBe(fixture.wrapper);
+            expect(fixture.wrapper.querySelector<HTMLAnchorElement>('a')?.style.color).toBe('rgb(31, 111, 235)');
+            expect(fixture.wrapper.textContent).toBe(translatedText);
+            expect(fixture.state.bilingualReplay!.translations).toEqual(translations);
+            expect(fixture.owner.querySelector('#source-link')).toBe(link);
+            expect(link.firstChild).toBe(sourceText);
+            expect(link.className).toBe('host-accent-updated');
+            expect(link.hasAttribute('style')).toBe(false);
+            expect(fixture.wrapper.querySelector('a')?.hasAttribute('class')).toBe(false);
+            expect(isTranslationArtifactCurrent(fixture.owner, fixture.state)).toBe(true);
+        }, true, element => element.localName === 'a' ? color : '');
+    });
+
+    it('issue #969 的 GitHub 混合行内代码段落在真实 MO 中保留译文并有界复验', async () => {
+        const {document} = parseHTML('<html><head></head><body></body></html>');
+        await withDocumentRealm(document, async () => {
+            vi.stubGlobal('location', {href: 'https://github.com/nicobailon/pi-subagents/blob/main/docs/models.md'});
+            const hook = boundedReplayHook();
+            const mutations: MutationRecord[] = [];
+            const artifactObserver = new MutationObserver(records => mutations.push(...records));
+            artifactObserver.observe(document.body, {childList: true, subtree: true});
+            try {
+                const fixture = createCommittedMixedSourceFixture(document, githubModelsParagraph, 'p');
+                const {owner, state, wrapper} = fixture;
+                const generation = state.generation;
+                const sourceNodes = [...state.sourceTextNodes!];
+                const codes = Array.from(owner.children).filter(child => child.localName === 'code');
+                const codeHTML = codes.map(code => code.outerHTML);
+                const sourceLink = Array.from(owner.children).find(child => child.localName === 'a')!;
+                const sourceLinkHref = sourceLink.getAttribute('href');
+                expect(codes).toHaveLength(14);
+                expect(fixture.sources).not.toContain('agents.md');
+                expect(sourceNodes.every(node => node.parentElement?.localName !== 'code')).toBe(true);
+                expect(getCurrentTranslationCore().inspect(owner).candidate?.element).toBe(owner);
+
+                const expectCurrent = () => {
+                    expect(getTranslationState(owner)).toBe(state);
+                    expect(state.generation).toBe(generation);
+                    expect(state.controller.signal.aborted).toBe(false);
+                    expect(state.bilingualContent).toBe(wrapper);
+                    expect(wrapper.parentNode).toBe(owner);
+                    expect(owner.querySelectorAll(':scope > .fluent-read-bilingual-content')).toHaveLength(1);
+                    expect(state.bilingualReplay?.sources).toEqual(fixture.sources);
+                    expect(state.bilingualReplay?.translations).toEqual(fixture.translations);
+                    expect(codes.map(code => code.outerHTML)).toEqual(codeHTML);
+                    expect(codes.every(code => code.parentNode === owner)).toBe(true);
+                    expect(sourceLink.parentNode).toBe(owner);
+                    expect(sourceLink.getAttribute('href')).toBe(sourceLinkHref);
+                    expect(isTranslationArtifactCurrent(owner, state) ||
+                        isBilingualArtifactDriftOnly(owner, state)).toBe(true);
+                };
+
+                await flushLayoutRefresh();
+                expect(hook).not.toHaveBeenCalled();
+                expect(state.sourceTextNodes).toEqual(sourceNodes);
+                expectCurrent();
+
+                // 旧版在 resize 后用另一套 Text 保护规则复验，静置正常也会进入自重放循环。
+                const RealmEvent = (document.defaultView as unknown as {Event: typeof Event}).Event;
+                for (let round = 0; round < 3; round += 1) {
+                    document.defaultView!.dispatchEvent(new RealmEvent('resize'));
+                    await flushLayoutRefresh();
+                    expect(hook).not.toHaveBeenCalled();
+                    expect(state.sourceTextNodes).toEqual(sourceNodes);
+                    expectCurrent();
+                }
+
+                // 原文链接提示只刷新安全骨架一次；译文副本的装饰不重写、不耗尽修复预算。
+                sourceLink.setAttribute('title', 'Agent definitions');
+                await flushLayoutRefresh();
+                expect(hook).toHaveBeenCalledTimes(1);
+                for (let round = 0; round < 3; round += 1) {
+                    const copiedLink = wrapper.querySelector('a')!;
+                    copiedLink.setAttribute('title', `Preview ${round}`);
+                    copiedLink.setAttribute('tabindex', round % 2 ? '-1' : '0');
+                    await flushLayoutRefresh();
+                    expect(hook).toHaveBeenCalledTimes(1);
+                    expect(state.sourceTextNodes).toEqual(sourceNodes);
+                    expectCurrent();
+                }
+                expect(hasBilingualArtifactHostWriteBudget(owner)).toBe(false);
+
+                // 等价 Text 重绘与宿主提示同时提交，重绑实时来源而不替换译文或原文 code/link。
+                const previous = sourceNodes[0]!;
+                const replacement = document.createTextNode(previous.data);
+                previous.parentNode!.replaceChild(replacement, previous);
+                owner.setAttribute('title', 'Equivalent host repaint');
+                await flushLayoutRefresh();
+                expect(hook).toHaveBeenCalledTimes(2);
+                expect(state.sourceTextNodes).toEqual([replacement, ...sourceNodes.slice(1)]);
+                expectCurrent();
+                await flushLayoutRefresh();
+                expect(hook).toHaveBeenCalledTimes(2);
+                expect(mutations.flatMap(record => Array.from(record.addedNodes))
+                    .filter(node => node === wrapper)).toHaveLength(1);
+                expect(mutations.flatMap(record => Array.from(record.removedNodes))
+                    .filter(node => node === wrapper)).toHaveLength(0);
+
+                const currentSource = owner.cloneNode(true) as HTMLElement;
+                currentSource.querySelector('.fluent-read-bilingual-content')!.remove();
+                restoreAllTranslations();
+                expect(getTranslationState(owner)).toBeUndefined();
+                expect(wrapper.parentNode).toBeNull();
+                expect(replacement.parentNode).toBe(owner);
+                expect(previous.parentNode).toBeNull();
+                expect(owner.innerHTML).toBe(currentSource.innerHTML);
+            } finally {
+                artifactObserver.disconnect();
+                setBilingualSkeletonRefreshHandler(undefined);
+                vi.unstubAllGlobals();
+            }
+        });
+    });
+
+    it.each([
+        ['Brown 数字 H3', '1<tt>&nbsp;</tt><a id="source-meta" name="(part._.Introduction)"></a>Introduction'],
+        ['数字 badge', '<span id="source-meta">23</span>Introduction'],
+        ['域名链接', 'Read <a id="source-meta" href="https://thenewstack.io/">TheNewStack.io</a>'],
+        ['Python 数字脚注', 'Read text<a id="source-meta" href="#note">[<span>2</span>]</a>'],
+    ])('%s 在真实 MO 中提交与宿主属性重放均有界收敛', async (_name, markup) => {
+        const {document} = parseHTML('<html><head></head><body></body></html>');
+        await withDocumentRealm(document, async () => {
+            const observe = vi.spyOn(document.defaultView!.MutationObserver.prototype, 'observe');
+            const hook = boundedReplayHook();
+            try {
+                const fixture = createCommittedMixedSourceFixture(document, markup);
+                const sourceNodes = [...fixture.state.sourceTextNodes!];
+                const sourceClone = fixture.owner.cloneNode(true) as HTMLElement;
+                sourceClone.querySelector('[data-fr-translation-owned="true"]')!.remove();
+                const sourceHTML = sourceClone.innerHTML;
+                await flushLayoutRefresh();
+                expect(observe).toHaveBeenCalled();
+                expect(hook).not.toHaveBeenCalled();
+                expect(getTranslationState(fixture.owner)).toBe(fixture.state);
+                expect(tryRepairBilingualTranslationArtifact(fixture.owner, fixture.state)).toBe('repaired');
+
+                fixture.owner.querySelector('#source-meta')!.setAttribute('title', 'Host tooltip');
+                await flushLayoutRefresh();
+                expect(hook).toHaveBeenCalledTimes(1);
+                await flushLayoutRefresh();
+                expect(hook).toHaveBeenCalledTimes(1);
+                expect(getTranslationState(fixture.owner)).toBe(fixture.state);
+                expect(fixture.state.controller.signal.aborted).toBe(false);
+                expect(fixture.state.sourceTextNodes).toEqual(sourceNodes);
+                expect(fixture.state.bilingualContent).toBe(fixture.wrapper);
+                expect(fixture.wrapper.parentNode).toBe(fixture.owner);
+                expect(fixture.state.bilingualReplay?.sources).toEqual(fixture.sources);
+                expect(fixture.state.bilingualReplay?.translations).toEqual(fixture.translations);
+                const meta = fixture.owner.querySelector('#source-meta')!;
+                expect(meta.getAttribute('title')).toBe('Host tooltip');
+                if (meta.localName === 'a') {
+                    expect(fixture.wrapper.querySelector('[title="Host tooltip"]')).not.toBeNull();
+                }
+                expect(isTranslationArtifactCurrent(fixture.owner, fixture.state)).toBe(true);
+
+                restoreAllTranslations();
+                expect(getTranslationState(fixture.owner)).toBeUndefined();
+                expect(fixture.wrapper.parentNode).toBeNull();
+                fixture.owner.querySelector('#source-meta')!.removeAttribute('title');
+                expect(fixture.owner.innerHTML).toBe(sourceHTML);
+            } finally {setBilingualSkeletonRefreshHandler(undefined); observe.mockRestore();}
+        });
+    });
+
+    it('受保护数字 badge 更新重放骨架并保留原文，再次观察不重复重放', async () => {
+        const {document} = parseHTML('<html><head></head><body></body></html>');
+        await withDocumentRealm(document, async () => {
+            const hook = boundedReplayHook();
+            try {
+                const fixture = createCommittedMixedSourceFixture(document, '<span id="badge">23</span>Introduction');
+                await flushLayoutRefresh();
+                expect(hook).not.toHaveBeenCalled();
+                fixture.owner.querySelector('#badge')!.textContent = '24';
+                // linkedom 的 childList.target 是观察根且不投递 characterData；
+                // 宿主同步的 title 写入通过真实 MO 唤醒同一来源检查。
+                fixture.owner.querySelector('#badge')!.setAttribute('title', '24');
+                const hostSource = fixture.owner.cloneNode(true) as HTMLElement;
+                hostSource.querySelector('[data-fr-translation-owned="true"]')!.remove();
+                await flushLayoutRefresh();
+                expect(hook).toHaveBeenCalledTimes(1);
+                await flushLayoutRefresh();
+                expect(hook).toHaveBeenCalledTimes(1);
+                expect(getTranslationState(fixture.owner)).toBe(fixture.state);
+                expect(fixture.wrapper.textContent).toContain('24');
+                expect(fixture.wrapper.textContent).toContain('译文1');
+                restoreAllTranslations();
+                expect(fixture.owner.innerHTML).toBe(hostSource.innerHTML);
+            } finally {setBilingualSkeletonRefreshHandler(undefined);}
+        });
+    });
+
+    it('同原文 Text 重绘只重绑定一次，新正文变更仍撤下旧译文', async () => {
+        const {document} = parseHTML('<html><head></head><body></body></html>');
+        await withDocumentRealm(document, async () => {
+            const hook = boundedReplayHook();
+            try {
+                const fixture = createCommittedMixedSourceFixture(document, '<span>23</span>Introduction');
+                await flushLayoutRefresh();
+                const oldSource = fixture.state.sourceTextNodes![0]!;
+                const replacement = document.createTextNode('Introduction');
+                oldSource.parentNode!.replaceChild(replacement, oldSource);
+                fixture.owner.setAttribute('title', 'Host repaint');
+                await flushLayoutRefresh();
+                expect(getTranslationState(fixture.owner)).toBe(fixture.state);
+                expect(fixture.wrapper.parentNode).toBe(fixture.owner);
+                // 真实属性 record 唤醒，等价 Text 重绘仍复用译文并重绑槽身份。
+                expect(hook).toHaveBeenCalledTimes(1);
+                expect(fixture.state.sourceTextNodes).toEqual([replacement]);
+                replacement.data = 'Changed source';
+                fixture.owner.setAttribute('title', 'Changed source');
+                await flushLayoutRefresh();
+                expect(getTranslationState(fixture.owner)).toBeUndefined();
+                expect(fixture.state.controller.signal.aborted).toBe(true);
+                expect(fixture.wrapper.parentNode).toBeNull();
+                expect(fixture.owner.textContent).toBe('23Changed source');
+            } finally {setBilingualSkeletonRefreshHandler(undefined);}
+        });
+    });
+
+    it.each([
+        ['translate', (node: HTMLElement) => node.setAttribute('translate', 'no')],
+        ['hidden', (node: HTMLElement) => node.setAttribute('hidden', '')],
+        ['display', (node: HTMLElement) => {node.style.display = 'none';}],
+        ['visibility', (node: HTMLElement) => {node.style.visibility = 'hidden';}],
+    ] as const)('%s 来源保护变化仍恢复，保留宿主保护写入', async (_name, protect) => {
+        const {document} = parseHTML('<html><head></head><body></body></html>');
+        await withDocumentRealm(document, async () => {
+            const hook = boundedReplayHook();
+            try {
+                const fixture = createCommittedMixedSourceFixture(document, '<span id="source">Introduction</span>');
+                await flushLayoutRefresh();
+                protect(fixture.owner.querySelector<HTMLElement>('#source')!);
+                const hostHTML = fixture.owner.cloneNode(true) as HTMLElement;
+                hostHTML.querySelector('[data-fr-translation-owned="true"]')!.remove();
+                await flushLayoutRefresh();
+                expect(getTranslationState(fixture.owner)).toBeUndefined();
+                expect(fixture.state.controller.signal.aborted).toBe(true);
+                expect(fixture.wrapper.parentNode).toBeNull();
+                expect(fixture.owner.innerHTML).toBe(hostHTML.innerHTML);
+                expect(hook.mock.calls.length).toBeLessThanOrEqual(1);
+            } finally {setBilingualSkeletonRefreshHandler(undefined);}
+        }, true);
+    });
+
     it.each([true, false])('宿主刷新骨架时保持已提交的长段落换行 %s', async (frozen) => {
         const {document} = parseHTML('<html><body></body></html>');
         await withDocumentRealm(document, () => {

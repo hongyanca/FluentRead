@@ -1,17 +1,18 @@
 <!--
 @file src/features/settings/ui/ConfigManagement.vue
-文件职责：提供备份与恢复页面的配置云备份、完整数据备份和设置历史。
-主要内容：按页内分类切换完整备份入口与设置历史；列表每行只保留版本、一句概要和时间——单项修改给出“改前 → 改后”，多项修改只给数量，自动快照只给时间和与当前的差异数——具体修改在详情里区分当时的修改和恢复时的差异，并保留动态服务名称、多语言与安全恢复。恢复确认、取消后的焦点归还及回包保持页面和预览目标归属。
-模块边界：本组件拥有设置历史的预览与恢复；本机备份与导入由 LocalDataManagement 编排，配置云备份由独立 CloudConfigBackup 组件及后台服务负责。
+文件职责：提供备份与恢复页面的配置云备份、完整数据备份和设置历史；历史预览以适度宽度呈现差异，完整配置按需展开。
+主要内容：按页内分类切换完整备份入口与设置历史，仅在历史分区活跃时派生和渲染列表；列表每行只保留版本、一句概要和时间——单项修改给出“改前 → 改后”，多项修改只给数量，自动快照只给时间和与当前的差异数——具体修改在详情里区分当时的修改和恢复时的差异，并保留动态服务名称、多语言与安全恢复。恢复确认、取消后的焦点归还及回包保持页面和预览目标归属。
+模块边界：本组件拥有设置历史的预览与恢复，并向本机备份入口转交页面与备份分区的活跃归属；本机备份与导入由 LocalDataManagement 编排，配置云备份由独立 CloudConfigBackup 组件及后台服务负责。
 -->
 <template>
   <section class="config-management">
     <SettingsPanel name="backup" :active="props.activePanel">
-<CloudConfigBackup v-if="props.active && (!props.activePanel || props.activePanel === 'backup')" />
-<LocalDataManagement :config="config" />
+<CloudConfigBackup v-if="browserCapabilities.browser !== 'userscript' && props.active && (!props.activePanel || props.activePanel === 'backup')" />
+<LocalDataManagement :config="config" :active="props.active && (!props.activePanel || props.activePanel === 'backup')" />
 </SettingsPanel>
 
 <SettingsPanel name="history" :active="props.activePanel">
+  <template v-if="previewIsActive()">
     <header class="history-heading">
       <h2>设置历史</h2>
       <p>用于找回误改的设置；不包含单词本、模型用量或 API 凭据</p>
@@ -24,23 +25,23 @@
             <p>{{ t('settings.history.recentHint') }}</p>
           </div>
         </header>
-        <div v-if="historyEntries.length" class="version-list">
+        <div v-if="historyRows.length" class="version-list">
           <button
-            v-for="entry in historyEntries"
+            v-for="{entry, title, change} in historyRows"
             :key="entry.version"
             type="button"
             class="version-entry"
             :class="{ current: entry.version === currentHistoryVersion }"
-            :aria-label="`${historyTitle(entry)}，v${entry.version}，${formatTime(entry.savedAt)}`"
+            :aria-label="`${title}，v${entry.version}，${formatTime(entry.savedAt)}`"
             @click="openHistoryPreview(entry)"
           >
             <span class="version-badge">v{{ entry.version }}</span>
             <span class="version-copy">
-              <strong>{{ historyTitle(entry) }}</strong>
-              <span v-if="soleChange(entry)" class="change-values">
-                <span class="change-before">{{ translateLegacy(soleChange(entry)!.before) }}</span>
+              <strong>{{ title }}</strong>
+              <span v-if="change" class="change-values">
+                <span class="change-before">{{ translateLegacy(change.before) }}</span>
                 <span class="change-arrow" aria-hidden="true">→</span>
-                <span class="change-after">{{ translateLegacy(soleChange(entry)!.after) }}</span>
+                <span class="change-after">{{ translateLegacy(change.after) }}</span>
               </span>
               <small v-else-if="!entry.diff">{{ t('settings.history.noPrevious') }}</small>
               <small v-else-if="entry.diff.changeCount > 1">{{ t('settings.history.changeCount', {count: entry.diff.changeCount}) }}</small>
@@ -83,12 +84,13 @@
       </section>
     </div>
 
+  </template>
 </SettingsPanel>
     <el-dialog
       v-model="previewVisible"
       class="config-preview-dialog"
       :title="previewTitle"
-      width="min(880px, calc(100vw - 32px))"
+      width="min(680px, calc(100vw - 32px))"
       destroy-on-close
       @closed="clearPreview"
     >
@@ -122,7 +124,7 @@
         </div>
         <div v-else class="diff-empty">{{ previewMode === 'changes' ? t(displayDiff ? 'settings.history.noVisibleChanges' : 'settings.history.noPrevious') : t('settings.history.sameConfig') }}</div>
 
-        <details class="json-details">
+        <details class="json-details fr-dialog-disclosure">
           <summary>查看完整配置 JSON</summary>
           <pre>{{ previewJson }}</pre>
         </details>
@@ -145,7 +147,7 @@
       class="config-restore-confirm-dialog"
       title="确认恢复设置"
       width="min(420px, calc(100vw - 32px))"
-      append-to-body
+      :append-to-body="!optionsUiRoot"
       destroy-on-close
       @open-auto-focus="rememberConfirmationOrigin(operation)"
       @focusin="rememberConfirmationFocus(operation, $event)"
@@ -163,12 +165,14 @@
 </template>
 
 <script setup lang="ts">
-import {computed, nextTick, onActivated, onDeactivated, onUnmounted, ref, shallowRef, watch} from 'vue';
-import CloudConfigBackup from './CloudConfigBackup.vue';
+import {computed, defineAsyncComponent, inject, nextTick, onActivated, onDeactivated, onUnmounted, ref, shallowRef, watch} from 'vue';
+import {browserCapabilities} from '@/src/platform/browser/capabilities';
+const CloudConfigBackup = defineAsyncComponent(() => import('./CloudConfigBackup.vue').then(module => module.default));
 import {ElMessage} from 'element-plus';
 import browser from 'webextension-polyfill';
 import {getMultilingualTargetLanguageLabel, options} from '@/src/core/config/catalog';
 import {getCustomOpenAIProviderLabel} from '@/src/core/config/customOpenAI';
+import {getCompositeTranslationProvider} from '@/src/core/config/compositeTranslation';
 import {buildConfigDiff, type ConfigDiffResult} from '@/src/core/config/diff';
 import {buildConfigHistoryTimeline, type ConfigHistoryTimelineEntry} from '../model/configHistory';
 import type {Config} from '@/src/core/config/model';
@@ -196,12 +200,18 @@ const props = defineProps<{
   config: Config
   activePanel?: string
 }>();
+const optionsUiRoot = inject<HTMLElement | null | undefined>('fluentread:options-ui-root', undefined);
 const {language, translateLegacy, t} = useUiI18n();
 const sendRuntimeMessage = browser.runtime.sendMessage.bind(browser.runtime);
 
 const configHistory = ref<ConfigHistoryState>(getConfigHistorySnapshot());
 const configBackups = ref<ConfigAutoBackupState>(getConfigAutoBackupsSnapshot());
 const historyEntries = computed(() => buildConfigHistoryTimeline(configHistory.value.entries));
+const historyRows = computed(() => historyEntries.value.map(entry => ({
+  entry,
+  title: historyTitle(entry),
+  change: soleChange(entry),
+})));
 const backupEntries = computed(() => [...configBackups.value.entries].reverse());
 const currentHistoryVersion = computed(() => configHistory.value.entries[configHistory.value.cursor]?.version ?? null);
 
@@ -223,22 +233,25 @@ onUnmounted(() => {
   unsubscribeBackups();
 });
 
+const fullDateFormatter = computed(() => new Intl.DateTimeFormat(language.value, {
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+}));
+const shortDateFormatter = computed(() => new Intl.DateTimeFormat(language.value, {
+  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+}));
+
 function formatTime(savedAt: string): string {
   const date = new Date(savedAt);
   if (Number.isNaN(date.getTime())) return translateLegacy('时间未知');
-  return new Intl.DateTimeFormat(language.value, {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-  }).format(date);
+  return fullDateFormatter.value.format(date);
 }
 
 /** 列表里只显示到分钟，完整时间保留在悬停提示和无障碍名称里。 */
 function formatShortTime(savedAt: string): string {
   const date = new Date(savedAt);
   if (Number.isNaN(date.getTime())) return translateLegacy('时间未知');
-  return new Intl.DateTimeFormat(language.value, {
-    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
-  }).format(date);
+  return shortDateFormatter.value.format(date);
 }
 
 function snapshotSummary(value: ConfigHistoryEntry['config'] | ConfigAutoBackupEntry['config']): string {
@@ -249,6 +262,7 @@ function snapshotSummary(value: ConfigHistoryEntry['config'] | ConfigAutoBackupE
     language.value,
   );
   const service = options.services.find((item: any) => item.value === value.service)?.label
+    || getCompositeTranslationProvider(value.compositeTranslationProviders, value.service)?.name
     || getCustomOpenAIProviderLabel(value.customOpenAIProviders, value.service);
   const rules = (value.alwaysTranslateDomains?.length || 0) + (value.disabledExtensionDomains?.length || 0);
   return `${target} · ${translateLegacy(service)} · ${translateLegacy(`${rules} 条网站规则`)}`;
@@ -481,9 +495,10 @@ async function confirmRestore(operation: RestoreOperation) {
       configHistory.value = result.history;
     }
     previewVisible.value = false;
-    ElMessage.success('设置已恢复');
+    ElMessage.success(optionsUiRoot ? {message: '设置已恢复', appendTo: optionsUiRoot} : '设置已恢复');
   } catch (error) {
-    if (isCurrentRestore(operation)) ElMessage.error(`恢复失败：${error instanceof Error ? error.message : '请稍后重试'}`);
+    const errorText = `恢复失败：${error instanceof Error ? error.message : '请稍后重试'}`;
+    if (isCurrentRestore(operation)) ElMessage.error(optionsUiRoot ? {message: errorText, appendTo: optionsUiRoot} : errorText);
   } finally {
     cancelRestore(operation);
   }
@@ -499,21 +514,21 @@ async function confirmRestore(operation: RestoreOperation) {
 .version-panel { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); box-shadow: 0 7px 22px rgba(31, 40, 61, .035); }
 .version-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
 .version-panel-heading h2 { margin: 0; color: var(--ink); font-size: 16px; }
-.version-panel-heading p { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.5; }
+.version-panel-heading p { margin: 0; color: var(--muted); font-size: var(--fr-text-xs, 11px); line-height: 1.5; }
 .version-list { max-height: 520px; overflow-y: auto; }
 .version-entry { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 12px; width: 100%; min-height: 62px; padding: 11px 16px; border: 0; border-bottom: 1px solid var(--line); color: inherit; background: transparent; text-align: left; cursor: pointer; }
 .version-entry:last-child { border-bottom: 0; }
 .version-entry:hover { background: var(--surface-soft); }
 .version-entry.current { background: var(--brand-soft); }
 .version-entry:focus-visible { position: relative; outline: 2px solid var(--brand-strong); outline-offset: -3px; }
-.version-badge { display: grid; place-items: center; min-height: 28px; border-radius: 9px; color: var(--brand-strong); background: var(--brand-soft); font-size: 10px; font-weight: 800; }
-.version-badge.backup { color: #267260; background: #eaf8f4; }
+.version-badge { display: grid; place-items: center; min-height: 28px; border-radius: var(--fr-control-radius, 8px); color: var(--brand-strong); background: var(--brand-soft); font-size: var(--fr-text-xs, 11px); font-weight: 700; }
+.version-badge.backup { color: var(--fr-success, #15803d); background: var(--fr-success-soft, #ecfdf3); }
 .version-copy { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
 .version-copy strong { color: var(--ink); font-size: 12px; font-weight: 600; line-height: 1.5; white-space: normal; overflow-wrap: anywhere; }
 .version-copy strong time { color: inherit; font-size: inherit; }
 .version-side { display: flex; align-items: center; gap: 12px; flex: none; }
-.version-side time { color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.version-copy small, .version-copy time { color: var(--muted); font-size: 10px; line-height: 1.5; }
+.version-side time { color: var(--muted); font-size: var(--fr-text-xs, 11px); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.version-copy small, .version-copy time { color: var(--muted); font-size: var(--fr-text-xs, 11px); line-height: 1.5; }
 .change-values { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; min-width: 0; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
 .change-values > span { min-width: 0; }
 .change-before { color: var(--muted); max-width: 100%; }
@@ -525,30 +540,30 @@ async function confirmRestore(operation: RestoreOperation) {
 .preview-comparison button[aria-pressed="true"] { border-color: var(--brand-strong); color: var(--brand-strong); background: var(--brand-soft); }
 .preview-comparison button:focus-visible { outline: 2px solid var(--brand-strong); outline-offset: 2px; }
 .comparison-hint { margin: 10px 2px 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
-.view-link, .current-mark { color: var(--brand-strong); font-size: 10px; font-weight: 750; }
+.view-link, .current-mark { color: var(--brand-strong); font-size: var(--fr-text-xs, 11px); font-weight: 700; }
 .current-mark { padding: 3px 7px; border-radius: 999px; background: var(--brand-soft); }
 .version-empty { padding: 28px 16px; color: var(--muted); font-size: 11px; text-align: center; }
-.preview-summary { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface-soft); }
+.preview-summary { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 13px 14px; border: 1px solid var(--line); border-radius: var(--fr-card-radius, 12px); background: var(--surface-soft); }
 .preview-summary > div { display: flex; flex-direction: column; gap: 3px; }
-.preview-summary span { color: var(--muted); font-size: 10px; }
-.preview-summary strong { color: var(--ink); font-size: 12px; }
-.preview-summary b { padding: 5px 9px; border-radius: 999px; color: var(--brand-strong); background: var(--brand-soft); font-size: 10px; }
-.preview-summary b.empty { color: #267260; background: #eaf8f4; }
+.preview-summary span { color: var(--muted); font-size: 12px; }
+.preview-summary strong { color: var(--ink); font-size: 13px; }
+.preview-summary b { padding: 4px 9px; border-radius: 999px; color: var(--brand-strong); background: var(--brand-soft); font-size: var(--fr-text-xs, 11px); }
+.preview-summary b.empty { color: var(--fr-success, #15803d); background: var(--fr-success-soft, #ecfdf3); }
 .diff-groups { display: grid; gap: 14px; max-height: 48vh; margin-top: 16px; padding-right: 4px; overflow-y: auto; }
 .diff-group h3 { display: flex; align-items: center; gap: 7px; margin: 0 0 7px; color: var(--ink); font-size: 12px; }
-.diff-group h3 span { display: grid; place-items: center; min-width: 20px; height: 20px; border-radius: 999px; color: var(--brand-strong); background: var(--brand-soft); font-size: 9px; }
+.diff-group h3 span { display: grid; place-items: center; min-width: 20px; height: 20px; border-radius: 999px; color: var(--brand-strong); background: var(--brand-soft); font-size: var(--fr-text-xs, 11px); font-variant-numeric: tabular-nums; }
 .diff-list { overflow: hidden; border: 1px solid var(--line); border-radius: 12px; }
 .diff-item { display: grid; grid-template-columns: minmax(130px, .65fr) repeat(2, minmax(0, 1fr)); gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 .diff-item:last-child { border-bottom: 0; }
-.diff-item > strong { align-self: center; color: var(--ink); font-size: 10.5px; }
+.diff-item > strong { align-self: center; color: var(--ink); font-size: 12px; }
 .diff-item div { min-width: 0; }
-.diff-item span { color: var(--muted); font-size: 9px; }
-.diff-item p { margin: 3px 0 0; overflow-wrap: anywhere; color: var(--muted); font-size: 10px; line-height: 1.45; }
+.diff-item span { color: var(--muted); font-size: 11px; }
+.diff-item p { margin: 4px 0 0; overflow-wrap: anywhere; color: var(--ink); font-size: 12px; line-height: 1.6; }
 .diff-empty { margin-top: 16px; padding: 28px; border: 1px dashed var(--line); border-radius: 12px; color: var(--muted); font-size: 11px; text-align: center; }
 .json-details { margin-top: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
-.json-details summary { padding: 11px 13px; color: var(--ink); cursor: pointer; font-size: 10.5px; font-weight: 700; }
-.json-details pre { max-height: 280px; margin: 0; padding: 12px; overflow: auto; border-top: 1px solid var(--line); color: var(--muted); background: var(--surface); font-size: 9.5px; line-height: 1.55; white-space: pre-wrap; }
-.restore-boundary { margin: 10px 2px 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.json-details summary { padding: 11px 13px; color: var(--ink); cursor: pointer; font-size: var(--fr-text-xs, 11px); font-weight: 600; }
+.json-details pre { max-height: 280px; margin: 0; padding: 12px; overflow: auto; border-top: 1px solid var(--line); color: var(--muted); background: var(--surface); font-size: var(--fr-text-xs, 11px); line-height: 1.55; white-space: pre-wrap; }
+.restore-boundary { margin: 10px 2px 0; color: var(--muted); font-size: var(--fr-text-xs, 11px); line-height: 1.5; }
 
 @media (max-width: 900px) {
   .version-grid { grid-template-columns: 1fr; }

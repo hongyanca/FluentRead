@@ -1,36 +1,59 @@
 /**
  * @file src/services/translation/requestSnapshot.ts
  *
- * 文件职责：冻结翻译消息的可编辑字段与数组，并附加只读 provider 配置快照，复制并冻结服务合批偏好，消除异步缓存读取期间全局配置变化造成的请求身份错配。
- * 主要内容：在入口一次读取消息字段并复制原文/术语数组，保留内部 symbol 描述符；定义配置快照、剩余预算、内部取消、线路观察与可信术语来源，冻结术语规则并从完整文本槽协议恢复纯匹配原文；以线性首尾边界扫描确定命名空间和最终外层槽数，保留来源中的字面标记和自定义命名空间，重复、交错与缺项仍由同一严格解析器拒绝。
- * 模块边界：本文件位于翻译 application service 层，负责用例编排和端口契约；不挂载页面 UI，且不应把某家供应商的网络细节扩散到 feature，具体 HTTP 协议由 providers/platform 实现。
+ * 文件职责：冻结翻译消息的可编辑字段与数组，并附加只读 provider 配置快照，复制并深度冻结服务合批偏好及组合成员配置，归一化 AI 超时设置，消除异步缓存读取期间全局配置变化造成的请求身份错配；以后台私有 symbol 标识同图文字批次，普通 runtime JSON 不能开启邻文协议。
+ * 主要内容：在入口一次读取消息字段并复制原文/图片文本/术语数组，保留内部 symbol 描述符，通过不可序列化的内部标记允许图片文字原样返回成功；配置读取沿用已附着的可信对象，未附着时才同步执行备用快照工厂，请求边界可以显式提供备用快照工厂，provider 内核只消费必需的受信快照；构造配置快照并操作 types.ts 唯一持有的剩余预算、内部取消、线路观察与可信术语及隐私来源契约，携带后台调度租约让实际网络及响应读取结束前持续占用并发槽，冻结术语规则并从完整文本槽协议恢复纯匹配原文及供文档逐槽结构校验复用的协议快照；以线性首尾边界扫描确定命名空间和最终外层槽数，保留来源中的字面标记和自定义命名空间，重复、交错与缺项仍由同一严格解析器拒绝；userscript 编译时裁剪扩展文档页专属的自动字面值扫描。
+ * 模块边界：本文件位于翻译 application service 层，负责用例编排和端口契约；文本槽恢复复用 core/translation/slotProtocol.ts 纯协议，不初始化 DOM 候选或网站规则；不挂载页面 UI，且不应把某家供应商的网络细节扩散到 feature，具体 HTTP 协议由 providers/platform 实现。
  */
 
-import type {
-    TranslationConfigSource,
-    TranslationModelUsageObservation,
-    TranslationProviderConfigSnapshot,
-    TranslationRequestMessageBase,
-    TranslationGlossaryContext,
-    TranslationRequestMessage,
+import {
+    TRANSLATION_PROVIDER_CONFIG,
+    TRANSLATION_REMAINING_BUDGET,
+    TRANSLATION_MODEL_USAGE_OBSERVER,
+    TRANSLATION_ROUTE_OBSERVER,
+    TRANSLATION_REQUEST_CONTROL,
+    TRANSLATION_REQUEST_SCHEDULER,
+    TRANSLATION_GLOSSARY_CONTEXT,
+    TRANSLATION_IMAGE_INPUT,
+    TRANSLATION_ALLOW_PRIVACY_IMAGE_INPUT,
+    type TrustedTranslationGlossaryContext,
+    type TranslationModelUsageObserver,
+    type TranslationRouteObservation,
+    type TranslationRouteObserver,
+    type TranslationRemainingBudgetContext,
+    type TranslationRequestControl,
+    type TranslationRequestControlContext,
+    type TranslationProviderRequestContext,
+    type TranslationConfigSource,
+    type TranslationModelUsageObservation,
+    type TranslationProviderConfigSnapshot,
 } from './types';
+export type {TrustedTranslationGlossaryContext} from './types';
 import {normalizeFreeTranslationOrder, normalizeFreeTranslationMode} from '@/src/core/config/freeTranslation';
 import {normalizeApiKeyRecoveryMs} from '@/src/core/config/scheduling';
+import {normalizeAiRequestTimeoutMs} from '@/src/core/config/aiRequestTimeout';
+import {normalizePrivacyPolicy, normalizePrivacyTerms} from '@/src/core/privacy/policy';
+import {normalizeDisabledTranslationServices} from '@/src/core/config/serviceAvailability';
 import type {CustomOpenAIProvider} from '@/src/core/config/customOpenAI';
+import type {CompositeTranslationProvider} from '@/src/core/config/compositeTranslation';
 import {normalizeDeepLApiPlan} from '@/src/core/config/deepl';
 import {normalizeNativeBatchTranslationEnabled} from '@/src/core/config/nativeBatch';
-import {resolveGlossary} from '@/src/core/glossary';
-import {parseTranslationSlots} from '@/src/core/translation/public';
-import type {TranslationRequestScheduler, TranslationRequestIdentity} from './requestScheduler';
+import {DEFAULT_SMART_ROUTING_PREFERENCES, normalizeSmartRoutingPreferences} from '@/src/core/config/smartRouting';
+import {resolveGlossaryEntries} from '@/src/core/glossary';
+import {parseTranslationSlots, type SerializedTranslationSlots} from '@/src/core/translation/slotProtocol';
+import {findDocumentLiteralTerms} from '@/src/core/translation/documentLiterals';
+import {resolveTranslationLanguages, type TranslationLanguageOverride} from '@/src/core/translation/languages';
+import type {TranslationRequestScheduler, TranslationRequestIdentity, TranslationRequestLease} from './requestScheduler';
 
 /** 在入口第一次等待前复制用户可编辑的数组与消息字段，同时保留不可枚举的内部 symbol。 */
-export function createTranslationRequestSnapshot<T extends TranslationRequestMessage>(message: T): T {
+export function createTranslationRequestSnapshot<T extends object>(message: T): T {
     const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(message);
     for (const key of Object.keys(descriptors)) {
         const descriptor = descriptors[key];
         const value = 'value' in descriptor ? descriptor.value : Reflect.get(message, key);
         descriptors[key] = {
-            value: (key === 'origin' || key === 'glossaryIds') && Array.isArray(value) ? [...value] : value,
+            value: (key === 'origin' || key === 'glossaryIds' || key === 'texts'
+                || (import.meta.env.BROWSER !== 'userscript' && key === 'imageLabelSlots')) && Array.isArray(value) ? [...value] : value,
             enumerable: descriptor.enumerable,
             configurable: descriptor.configurable,
             writable: descriptor.writable ?? false,
@@ -39,15 +62,64 @@ export function createTranslationRequestSnapshot<T extends TranslationRequestMes
     return Object.defineProperties({}, descriptors) as T;
 }
 
-/** 内部 symbol 无法由 content runtime 消息伪造，也不会进入网络 JSON。 */
-export const TRANSLATION_PROVIDER_CONFIG = Symbol('fluentread.translation-provider-config');
-export const TRANSLATION_REMAINING_BUDGET = Symbol('fluentread.translation-remaining-budget');
-export const TRANSLATION_MODEL_USAGE_OBSERVER = Symbol('fluentread.translation-model-usage-observer');
-export const TRANSLATION_ROUTE_OBSERVER = Symbol('fluentread.translation-route-observer');
-export const TRANSLATION_REQUEST_CONTROL = Symbol('fluentread.translation-request-control');
-export const TRANSLATION_REQUEST_SCHEDULER = Symbol('fluentread.translation-scheduler');
-export const TRANSLATION_GLOSSARY_CONTEXT = Symbol('fluentread.translation-glossary-context');
-export const TRANSLATION_IMAGE_INPUT = Symbol('fluentread.translation-image-input');
+const TRANSLATION_ACCEPT_UNCHANGED_RESULT = Symbol('fluentread.translation-accept-unchanged-result');
+const TRANSLATION_IMAGE_TEXT_BATCH = Symbol('fluentread.image-text-batch');
+const TRANSLATION_FROZEN_SNAPSHOT = Symbol();
+const TRANSLATION_SNAPSHOT_BASE = Symbol();
+const EMPTY_FROZEN_RECORD: Readonly<Record<string, never>> = Object.freeze({});
+type ImageTextBatchMark = {[TRANSLATION_IMAGE_TEXT_BATCH]?: true | {readonly originCount: number; readonly labelSlots: readonly number[]}};
+
+export function isTranslationProviderConfigSnapshot(value: unknown): value is TranslationProviderConfigSnapshot {
+    return Boolean(value && typeof value === 'object'
+        && (value as {[TRANSLATION_FROZEN_SNAPSHOT]?: unknown})[TRANSLATION_FROZEN_SNAPSHOT] === true);
+}
+
+/** 仅附着在不改变端点或凭据字段的派生快照上，让 WeakMap 缓存继续命中稳定基线。 */
+export function attachTranslationSnapshotBase<T extends object>(
+    derived: T,
+    base: TranslationProviderConfigSnapshot,
+): T {
+    Object.defineProperty(derived, TRANSLATION_SNAPSHOT_BASE, {value: getTranslationSnapshotBase(base)});
+    return derived;
+}
+
+export function getTranslationSnapshotBase(
+    snapshot: TranslationProviderConfigSnapshot,
+): TranslationProviderConfigSnapshot {
+    return (snapshot as {[TRANSLATION_SNAPSHOT_BASE]?: TranslationProviderConfigSnapshot})[TRANSLATION_SNAPSHOT_BASE]
+        ?? snapshot;
+}
+
+/** 同图文字批次保留位置和邻文；标记只在后台流转，不能由 runtime JSON 自报。 */
+export function markImageTextBatch<T extends {origin: string | string[]}>(message: T, labelSlots?: readonly number[]): T {
+    return Object.assign(message, {
+        [TRANSLATION_IMAGE_TEXT_BATCH]: labelSlots?.length && Array.isArray(message.origin)
+            ? {originCount: message.origin.length, labelSlots: Object.freeze([...labelSlots])}
+            : true,
+    });
+}
+
+export function isImageTextBatch(message: {origin: string | string[]}): boolean {
+    return import.meta.env.BROWSER !== 'userscript' && Array.isArray(message.origin)
+        && (message as ImageTextBatchMark)[TRANSLATION_IMAGE_TEXT_BATCH] !== undefined;
+}
+
+/** 裁剪数组后不能沿用原始槽位。相同长度的逐槽术语保护保留位置。 */
+export function getImageLabelSlots(message: {origin: string | string[]}): readonly number[] | undefined {
+    const mark = (message as ImageTextBatchMark)[TRANSLATION_IMAGE_TEXT_BATCH];
+    return mark && mark !== true && Array.isArray(message.origin) && mark.originCount === message.origin.length
+        ? mark.labelSlots : undefined;
+}
+
+/** 图片文字允许有效原样结果；内部标记随后台对象展开保留，不进入 runtime 或网络 JSON。 */
+export function allowUnchangedTranslationResult<T extends object>(message: T): T {
+    return Object.assign(message, {[TRANSLATION_ACCEPT_UNCHANGED_RESULT]: true});
+}
+
+export function isUnchangedTranslationResultAllowed(message: unknown): boolean {
+    return Boolean(message && typeof message === 'object'
+        && (message as {[TRANSLATION_ACCEPT_UNCHANGED_RESULT]?: unknown})[TRANSLATION_ACCEPT_UNCHANGED_RESULT] === true);
+}
 
 const MAX_TRANSLATION_IMAGE_INPUT_LENGTH = 20 * 1024 * 1024;
 const IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/u;
@@ -83,9 +155,30 @@ export function getTranslationImageInput(message: unknown): string | undefined {
         : undefined;
 }
 
-export interface TrustedTranslationGlossaryContext {
-    readonly pageUrl?: string;
-    readonly context?: TranslationGlossaryContext;
+/** 仅由后台受信入口为用户主动发起的圈选视觉识图与模型识图探测豁免原图隐私拦截。 */
+export function allowPrivacyImageInput<T extends object>(message: T): T {
+    Object.defineProperty(message, TRANSLATION_ALLOW_PRIVACY_IMAGE_INPUT, {
+        value: true,
+        // Symbol 属性不会进入 JSON/runtime 字段；保持可枚举只为后台对象展开时继续携带。
+        enumerable: true,
+        configurable: false,
+        writable: false,
+    });
+    return message;
+}
+
+export function isPrivacyImageInputAllowed(message: unknown): boolean {
+    return Boolean(message && typeof message === 'object'
+        && (message as {[TRANSLATION_ALLOW_PRIVACY_IMAGE_INPUT]?: unknown})[TRANSLATION_ALLOW_PRIVACY_IMAGE_INPUT] === true);
+}
+
+/** 只解释后台的 sender 与平台上下文，未知来源保留未知；不读取 payload 的自报隐私字段。 */
+export interface TrustedTranslationSenderContext {
+    sender?: {url?: string; tab?: unknown};
+}
+export function translationPrivacyContext(context: TrustedTranslationSenderContext | undefined): Pick<TrustedTranslationGlossaryContext, 'privateContext'> {
+    const tab = context?.sender?.tab as {incognito?: unknown} | undefined;
+    return typeof tab?.incognito === 'boolean' ? {privateContext: tab.incognito} : {};
 }
 
 /** 真实 sender 或应用组合根才能绑定网页来源；字符串 payload 无法伪造此 symbol。 */
@@ -105,12 +198,18 @@ function slotNamespaceFromBoundaries(origin: string, finalOrdinalOffset: number)
     const prefix = origin.match(/^___FLUENTREAD_[a-z0-9_-]+/iu);
     if (!prefix) return undefined;
     const markerPrefix = '___FLUENTREAD_';
-    const borders = new Uint32Array(finalOrdinalOffset);
+    // 只有位于合法前缀内的边界可能成为 namespace；过长的匹配沿前缀表回退。
+    const maxBoundary = Math.min(prefix[0].length, finalOrdinalOffset);
+    const borders = new Uint32Array(maxBoundary);
     let matched = 0;
-    for (let index = 1; index < finalOrdinalOffset; index += 1) {
+    for (let index = 1; index < maxBoundary; index += 1) {
         while (matched > 0 && origin[index] !== origin[matched]) matched = borders[matched - 1]!;
         if (origin[index] === origin[matched]) matched += 1;
         borders[index] = matched;
+    }
+    for (let index = maxBoundary; index < finalOrdinalOffset; index += 1) {
+        while (matched > 0 && (matched === maxBoundary || origin[index] !== origin[matched])) matched = borders[matched - 1]!;
+        if (origin[index] === origin[matched]) matched += 1;
     }
     // 选择最长合法 namespace，先排除 BEGIN/END 自身重叠的伪边界；来源可与
     // 标记共享下划线，但不能把该重叠扩为 namespace。随后仍通过完整严格 parser。
@@ -125,24 +224,82 @@ function slotNamespaceFromBoundaries(origin: string, finalOrdinalOffset: number)
 }
 
 /** 仅解析完整的内部槽协议，避免哨兵下划线破坏词边界或被当成用户术语；其他文本原样匹配。 */
-export function getTranslationGlossarySourceText(origin: string | string[]): string | string[] {
-    if (Array.isArray(origin)) return origin.flatMap(getTranslationGlossarySourceText);
+export function getTranslationGlossarySourceSlots(origin: string): {packet: SerializedTranslationSlots; texts: string[]} | undefined {
     // 普通正文不扫描尾部，也不分配协议边界数组。
-    if (!origin.startsWith('___FLUENTREAD_')) return origin;
+    if (typeof origin !== 'string' || !origin.startsWith('___FLUENTREAD_')) return undefined;
     const finalMarker = origin.match(/_(0|[1-9]\d*)_END___\s*$/u);
-    if (!finalMarker) return origin;
+    if (!finalMarker) return undefined;
     // 最后一槽正文中的 index=N 仍是字面内容，不能由所有 BEGIN 数量推断槽数。
     const count = Number(finalMarker[1]) + 1;
-    if (!Number.isSafeInteger(count)) return origin;
+    if (!Number.isSafeInteger(count)) return undefined;
     const nonce = slotNamespaceFromBoundaries(origin, finalMarker.index!);
-    if (!nonce) return origin;
+    if (!nonce) return undefined;
     // nonce 的白名单只允许字母、数字、下划线和连字符，可直接组成字面正则片段。
     const observedStarts = [...origin.matchAll(new RegExp(`___FLUENTREAD_${nonce}_(?:0|[1-9]\\d*)_BEGIN___`, 'gu'))].length;
     // 先验证实际输入规模，不能按不可信尾部整数分配无限数组。
-    if (count > observedStarts) return origin;
+    if (count > observedStarts) return undefined;
     const starts = Array.from({length: count}, (_, index) => `___FLUENTREAD_${nonce}_${index}_BEGIN___`);
     const ends = starts.map(marker => marker.replace(/_BEGIN___$/u, '_END___'));
-    return parseTranslationSlots({payload: origin, starts, ends}, origin) ?? origin;
+    const packet = {payload: origin, starts, ends};
+    const texts = parseTranslationSlots(packet, origin);
+    return texts ? {packet, texts} : undefined;
+}
+
+/** 与文档行内格式校验共用已验证的槽快照；普通或残缺协议仍按原文本匹配。 */
+export function getTranslationGlossarySourceText(origin: string | string[]): string | string[] {
+    if (Array.isArray(origin)) return origin.flatMap(getTranslationGlossarySourceText);
+    return getTranslationGlossarySourceSlots(origin)?.texts ?? origin;
+}
+
+type SnapshotGlossaryEntry = {source: string; target: string; caseSensitive: boolean};
+/** 创建按冻结配置快照与原文（字符串或批次数组）索引的弱引用缓存。 */
+export function createSnapshotOriginCache<T>() {
+    const buckets = new WeakMap<TranslationProviderConfigSnapshot, {t: Map<string, T>; b: WeakMap<readonly string[], T>}>();
+    return {
+        get(current: TranslationProviderConfigSnapshot, origin: string | readonly string[]): T | undefined {
+            const bucket = buckets.get(current);
+            return bucket ? (typeof origin === 'string' ? bucket.t.get(origin) : bucket.b.get(origin)) : undefined;
+        },
+        set(current: TranslationProviderConfigSnapshot, origin: string | readonly string[], value: T): void {
+            let bucket = buckets.get(current);
+            if (!bucket) buckets.set(current, bucket = {t: new Map(), b: new WeakMap()});
+            if (Array.isArray(origin)) bucket.b.set(origin, value);
+            else if (typeof origin === 'string') bucket.t.set(origin, value);
+        },
+    };
+}
+
+const EMPTY_SNAPSHOT_GLOSSARY_ENTRIES: readonly SnapshotGlossaryEntry[] = Object.freeze([]);
+const snapshotGlossaryCache = createSnapshotOriginCache<readonly SnapshotGlossaryEntry[]>();
+
+/** 将 broker 已解析的术语命中预置到同快照缓存，避免缓存键与保护管线重复扫描。 */
+export function seedSnapshotGlossaryEntries(
+    current: TranslationProviderConfigSnapshot,
+    origin: string | readonly string[],
+    entries: readonly SnapshotGlossaryEntry[],
+): void {
+    snapshotGlossaryCache.set(current, origin, entries);
+}
+
+/** 按冻结配置快照缓存术语命中，同一快照的重复解析在 O(1) 内命中。 */
+export function resolveSnapshotGlossaryEntries(
+    current: TranslationProviderConfigSnapshot,
+    origin: string | readonly string[],
+): readonly SnapshotGlossaryEntry[] {
+    const context = current.glossaryMatchContext;
+    if (!context || !current.glossaryTerms?.length) return EMPTY_SNAPSHOT_GLOSSARY_ENTRIES;
+    if (!Array.isArray(origin) && typeof origin !== 'string') return EMPTY_SNAPSHOT_GLOSSARY_ENTRIES;
+    const cached = snapshotGlossaryCache.get(current, origin);
+    if (cached !== undefined) return cached;
+    const source = getTranslationGlossarySourceText(origin as string | string[]);
+    const resolved = resolveGlossaryEntries(current.glossaryLibraries ?? [], {
+        ...context,
+        glossaryIds: context.glossaryIds ? [...context.glossaryIds] : null,
+        text: source,
+    }).terms;
+    const entries = resolved.length ? resolved : EMPTY_SNAPSHOT_GLOSSARY_ENTRIES;
+    snapshotGlossaryCache.set(current, origin, entries);
+    return entries;
 }
 
 /** 同一批次逐条发送时仍只外发该条原文真正命中的术语，摘要由模板显式跳过。 */
@@ -154,66 +311,33 @@ export function getTranslationGlossaryTerms(current: TranslationProviderConfigSn
     }
     const context = current.glossaryMatchContext;
     if (!context) return current.glossaryTerms ?? [];
-    if (!current.glossaryTerms?.length) return [];
-    return resolveGlossary(current.glossaryLibraries ?? [], {
-        ...context,
-        glossaryIds: context.glossaryIds ? [...context.glossaryIds] : null,
-        text: getTranslationGlossarySourceText(origin),
-    }).terms;
+    const entries = resolveSnapshotGlossaryEntries(current, origin);
+    const terms = import.meta.env.BROWSER !== 'userscript' && context.context === 'document'
+        ? [...entries, ...findDocumentLiteralTerms(getTranslationGlossarySourceText(origin), entries)] : entries;
+    return terms.map(({source, target}) => ({source, target: target || source}));
 }
-
-export type TranslationModelUsageObserver = (observation: TranslationModelUsageObservation) => void;
-
-/** 免费翻译链等内部多线路 provider 对单次线路尝试的无文本观察。 */
-export interface TranslationRouteObservation {
-    readonly route: string;
-    readonly outcome: TranslationRouteOutcome;
-    readonly durationMs: number;
-    readonly chars: number;
-}
-export type TranslationRouteOutcome = 'success' | 'error' | 'timeout' | 'cancelled';
-export type TranslationRouteObserver = (observation: TranslationRouteObservation) => void;
-
-export type TranslationRemainingBudgetContext = {
-    readonly [TRANSLATION_REMAINING_BUDGET]?: true;
-};
-
-export interface TranslationRequestControl {
-    readonly signal: AbortSignal;
-    /** 只影响 pending 去重所有权，不进入持久缓存 identity。 */
-    readonly ownershipKey: string;
-}
-
-export type TranslationRequestControlContext = {
-    readonly [TRANSLATION_REQUEST_CONTROL]?: TranslationRequestControl;
-};
-
-export type TranslationProviderRequestContext = {
-    readonly [TRANSLATION_PROVIDER_CONFIG]?: TranslationProviderConfigSnapshot;
-    readonly [TRANSLATION_MODEL_USAGE_OBSERVER]?: TranslationModelUsageObserver;
-    readonly [TRANSLATION_ROUTE_OBSERVER]?: TranslationRouteObserver;
-    /** 仅由 broker 在后台注入；provider 必须向底层 transport 继续传递。 */
-    readonly abortSignal?: AbortSignal;
-    /** 后台注入的共享调度器；provider 仅用于真实 HTTP attempt，不取得嵌套并发槽。 */
-    readonly [TRANSLATION_REQUEST_SCHEDULER]?: {
-        readonly scheduler: TranslationRequestScheduler;
-        readonly identity?: TranslationRequestIdentity;
-    };
-};
 
 export function attachTranslationRequestScheduler<T extends object>(
     message: T,
     scheduler: TranslationRequestScheduler,
     identity?: TranslationRequestIdentity,
+    lease?: TranslationRequestLease,
+    deadlineAt?: number,
 ): T & TranslationProviderRequestContext {
     return Object.assign(message, {
-        [TRANSLATION_REQUEST_SCHEDULER]: Object.freeze({scheduler, identity: identity ? Object.freeze({...identity}) : undefined}),
+        [TRANSLATION_REQUEST_SCHEDULER]: Object.freeze({scheduler, identity: identity ? Object.freeze({...identity}) : undefined, lease, deadlineAt}),
     });
 }
 
 export function getTranslationRequestScheduler(message: unknown): TranslationProviderRequestContext[typeof TRANSLATION_REQUEST_SCHEDULER] {
     if (!message || typeof message !== 'object') return undefined;
     return (message as TranslationProviderRequestContext)[TRANSLATION_REQUEST_SCHEDULER];
+}
+
+/** 非 SDK 的 HTTP 适配器已经占用外层请求租约，直接反馈真实响应。 */
+export function observeTranslationHttpResponse(message: unknown, response: Pick<Response, 'status' | 'headers'>): void {
+    const context = getTranslationRequestScheduler(message);
+    context?.scheduler.observeResponse(context.identity, response, context.lease);
 }
 
 /** 为后台内部调用附加不可序列化的取消所有权；runtime payload 无法构造 symbol key。 */
@@ -317,16 +441,6 @@ export function markTranslationRemainingBudget<T extends {requestTimeoutMs: numb
     return request as T & TranslationRemainingBudgetContext;
 }
 
-/** Provider 收到的类型化内部请求；在公开翻译消息之上附加配置快照和取消信号。 */
-export type TranslationProviderRequest<TOrigin = string | string[]> = TranslationRequestMessageBase
-    & TranslationProviderRequestContext
-    & {
-        origin: TOrigin;
-        /** 仅摘要请求使用；普通正文 provider 可忽略。 */
-        summaryPrompt?: string;
-        summarySystemPrompt?: string;
-    };
-
 function frozenStringMap(value: Record<string, string> | undefined): Readonly<Record<string, string>> {
     return Object.freeze({...value});
 }
@@ -339,12 +453,35 @@ function frozenBooleanMap(value: Record<string, boolean> | undefined): Readonly<
     return Object.freeze({...value});
 }
 
-function frozenNestedBooleanMap(
-    value: Record<string, Record<string, boolean>> | undefined,
-): Readonly<Record<string, Readonly<Record<string, boolean>>>> {
+function frozenModelThinkingMap(
+    value: TranslationConfigSource['modelThinking'],
+): Readonly<Record<string, Readonly<Record<string, import('@/src/core/config/modelThinking').ModelThinkingPreference>>>> {
     return Object.freeze(Object.fromEntries(
-        Object.entries(value || {}).map(([service, models]) => [service, frozenBooleanMap(models)]),
+        Object.entries(value || {}).map(([service, models]) => [service, Object.freeze({...models})]),
     ));
+}
+
+const normalizedSmartRoutingSnapshots = new WeakSet<object>([DEFAULT_SMART_ROUTING_PREFERENCES]);
+
+/** 识别已由快照边界完成规范化与冻结的智能分级路由配置，避免热路径重复归一化。 */
+export function isNormalizedSmartRoutingSnapshot(
+    value: unknown,
+): value is Readonly<import('@/src/core/config/smartRouting').SmartRoutingPreferences> {
+    return typeof value === 'object' && value !== null && normalizedSmartRoutingSnapshots.has(value);
+}
+
+function frozenSmartRoutingPreferences(
+    value: TranslationConfigSource['smartRouting'],
+): Readonly<import('@/src/core/config/smartRouting').SmartRoutingPreferences> {
+    if (!value) return DEFAULT_SMART_ROUTING_PREFERENCES;
+    if (isNormalizedSmartRoutingSnapshot(value)) return value;
+    const normalized = normalizeSmartRoutingPreferences(value);
+    const frozen = Object.freeze({
+        ...normalized,
+        thinkingByTier: Object.freeze({...normalized.thinkingByTier}),
+    });
+    normalizedSmartRoutingSnapshots.add(frozen);
+    return frozen;
 }
 
 function frozenRequestLimitMap(
@@ -376,6 +513,16 @@ function frozenCustomOpenAIProviders(
     })));
 }
 
+function frozenCompositeTranslationProviders(value: readonly CompositeTranslationProvider[] | undefined): readonly Readonly<CompositeTranslationProvider>[] {
+    return Object.freeze((value || []).map(provider => Object.freeze({
+        id: provider.id,
+        name: provider.name,
+        strategy: provider.strategy,
+        services: Object.freeze([...provider.services]) as unknown as string[],
+        timeoutMs: provider.timeoutMs,
+    })));
+}
+
 /**
  * 在任何 await 之前复制 provider 与缓存身份会读取的字段。嵌套映射和顶层对象
  * 均冻结，配置页后续原地修改不会改变已在途请求。
@@ -390,8 +537,13 @@ export function createTranslationProviderConfigSnapshot(
         customModels?: unknown;
         freeTranslationWeights?: unknown;
     };
-    return Object.freeze({
+    const privacy = normalizePrivacyPolicy(source.privacyProtection);
+    const snapshot = {
         ...providerSource,
+        privacyProtection: Object.freeze({...privacy, categories: Object.freeze(privacy.categories)}),
+        privacyProtectionSecretTerms: Object.freeze(normalizePrivacyTerms(source.privacyProtectionSecretTerms)),
+        disabledTranslationServices: Object.freeze(normalizeDisabledTranslationServices(source.disabledTranslationServices)),
+        aiRequestTimeoutMs: normalizeAiRequestTimeoutMs(source.aiRequestTimeoutMs),
         freeTranslationOrder: Object.freeze(normalizeFreeTranslationOrder(source.freeTranslationOrder)),
         freeTranslationMode: normalizeFreeTranslationMode(source.freeTranslationMode),
         deeplApiPlan: normalizeDeepLApiPlan(source.deeplApiPlan),
@@ -410,8 +562,10 @@ export function createTranslationProviderConfigSnapshot(
         })} : {}),
         model: frozenStringMap(source.model),
         customModel: frozenStringMap(source.customModel),
-        modelThinking: frozenNestedBooleanMap(source.modelThinking),
+        modelThinking: frozenModelThinkingMap(source.modelThinking),
+        smartRouting: frozenSmartRoutingPreferences(source.smartRouting),
         customOpenAIProviders: frozenCustomOpenAIProviders(source.customOpenAIProviders),
+        compositeTranslationProviders: frozenCompositeTranslationProviders(source.compositeTranslationProviders),
         proxy: frozenStringMap(source.proxy),
         customBody: frozenStringMap(source.customBody),
         customHeaders: frozenStringMap(source.customHeaders),
@@ -432,7 +586,31 @@ export function createTranslationProviderConfigSnapshot(
         youdaoAppSecret: source.youdaoAppSecret ?? '',
         tencentSecretId: source.tencentSecretId ?? '',
         tencentSecretKey: source.tencentSecretKey ?? '',
-    }) as TranslationProviderConfigSnapshot;
+    };
+    Object.defineProperty(snapshot, TRANSLATION_FROZEN_SNAPSHOT, {value: true});
+    return Object.freeze(snapshot) as TranslationProviderConfigSnapshot;
+}
+
+/** 免费链剥离凭据与代理；仅浅拷贝并冻结被剥离字段，避免重复深冻术语库与映射表。 */
+export function createAnonymousFreeConfigSnapshot(
+    source: TranslationProviderConfigSnapshot,
+    defaultDeeplx: string,
+): TranslationProviderConfigSnapshot {
+    const stripped = {
+        ...source,
+        token: EMPTY_FROZEN_RECORD,
+        secret: EMPTY_FROZEN_RECORD,
+        customHeaders: EMPTY_FROZEN_RECORD,
+        proxy: EMPTY_FROZEN_RECORD,
+        requireApiKey: EMPTY_FROZEN_RECORD,
+        youdaoAppKey: '',
+        youdaoAppSecret: '',
+        tencentSecretId: '',
+        tencentSecretKey: '',
+        deeplx: defaultDeeplx,
+    };
+    Object.defineProperty(stripped, TRANSLATION_FROZEN_SNAPSHOT, {value: true});
+    return Object.freeze(stripped) as TranslationProviderConfigSnapshot;
 }
 
 export function attachTranslationProviderConfig<T extends object>(
@@ -442,14 +620,31 @@ export function attachTranslationProviderConfig<T extends object>(
     return Object.assign(message, {[TRANSLATION_PROVIDER_CONFIG]: snapshot});
 }
 
-/** Provider 直调测试保留 fallback；broker 路径始终命中不可伪造的 request snapshot。 */
+/** Provider 只消费调用边界已经冻结的配置；缺失时在发起 transport 前明确失败。 */
+export function requireTranslationProviderConfig(message: unknown): TranslationProviderConfigSnapshot {
+    if (message && typeof message === 'object') {
+        const snapshot = (message as TranslationProviderRequestContext)[TRANSLATION_PROVIDER_CONFIG];
+        if (snapshot) return snapshot;
+    }
+    throw Object.assign(new TypeError('翻译服务缺少配置快照，请通过翻译请求入口调用'), {
+        code: 'TRANSLATION_PROVIDER_CONFIG_REQUIRED',
+    });
+}
+
+/** Provider 的语言缺省也必须来自同一冻结快照，不能隐式读取全局配置。 */
+export function getTranslationProviderLanguages(message: (TranslationLanguageOverride & TranslationProviderRequestContext) | null | undefined) {
+    const current = requireTranslationProviderConfig(message);
+    return resolveTranslationLanguages(message, {sourceLanguage: current.from, targetLanguage: current.to});
+}
+
+/** 沿用可信 symbol 对象；缺失时同步读取一次备用工厂，仅供请求边界构造快照。 */
 export function getTranslationProviderConfig(
     message: unknown,
-    fallback: TranslationProviderConfigSnapshot,
+    fallback: TranslationProviderConfigSnapshot | (() => TranslationProviderConfigSnapshot),
 ): TranslationProviderConfigSnapshot {
     if (message && typeof message === 'object') {
         const snapshot = (message as TranslationProviderRequestContext)[TRANSLATION_PROVIDER_CONFIG];
         if (snapshot) return snapshot;
     }
-    return fallback;
+    return typeof fallback === 'function' ? fallback() : fallback;
 }

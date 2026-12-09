@@ -1,9 +1,10 @@
 import * as hashModule from '@/src/shared/function/sha256';
-import {findGlossaryRanges} from '@/src/core/glossary/match';
+import {findGlossaryMatches, findGlossaryRanges} from '@/src/core/glossary/match';
+import {matchCommonWebTerms} from '@/src/core/glossary/commonWebTerms';
 import {createHash} from 'node:crypto';
 import {describe, expect, it, vi} from 'vitest';
 import {
-    protectGlossaryText, GlossaryPlaceholderError, buildGlossaryRevision, createGlossaryEntry, createGlossaryLibrary, exportGlossary,
+    protectGlossaryText, validateGlossaryProtectedTokens, GlossaryPlaceholderError, buildGlossaryRevision, createGlossaryEntry, createGlossaryLibrary, exportGlossary,
     GLOSSARY_LIMITS, normalizeGlossaryDomain, normalizeGlossaryIds, normalizeGlossaryLibraries,
     decodeGlossaryText, parseGlossaryImport, resolveGlossary, getGlossaryScopeReason, glossarySourcesOverlap, type GlossaryContext, type GlossaryLibrary,
 } from '@/src/core/glossary';
@@ -340,6 +341,17 @@ describe('术语文件预览与导出', () => {
         }
     });
 
+    it.each(['\n', '\r\n', '\r'])('按原文件行号定位引号和记录错误（换行符 %j）', (newline) => {
+        const csv = ['source,target', '', 'API,接口', 'Bad,错"字'].join(newline);
+        expect(parseGlossaryImport(csv, 'csv').errors).toEqual(['第 4 行引号格式错误。']);
+
+        const quoted = ['source\ttarget', '', '"first', 'second"x\t译文'].join(newline);
+        expect(parseGlossaryImport(quoted, 'tsv').errors).toEqual(['第 4 行引号格式错误。']);
+
+        const wrongColumns = ['source,target', '"first', 'second",译文', '', '"too', 'few"'].join(newline);
+        expect(parseGlossaryImport(wrongColumns, 'csv').errors).toEqual(['第 5 行列数与表头不一致。']);
+    });
+
     it('非法大小写和语言代码产生错误，不悄悄扩大作用范围', () => {
         expect(parseGlossaryImport('source,target,caseSensitive\nAPI,接口,maybe', 'csv').errors.join('')).toContain('true 或 false');
         expect(parseGlossaryImport('source,target,tgt_lng,src_lng\nAPI,接口,not a code,bad!', 'csv').errors.join('')).toContain('语言代码无效');
@@ -538,6 +550,44 @@ describe('术语占位符保护与本地回填', () => {
             expect(result.conflicts[0]).toMatchObject({keptTarget: first || 'API', ignoredTarget: second || 'API'});
         }
     });
+    it.each(['cat', 'CAT', 'cat_123', ' cat', '猫'])('完整术语标记紧邻译文 %s 时仍按标记身份接受', suffix => {
+        const packet = protectGlossaryText('猫cat', [entry('猫', 'kitten')]);
+        expect(packet.tokens).toHaveLength(1);
+        const translated = packet.tokens[0] + suffix;
+        expect(() => validateGlossaryProtectedTokens(packet.text, translated, packet.tokens)).not.toThrow();
+        expect(packet.restore(translated)).toBe('kitten' + suffix);
+    });
+    it('相邻已知标记和源中重复身份仍按准确出现次数验证', () => {
+        const packet = protectGlossaryText('猫 狗', [entry('猫', 'kitten'), entry('狗', 'puppy')]);
+        expect(packet.tokens).toHaveLength(2);
+        const [first, second] = packet.tokens;
+        const adjacent = `${first}${second}cat`;
+        expect(() => validateGlossaryProtectedTokens(packet.text, adjacent, packet.tokens)).not.toThrow();
+        expect(packet.restore(adjacent)).toBe('kittenpuppycat');
+        expect(() => validateGlossaryProtectedTokens(`${first} ${first}`, `${first}cat${first}dog`, [first])).not.toThrow();
+        expect(() => validateGlossaryProtectedTokens(`${first} ${first}`, `${first}cat`, [first])).toThrow(GlossaryPlaceholderError);
+    });
+    it('精确剥离已知标记后仍拒绝相邻的未知、损坏、重复及跨段标记', () => {
+        const packet = protectGlossaryText('猫cat', [entry('猫', 'kitten')]);
+        const other = protectGlossaryText('狗dog', [entry('狗', 'puppy')]);
+        const token = packet.tokens[0];
+        for (const result of ['', `${token}cat${token}`, `${token}cat__FRTERM_foreign_0__`,
+            `${token}cat__FRTERM_foreign`, `${token}cat${other.tokens[0]}`, token.slice(0, -1) + 'cat',
+            token.toLowerCase() + 'cat', null, [], 42]) {
+            expect(() => validateGlossaryProtectedTokens(packet.text, result, packet.tokens)).toThrow(GlossaryPlaceholderError);
+        }
+        expect(() => validateGlossaryProtectedTokens(packet.text, `${token}cat`, [...packet.tokens, ...other.tokens])).not.toThrow();
+        expect(() => validateGlossaryProtectedTokens(packet.text, `${token}cat${other.tokens[0]}`, [...packet.tokens, ...other.tokens])).toThrow(GlossaryPlaceholderError);
+        expect(() => validateGlossaryProtectedTokens('ordinary', null)).not.toThrow();
+        expect(() => validateGlossaryProtectedTokens('ordinary', null, [])).not.toThrow();
+    });
+    it('译文相邻正文变化不改变原文已有的字面占位符处理', () => {
+        const literal = '__FRTERM_existing_0__';
+        const packet = protectGlossaryText(`猫cat ${literal}`, [entry('猫', 'kitten')]);
+        const translated = `${packet.tokens[0]}dog ${literal}`;
+        expect(() => validateGlossaryProtectedTokens(packet.text, translated, packet.tokens)).not.toThrow();
+        expect(packet.restore(translated)).toBe(`kittendog ${literal}`);
+    });
     it('输入碰撞时自动选择另一套标记，不覆盖原文中的相同前缀', () => {
         const spy = vi.spyOn(hashModule, 'sha256Hex').mockReturnValue('fixednonce00');
         try {
@@ -592,5 +642,154 @@ describe('术语占位符保护与本地回填', () => {
         expect(() => packet.restore(packet.text.replace('___FLUENTREAD_demo_1_END___', ''))).toThrow(GlossaryPlaceholderError);
         const [a, b] = packet.tokens;
         expect(() => packet.restore(packet.text.replace(a, 'swap').replace(b, a).replace('swap', b))).toThrow(GlossaryPlaceholderError);
+    });
+});
+
+describe('术语库高频匹配缓存与 Unicode 快速预筛边界', () => {
+    it('深度冻结词库复用规范化索引，可变词库原地修改立即生效', () => {
+        const mutable = [library({domains: ['docs.example.com'], entries: [entry('API', '接口')]})];
+        const frozen = Object.freeze([Object.freeze({
+            ...library({domains: ['docs.example.com'], entries: [entry('API', '接口')]}),
+            domains: Object.freeze(['docs.example.com']),
+            entries: Object.freeze([Object.freeze(entry('API', '接口'))]),
+        })]) as unknown as readonly GlossaryLibrary[];
+        const ctx = context({text: 'API guide', pageUrl: 'https://docs.example.com/intro'});
+        expect(resolveGlossary(frozen, ctx).terms).toEqual([{source: 'API', target: '接口'}]);
+        expect(resolveGlossary(frozen, ctx).terms).toEqual([{source: 'API', target: '接口'}]);
+
+        expect(resolveGlossary(mutable, ctx).terms).toEqual([{source: 'API', target: '接口'}]);
+        mutable[0].entries[0].target = '新接口';
+        expect(resolveGlossary(mutable, ctx).terms).toEqual([{source: 'API', target: '新接口'}]);
+    });
+
+    it('特殊 Unicode 折叠字符（ſ / K）不因 ASCII 预筛漏判，超大规模词库缓存有界淘汰仍精确匹配', () => {
+        expect(resolveGlossary([library({entries: [entry('kelvin', '开尔文'), entry('system', '系统')]})],
+            context({text: '\u212aelvin and \u017fy\u017ftem'})).terms)
+            .toEqual([{source: 'kelvin', target: '开尔文'}, {source: 'system', target: '系统'}]);
+
+        const manyEntries = Array.from({length: 500}, (_, index) => entry(`unique_term_${index}`, `译名_${index}`, index % 2 === 0));
+        const libraries = Array.from({length: 5}, (_, libIndex) => library({
+            id: `perf-${libIndex}`,
+            entries: manyEntries.map((item, idx) => ({...item, id: `t-${idx}`, source: `lib${libIndex}_${item.source}`})),
+        }));
+        const started = performance.now();
+        for (let round = 0; round < 5; round += 1) {
+            const matched = resolveGlossary(libraries, context({text: 'Reading lib4_unique_term_499 and lib0_unique_term_0 today.'}));
+            expect(matched.terms).toEqual([
+                {source: 'lib4_unique_term_499', target: '译名_499'},
+                {source: 'lib0_unique_term_0', target: '译名_0'},
+            ]);
+        }
+        expect(performance.now() - started).toBeLessThan(2000);
+    });
+
+    it('covers multi-matcher findGlossaryMatches caching, mutation, empty entries, pattern eviction, conflict-only paragraphs, and common web term fallbacks', () => {
+        expect(findGlossaryMatches('Read API docs', [])).toEqual([]);
+
+        const many = [
+            {source: '', target: '', caseSensitive: false},
+            {source: 'Alpha', target: '甲', caseSensitive: true},
+            {source: 'Alpha Beta', target: '甲乙', caseSensitive: true},
+            {source: 'Gamma', target: '丙', caseSensitive: false},
+            {source: 'Delta', target: '丁', caseSensitive: false},
+            {source: 'Epsilon', target: '戊', caseSensitive: false},
+            {source: 'Zeta', target: '己', caseSensitive: false},
+            {source: 'Eta', target: '庚', caseSensitive: false},
+        ];
+        expect(findGlossaryMatches('No matching words here.', many)).toEqual([]);
+        expect(findGlossaryMatches('Use Alpha Beta and gamma.', many).map(m => m.entry.target)).toEqual(['甲乙', '丙']);
+        // 再次调用命中 WeakMap 缓存
+        expect(findGlossaryMatches('Use Alpha Beta and gamma.', many).map(m => m.entry.target)).toEqual(['甲乙', '丙']);
+        // 原地修改后重建自动机
+        many[3] = {source: 'Theta', target: '辛', caseSensitive: false};
+        expect(findGlossaryMatches('Use theta now.', many).map(m => m.entry.target)).toEqual(['辛']);
+        // 覆盖非 ASCII 自动机根节点位掩码跳过与同余 64 碰撞回退（\u4e00 与 \u4e40 同余 64）
+        const cjkMany = [
+            ...Array.from({length: 7}, (_, i) => ({source: `词条${i}`, target: `t${i}`, caseSensitive: true})),
+            {source: '\u4e00号', target: 'one', caseSensitive: true},
+            {source: 'abx', target: 'ABX', caseSensitive: true},
+            {source: 'bcy', target: 'BCY', caseSensitive: true},
+        ];
+        expect(findGlossaryMatches('普通文本\u4e40\u4e00号 abcy', cjkMany).map(m => m.entry.target)).toEqual(['one']);
+        expect(findGlossaryMatches('a bcy', cjkMany).map(m => m.entry.target)).toEqual(['BCY']);
+        // 触发 AC 失败链跳到非根单边节点且匹配单边（ab -> fail to b -> single edge 'c' -> 'y'）
+        expect(findGlossaryMatches('abcy', [
+            ...Array.from({length: 7}, (_, i) => ({source: `词条${i}`, target: `t${i}`, caseSensitive: true})),
+            {source: 'abx', target: 'ABX', caseSensitive: true},
+            {source: 'bcy', target: 'BCY', caseSensitive: true},
+        ])).toEqual([]);
+        expect(resolveGlossary([library({entries: [entry('API', '接口')]})],
+            context({text: [undefined as unknown as string, 'API']})).terms)
+            .toEqual([{source: 'API', target: '接口'}]);
+
+        // 8+ 词条走 regexFallbackIds 与 Unicode 折叠回退（İ/ſ/K）时保留重叠候选，长词占走前段后仍能命中后段
+        const overlapFallbackEntries = [
+            {source: '「é—', target: '前长', caseSensitive: false},
+            {source: 'é—é', target: '重音重', caseSensitive: false},
+            {source: '「k—', target: '开长', caseSensitive: false},
+            {source: 'k—k', target: '开重', caseSensitive: false},
+            {source: '「s—', target: '长s', caseSensitive: false},
+            {source: 's—s', target: '重s', caseSensitive: false},
+            {source: 'filler1', target: 'f1', caseSensitive: false},
+            {source: 'filler2', target: 'f2', caseSensitive: false},
+        ];
+        expect(findGlossaryMatches('「é—é—é」', overlapFallbackEntries).map(m => [m.start, m.end, m.entry.target]))
+            .toEqual([[0, 3, '前长'], [3, 6, '重音重']]);
+        expect(findGlossaryMatches('「\u212a—k—k」与「\u017f—s—s」\u0130', overlapFallbackEntries).map(m => m.entry.target))
+            .toEqual(['开长', '开重', '长s', '重s']);
+
+        // scopeMatchers 缓存上限（64）淘汰验证：7 个词库的 66 种非空子集生成 66 个独立 scopeKey
+        const multiScopeLibs = Array.from({length: 7}, (_, i) =>
+            library({id: `sc-${i}`, entries: [entry(`scTerm${i}`, `译${i}`, true)]}));
+        for (let mask = 1; mask <= 66; mask += 1) {
+            const ids = Array.from({length: 7}, (_, i) => i).filter(i => (mask & (1 << i)) !== 0);
+            expect(resolveGlossary(multiScopeLibs, context({
+                text: `scTerm${ids[0]}`,
+                glossaryIds: ids.map(i => `sc-${i}`),
+            })).terms).toEqual([{source: `scTerm${ids[0]}`, target: `译${ids[0]}`}]);
+        }
+
+        // 超过 512 条正则编译缓存触发有界淘汰
+        for (let i = 0; i < 520; i += 1) {
+            expect(findGlossaryRanges(`token_${i}`, `token_${i}`, true)).toHaveLength(1);
+        }
+
+        // 单段落仅命中被冲突剔除的大小写不敏感词条时，跳过该段并保留其他有效词条
+        const conflictLibs = [
+            library({id: 'c1', entries: [entry('Agent', '代理', true), entry('Router', '路由器')]}),
+            library({id: 'c2', entries: [entry('agent', '智能体', false)]}),
+        ];
+        const resolved = resolveGlossary(conflictLibs, context({text: ['Agent first.', 'agent only paragraph.', 'Router paragraph.']}));
+        expect(resolved.conflicts).toHaveLength(1);
+        expect(resolved.terms).toEqual([{source: 'Router', target: '路由器'}, {source: 'Agent', target: '代理'}]);
+
+        // 常用技术词无命中早退与前缀回退（HTTPS/HTTP、APIs/API、SDKs/SDK、URLs/URL）
+        expect(matchCommonWebTerms(null as unknown as string)).toEqual([]);
+        expect(matchCommonWebTerms('Plain prose without technical abbreviations.')).toEqual([]);
+        const webMatched = matchCommonWebTerms('Use HTTPS with APIs, SDKs, URLs and HTTP.');
+        expect(webMatched.map(item => item.source)).toEqual(expect.arrayContaining(['HTTPS', 'HTTP', 'APIs', 'SDKs', 'URLs']));
+
+        // 畸形词库结构也能安全经过镜像缓存而不报错
+        const malformedLibs = [{...library({id: 'bad'}), domains: null as never, entries: null as never}];
+        expect(resolveGlossary(malformedLibs, context({text: 'API'})).terms).toEqual([]);
+        expect(resolveGlossary(malformedLibs, context({text: 'API'})).terms).toEqual([]);
+
+        // 原地修改词库长度、域名和条目数后，匹配缓存立即失效
+        const mutableLibs = [library({id: 'm1', domains: ['docs.example.com'], entries: [entry('API', '接口')]})];
+        const ctx = context({text: 'API guide', pageUrl: 'https://docs.example.com/a'});
+        expect(resolveGlossary(mutableLibs, ctx).terms).toEqual([{source: 'API', target: '接口'}]);
+        mutableLibs[0]!.domains[0] = 'other.example.com';
+        expect(resolveGlossary(mutableLibs, ctx).terms).toEqual([]);
+        mutableLibs[0]!.domains[0] = 'docs.example.com';
+        expect(resolveGlossary(mutableLibs, ctx).terms).toEqual([{source: 'API', target: '接口'}]);
+        mutableLibs[0]!.enabled = false;
+        expect(resolveGlossary(mutableLibs, ctx).terms).toEqual([]);
+        mutableLibs[0]!.enabled = true;
+        expect(resolveGlossary(mutableLibs, ctx).terms).toEqual([{source: 'API', target: '接口'}]);
+        mutableLibs[0]!.entries.push(entry('guide', '指南'));
+        expect(resolveGlossary(mutableLibs, ctx).terms).toEqual([{source: 'guide', target: '指南'}, {source: 'API', target: '接口'}]);
+        mutableLibs.push(library({id: 'm2', domains: ['docs.example.com'], entries: [entry('extra', '额外')]}));
+        expect(resolveGlossary(mutableLibs, context({text: 'extra', pageUrl: 'https://docs.example.com/a'})).terms)
+            .toEqual([{source: 'extra', target: '额外'}]);
     });
 });

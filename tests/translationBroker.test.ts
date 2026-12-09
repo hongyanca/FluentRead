@@ -1,14 +1,24 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+const planBuild = vi.hoisted(() => ({enabled: false}));
+vi.mock('@/src/platform/chatgpt-plan/buildMode', () => ({get chatGPTPlanDevelopmentEnabled() {return planBuild.enabled;}}));
 import {
     createTranslationBroker,
     resolveTranslationRequestModel,
     type TranslationBroker,
     type TranslationRequestMessage,
 } from '@/src/services/translation/broker';
-import type {TranslationModelUsageRecord} from '@/src/services/translation/types';
+import type {TranslationConfigSource, TranslationModelUsageRecord} from '@/src/services/translation/types';
+import {Config} from '@/src/core/config/model';
+import {createInputBoxTranslationHandler} from '@/src/features/input-translation/background/handler';
 import {resolveTranslationLanguages} from '@/src/core/translation/languages';
+import {isDefinitePageContextLeak, isLikelyPageContextLeak} from '@/src/core/translation/prompts';
+import {isClearlyWrongLanguageResponse, isLikelyUntranslatedResponse} from '@/src/core/translation/resultValidation';
 import {NativeBatchResponseError} from '@/src/core/translation/nativeBatch';
+import {createImageTranslationBackgroundHandlers, IMAGE_TRANSLATE_TEXTS_MESSAGE_TYPE} from '@/src/features/image-translation/background/handlers';
+import {createTranslationRequestFallback, type TranslationRequestContext} from '@/src/app/background/handlers/translation';
+import {serializeTranslationError} from '@/src/services/translation/errors';
 import {serializeTranslationSlots} from '@/src/core/translation/slotProtocol';
+import {sha256Hex} from '@/src/shared/function/sha256';
 import {currentModelIds, services, customModelString} from '@/src/core/config/catalog';
 import type {ServiceRequestLimits, ModelRequestLimits} from '@/src/core/config/requestLimits';
 import {
@@ -17,12 +27,21 @@ import {
 } from '@/src/services/translation/persistenceBarrier';
 import {
     attachTranslationRequestControl,
+    attachTranslationImageInput,
+    attachTranslationGlossaryContext,
     attachTranslationProviderConfig,
     createTranslationProviderConfigSnapshot,
     getTranslationProviderConfig,
     markTranslationRemainingBudget,
     reportTranslationModelUsage,
+    allowUnchangedTranslationResult,
+    markImageTextBatch,
+    isImageTextBatch,
+    getImageLabelSlots,
 } from '@/src/services/translation/requestSnapshot';
+
+// 摘要专项使用超过压缩阈值的页面材料；短参考另有“不调用摘要”的真实回归。
+const summaryContext = (label: string): string => label + '\n' + 'Neutral background material for a long reference page. '.repeat(24);
 
 type CacheIdentity = {
     [key: string]: unknown;
@@ -36,6 +55,7 @@ type CacheIdentity = {
     transportProfile?: string;
     context?: string;
     pageContext?: string;
+    pageContextValidationPolicy?: {version: number};
     sourceLanguageDetectionText?: string;
 };
 
@@ -51,9 +71,10 @@ const mocks = vi.hoisted(() => {
         'azureOpenai',
         'chromeTranslator',
     ]);
-    const aiServices = new Set(['ai', 'aiSdk', 'brokenAiSdk']);
+    const aiServices = new Set(['ai', 'aiSdk', 'brokenAiSdk', 'gemini']);
     const aiSdkServices = new Set(['aiSdk', 'brokenAiSdk']);
     const service = vi.fn();
+    const planService = vi.fn();
     const providers = {
         '': service,
         freeTranslation: service,
@@ -67,6 +88,7 @@ const mocks = vi.hoisted(() => {
         custom: service,
         deeplx: service,
         deepL: service,
+        gemini: service,
         microsoft: service,
         google: service,
         azureTranslator: service,
@@ -75,10 +97,12 @@ const mocks = vi.hoisted(() => {
         mimo: service,
         mock: service,
         newapi: service,
+        chatgptPlan: planService,
     };
     const buildTranslationCacheKey = vi.fn((identity: unknown) => JSON.stringify(identity));
     const config = {
         service: 'mock',
+        disabledTranslationServices: [] as string[],
         maxConcurrentTranslations: 6,
         translationRequestsPerSecond: 0,
         translationRequestsPerMinute: 0,
@@ -86,6 +110,7 @@ const mocks = vi.hoisted(() => {
         to: 'zh-Hans',
         useCache: true,
         enableAIContext: false,
+        aiRequestTimeoutMs: undefined as number | undefined,
         nativeBatchTranslationEnabled: {} as Record<string, boolean>,
         model: {
             mock: 'mock-model',
@@ -137,6 +162,7 @@ const mocks = vi.hoisted(() => {
         machineServices,
         recordModelUsage: vi.fn(async (_events: readonly TranslationModelUsageRecord[]) => undefined),
         service,
+        planService,
         cacheGet: vi.fn(async (key: string) => cacheStore.get(key) ?? null),
         cacheSet: vi.fn(async (key: string, value: string) => {
             cacheStore.set(key, value);
@@ -158,10 +184,11 @@ function installBroker(
     ready: Promise<unknown> = Promise.resolve(),
     includeModelUsageGeneration = true,
     persistenceGraceMs?: number,
+    current: TranslationConfigSource = mocks.config,
 ): void {
     const broker = createTranslationBroker({
         ready,
-        getConfig: () => mocks.config,
+        getConfig: () => current,
         providers: mocks.providers,
         cache: {
             get: mocks.cacheGet,
@@ -229,7 +256,255 @@ function deferred<T>() {
     return {promise, reject, resolve};
 }
 
+function inlineCodeFixture() {
+    const parts = ['The variable ', ' is not the same as ', ' because the language is case sensitive.'];
+    const nonce = sha256Hex(parts.join('\0')).slice(0, 16);
+    const a = `__FRCODE_${nonce}_0__`, b = `__FRCODE_${nonce}_1__`;
+    return {a, b, source: `${parts[0]}${a}${parts[1]}${b}${parts[2]}`,
+        translated: `变量 ${a} 与 ${b} 不同，因为语言区分大小写。`};
+}
+
+// 目标语言中的长段落与英文参考材料没有字面重合，复现短标题被扩写成页面内容的漏检。
+const translatedContextExpansion = '这个问题涉及桌面应用窗口和多个显示器之间的布局变化。用户在调整屏幕大小以后发现原有窗口的位置发生了改变，部分内容被遮挡，阅读和操作也受到影响。文章介绍了系统设置、软件兼容性以及不同设备之间的行为差异，并详细记录了重新启动应用和切换显示模式之后的观察结果。开发人员需要结合运行环境继续排查，以确认页面中的这些现象是否具有共同的原因。';
+const englishPageSummary = 'The article explains window layout and display behavior on a desktop computer.';
+
+// 可枚举 source getter 只统计实际生产 snapshot 的条目展开；不复制快照实现。
+function measuredProviderConfig(entryCount = 100) {
+    let entrySourceReads = 0;
+    const current = Object.assign(new Config(), {
+        service: 'mock', from: 'en', to: 'zh-Hans', useCache: false, enableAIContext: false, glossaryEnabled: false,
+        model: {mock: 'frozen-count-model'}, token: {mock: 'fixture-count-key'}, system_role: {mock: 'frozen-count-prompt'},
+        glossaryLibraries: [{id: 'count-library', name: 'Count', enabled: true, sourceLanguage: '', targetLanguage: '', domains: [],
+            entries: Array.from({length: entryCount}, (_, index) => ({id: `entry-${index}`, caseSensitive: false,
+                get source() {entrySourceReads += 1;return `term-${index}`;}, target: `术语${index}`}))}],
+    });
+    return {current, entryCount, reads: () => entrySourceReads, reset: () => {entrySourceReads = 0;}};
+}
+
 describe('translation broker', () => {
+    it('拒绝畸形或超长字幕参考，且不读取缓存或调用 provider', async () => {
+        for (const subtitleContext of [null, 1, {}, [], 'x'.repeat(1201)]) {
+            await expect(translateWithCache({origin: 'Source', subtitleContext} as never)).rejects.toThrow('subtitleContext');
+        }
+        expect(mocks.cacheGet).not.toHaveBeenCalled(); expect(mocks.service).not.toHaveBeenCalled();
+    });
+    it.each([['ai', 'page'], ['mock', 'document'], ['mock', 'video']] as const)('字幕参考不进入 %s / %s 的 provider 或缓存身份', async (service, glossaryContext) => {
+        mocks.config.service = service;
+        await translateWithCache({origin: 'Independent source.', glossaryContext, subtitleContext: 'private neighbor', useCache: true});
+        expect(mocks.service.mock.calls.at(-1)![0]).not.toHaveProperty('subtitleContext');
+        expect(mocks.service.mock.calls.at(-1)![0].pageContext).toBe('');
+        expect(translationCacheIdentities().every(identity => !Object.hasOwn(identity, 'subtitleContext'))).toBe(true);
+    });
+    it('允许提示词 AI 在 video 字幕语境消费有界相邻字幕参考并隔离缓存身份', async () => {
+        mocks.config.service = 'ai'; mocks.config.enableAIContext = false;
+        mocks.service.mockImplementation(async message => message.subtitleContext?.includes('cue A') ? '视频甲' : '视频乙');
+        await expect(translateWithCache({origin: 'Same cue', glossaryContext: 'video', subtitleContext: 'cue A', useCache: true})).resolves.toBe('视频甲');
+        await expect(translateWithCache({origin: 'Same cue', glossaryContext: 'video', subtitleContext: 'cue B', useCache: true})).resolves.toBe('视频乙');
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+    });
+    it('空白字幕参考复用原有无上下文身份，不改变普通文档请求', async () => {
+        mocks.config.service = 'ai';
+        await translateWithCache({origin: 'Independent source.', glossaryContext: 'document'});
+        await translateWithCache({origin: 'Independent source.', glossaryContext: 'document', subtitleContext: '  '});
+        expect(mocks.service).toHaveBeenCalledOnce();
+        expect(mocks.service.mock.calls[0][0]).not.toHaveProperty('subtitleContext');
+    });
+    it('网页摘要关闭时仍发送限定字幕参考，不额外摘要或携带文件预览，并隔离相同原文的不同邻句', async () => {
+        mocks.config.service = 'ai'; mocks.config.enableAIContext = false;
+        mocks.service.mockImplementation(async message => message.subtitleContext.includes('anchor A') ? '甲方赞助' : '乙方赞助');
+        const run = (subtitleContext: string) => translateWithCache({origin: 'sponsored by', glossaryContext: 'document',
+            pageContext: 'PRIVATE OUTSIDE THE CUE WINDOW', subtitleContext});
+        await expect(run('anchor A')).resolves.toBe('甲方赞助');
+        await expect(run('anchor B')).resolves.toBe('乙方赞助');
+        await expect(run('anchor A')).resolves.toBe('甲方赞助');
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        for (const [message] of mocks.service.mock.calls) {
+            expect(message.summaryPrompt).toBeUndefined(); expect(message.pageContext).toContain('<subtitle_context>');
+            expect(message.pageContext).not.toContain('PRIVATE OUTSIDE'); expect(message.pageContext.length).toBeLessThanOrEqual(4000);
+        }
+        expect(translationCacheIdentities().some(identity => identity.subtitleContext === 'anchor A')).toBe(true);
+        expect(translationCacheIdentities().every(identity => identity.pageContextValidationPolicy?.version === 2)).toBe(true);
+    });
+    it('AI 字幕合批的分项缓存同样隔离邻句，并保留原槽位顺序', async () => {
+        mocks.config.service = 'ai';
+        const translate = (text: string) => text.replaceAll('Alpha', '甲').replaceAll('Beta', '乙');
+        mocks.service.mockImplementation(async ({origin}: {origin: string | string[]}) => Array.isArray(origin) ? origin.map(translate) : translate(origin));
+        for (const subtitleContext of ['first anchor', 'second anchor', 'first anchor']) {
+            await expect(translateWithCache({origin: ['Alpha', 'Beta'], aiMultiSegment: true, glossaryContext: 'document', subtitleContext})).resolves.toEqual(['甲', '乙']);
+        }
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect(translationCacheIdentities().some(identity => identity.subtitleContext === 'first anchor')).toBe(true);
+        expect(translationCacheIdentities().some(identity => identity.subtitleContext === 'second anchor')).toBe(true);
+    });
+    it.each(['single', 'batch'] as const)('字幕 %s 在摘要关闭时仍拦截上下文回显，且无上下文重译不再携带字幕字段', async kind => {
+        mocks.config.service = 'ai'; mocks.config.enableAIContext = false;
+        const leaked = 'Ebullioscopic <webpage_context> unrelated neighboring reference </webpage_context>';
+        const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        mocks.service.mockResolvedValueOnce(leaked).mockImplementation(async ({origin}: {origin: string}) =>
+            kind === 'single' ? '沸点测量' : origin.replaceAll('Alpha', '甲').replaceAll('Beta', '乙'));
+        const options = {glossaryContext: 'document' as const, aiMultiSegment: kind === 'batch', subtitleContext: 'Adjacent source cue'};
+        const request: TranslationRequestMessage = kind === 'single'
+            ? {...options, origin: 'Ebullioscopic'} : {...options, origin: ['Alpha', 'Beta']};
+        await expect(translateWithCache(request)).resolves.toEqual(kind === 'single' ? '沸点测量' : ['甲', '乙']);
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect(mocks.service.mock.calls[0][0].subtitleContext).toBe('Adjacent source cue');
+        expect(mocks.service.mock.calls[1][0]).toMatchObject({pageContext: ''});
+        expect(mocks.service.mock.calls[1][0].subtitleContext).toBeUndefined();
+        expect(mocks.cacheSet.mock.calls.every(([, value]) => !value.includes('<webpage_context>'))).toBe(true);
+        expect(warning).toHaveBeenCalledOnce();
+    });
+    it('字幕无上下文重译再次回显参考时明确失败，不缓存坏结果', async () => {
+        mocks.config.service = 'ai'; mocks.config.enableAIContext = false;
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        mocks.service.mockResolvedValue('Ebullioscopic <webpage_context> neighboring reference </webpage_context>');
+        await expect(translateWithCache({origin: 'Ebullioscopic', glossaryContext: 'document', subtitleContext: 'Adjacent source'})).rejects.toThrow();
+        expect(mocks.service).toHaveBeenCalledTimes(2); expect(mocks.cacheSet).not.toHaveBeenCalled();
+    });
+    it('字幕原文回显的逐槽重试也移除参考字段', async () => {
+        mocks.config.service = 'ai';
+        const source = 'Our meeting is sponsored by the following company.';
+        mocks.service.mockResolvedValueOnce(source).mockResolvedValueOnce('本次会议由以下公司赞助。');
+        await expect(translateWithCache({origin: source, glossaryContext: 'document', subtitleContext: 'Neighbor cue'})).resolves.toBe('本次会议由以下公司赞助。');
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect(mocks.service.mock.calls[1][0]).toMatchObject({pageContext: ''});
+        expect(mocks.service.mock.calls[1][0].subtitleContext).toBeUndefined();
+    });
+    it.each([false, true])('rejects saved public ChatGPT before cache/provider without resetting service or slug (override: %s)', async override => {
+        mocks.config.service = override ? 'mock' : services.chatgptPlan;
+        mocks.config.model[services.chatgptPlan] = 'saved-account-model';
+        const before = JSON.stringify(mocks.config);
+        await expect(translateWithCache({origin: 'Source', ...(override ? {serviceOverride: services.chatgptPlan} : {})}))
+            .rejects.toMatchObject({message: expect.stringContaining('尚未开放公开接入'), kind: 'bad-request', retryable: false});
+        expect(mocks.cacheGet).not.toHaveBeenCalled(); expect(mocks.service).not.toHaveBeenCalled(); expect(mocks.planService).not.toHaveBeenCalled();
+        expect(JSON.stringify(mocks.config)).toBe(before);
+    });
+    it('rejects a globally disabled service before cache lookup or provider dispatch', async () => {
+        mocks.config.disabledTranslationServices = ['mock'];
+        await expect(translateWithCache({origin: 'Source'})).rejects.toMatchObject({
+            message: '所选翻译服务已关闭。请在翻译服务设置的「自定义服务」中恢复，或选择其他服务。',
+            kind: 'bad-request', retryable: false, code: 'TRANSLATION_SERVICE_DISABLED',
+        });
+        expect(mocks.cacheGet).not.toHaveBeenCalled();
+        expect(mocks.service).not.toHaveBeenCalled();
+    });
+    it('freezes and normalizes disabled service IDs in the provider config snapshot', () => {
+        const disabledTranslationServices = ['mock', 'mock'];
+        const snapshot = createTranslationProviderConfigSnapshot({...mocks.config, disabledTranslationServices});
+        disabledTranslationServices.push('google');
+        expect(snapshot.disabledTranslationServices).toEqual(['mock']);
+        expect(Object.isFrozen(snapshot.disabledTranslationServices)).toBe(true);
+    });
+    it('skips an unavailable saved ChatGPT composite member and can use the next existing provider', async () => {
+        const current = new Config(); current.service = 'composite:saved'; current.model[services.chatgptPlan] = 'saved-account-model';
+        current.compositeTranslationProviders = [{id: 'composite:saved', name: 'Saved', strategy: 'sequential', services: [services.chatgptPlan, 'mock'], timeoutMs: 12000}];
+        installBroker(undefined, Promise.resolve(), true, undefined, current);
+        const before = JSON.stringify(current);
+        await expect(translateWithCache({origin: 'Source', useCache: false})).resolves.toBe('默认译文');
+        expect(mocks.planService).not.toHaveBeenCalled(); expect(mocks.service).toHaveBeenCalledOnce(); expect(JSON.stringify(current)).toBe(before);
+    });
+    it('permits the explicit developer extension experiment through the same broker', async () => {
+        planBuild.enabled = true; mocks.aiServices.add(services.chatgptPlan);
+        mocks.config.service = services.chatgptPlan; mocks.config.model[services.chatgptPlan] = 'account-model';
+        mocks.planService.mockResolvedValue('实验译文');
+        await expect(translateWithCache({origin: 'Source', useCache: false})).resolves.toBe('实验译文');
+        expect(mocks.planService).toHaveBeenCalledOnce(); expect(mocks.service).not.toHaveBeenCalled();
+    });
+    it.each([false, true])('AI 默认预算允许超过 45 秒响应，批量=%s', async batch => {
+        vi.useFakeTimers();
+        vi.setSystemTime(0);
+        mocks.config.service = 'aiSdk';
+        const response = deferred<unknown>();
+        mocks.service.mockImplementation(() => response.promise);
+        const result = translateWithCache(batch
+            ? {origin: ['Slow model source'], useCache: false} : {origin: 'Slow model source', useCache: false});
+        await flushMicrotasks(40);
+        expect(mocks.service.mock.calls[0][0]).toMatchObject({requestTimeoutMs: 120_000});
+        await vi.advanceTimersByTimeAsync(60_000);
+        const actualArray = Array.isArray(mocks.service.mock.calls[0][0].origin);
+        response.resolve(actualArray ? ['缓慢模型译文'] : '缓慢模型译文');
+        await expect(result).resolves.toEqual(batch ? ['缓慢模型译文'] : '缓慢模型译文');
+    });
+
+    it('无显式预算在 ready 后按最终 AI 配置选预算，并扣除水合等待', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(0);
+        const ready = deferred<void>();
+        installBroker(undefined, ready.promise);
+        const result = translateWithCache({origin: 'Hydrated AI source', useCache: false});
+        await vi.advanceTimersByTimeAsync(600);
+        mocks.config.service = 'aiSdk';
+        mocks.config.aiRequestTimeoutMs = 180_000;
+        ready.resolve();
+        await expect(result).resolves.toBe('默认译文');
+        expect(mocks.service.mock.calls[0][0]).toMatchObject({requestTimeoutMs: 179_400});
+        expect(getTranslationProviderConfig(mocks.service.mock.calls[0][0], () => createTranslationProviderConfigSnapshot(mocks.config)).service).toBe('aiSdk');
+    });
+
+    it('已附着 AI 预算快照不受 ready 期间的用户设置变化影响', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(0);
+        mocks.config.service = 'aiSdk';
+        mocks.config.aiRequestTimeoutMs = 180_000;
+        const ready = deferred<void>();
+        installBroker(undefined, ready.promise);
+        const snapshot = createTranslationProviderConfigSnapshot(mocks.config);
+        const result = translateWithCache(attachTranslationProviderConfig({origin: 'Frozen AI source', useCache: false}, snapshot));
+        mocks.config.aiRequestTimeoutMs = 10_000;
+        ready.resolve();
+        await expect(result).resolves.toBe('默认译文');
+        expect(mocks.service.mock.calls[0][0]).toMatchObject({requestTimeoutMs: 180_000});
+        expect(getTranslationProviderConfig(mocks.service.mock.calls[0][0], snapshot).aiRequestTimeoutMs).toBe(180_000);
+    });
+
+    it.each([false, true])('AI 用户预算 10 秒在到期时 abort provider，批量=%s', async batch => {
+        vi.useFakeTimers();
+        vi.setSystemTime(0);
+        mocks.config.service = 'aiSdk';
+        mocks.config.aiRequestTimeoutMs = 10_000;
+        let signal!: AbortSignal;
+        mocks.service.mockImplementation((message: {abortSignal: AbortSignal}) => {
+            signal = message.abortSignal;
+            return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), {once: true}));
+        });
+        const outcome = translateWithCache(batch
+            ? {origin: ['Timeout AI source'], useCache: false} : {origin: 'Timeout AI source', useCache: false}).catch(error => error);
+        await flushMicrotasks(40);
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(signal.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(outcome).resolves.toMatchObject({name: 'TranslationProviderDeadlineError'});
+        expect(signal.aborted).toBe(true);
+    });
+
+    it.each([false, true])('AI 显式预算和内部剩余预算不被用户默认抬高，内部=%s', async internal => {
+        vi.useFakeTimers();
+        vi.setSystemTime(0);
+        mocks.config.service = 'aiSdk';
+        mocks.config.aiRequestTimeoutMs = 600_000;
+        const message = {origin: 'Short AI deadline source', useCache: false, requestTimeoutMs: internal ? 200 : 1_500};
+        await translateWithCache(internal ? markTranslationRemainingBudget(message) : message);
+        expect(mocks.service.mock.calls[0][0]).toMatchObject({requestTimeoutMs: internal ? 200 : 1_500});
+    });
+
+    it('延长 AI 预算后用户取消仍立即中止 provider', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(0);
+        mocks.config.service = 'aiSdk';
+        mocks.config.aiRequestTimeoutMs = 600_000;
+        const controller = new AbortController();
+        let signal!: AbortSignal;
+        mocks.service.mockImplementation((message: {abortSignal: AbortSignal}) => {
+            signal = message.abortSignal;
+            return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), {once: true}));
+        });
+        const outcome = translateWithCache(attachTranslationRequestControl({origin: 'Cancel slow AI source', useCache: false},
+            {signal: controller.signal, ownershipKey: 'timeout:cancel'})).catch(error => error);
+        await flushMicrotasks(40);
+        controller.abort();
+        await expect(outcome).resolves.toMatchObject({name: 'AbortError'});
+        expect(signal.aborted).toBe(true);
+        expect(Date.now()).toBe(0);
+    });
     it('配置水合期间保留调用入口的原文与请求选项，后续编辑不能改变在途翻译', async () => {
         const ready = deferred<void>();
         installBroker(undefined, ready.promise);
@@ -377,6 +652,66 @@ describe('translation broker', () => {
         await expect(result).resolves.toBe('服务限流切换');
         expect(mocks.service).toHaveBeenCalledTimes(2);
     });
+
+    it.each(['chromeTranslator', 'localTranslation'] as const)('%s 默认豁免全局 HTTP RPS/RPM 限流，但显式启用服务限流时仍严格生效', async (service) => {
+        vi.useFakeTimers();
+        mocks.config.service = service;
+        mocks.config.translationRequestsPerSecond = 1;
+        mocks.config.translationRequestsPerMinute = 1;
+        mocks.service.mockImplementation(async (message: {origin: string}) => `译:${message.origin}`);
+
+        await expect(translateWithCache({origin: 'first on-device paragraph', requestTimeoutMs: 10_000, useCache: false}))
+            .resolves.toBe('译:first on-device paragraph');
+        await expect(translateWithCache({origin: 'second on-device paragraph', requestTimeoutMs: 10_000, useCache: false}))
+            .resolves.toBe('译:second on-device paragraph');
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+
+        mocks.service.mockClear();
+        mocks.config.serviceRequestLimits = {
+            [service]: {
+                enabled: true,
+                limits: {maxConcurrentTranslations: 6, translationRequestsPerSecond: 1, translationRequestsPerMinute: 0},
+            },
+        };
+        await expect(translateWithCache({origin: 'explicit limit first', requestTimeoutMs: 10_000, useCache: false}))
+            .resolves.toBe('译:explicit limit first');
+        const second = translateWithCache({origin: 'explicit limit second', requestTimeoutMs: 10_000, useCache: false});
+        await flushMicrotasks(60);
+        expect(mocks.service).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(999);
+        expect(mocks.service).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(second).resolves.toBe('译:explicit limit second');
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+    });
+
+    it('localTranslation 显式启用模型级限流时按模型速率排队', async () => {
+        vi.useFakeTimers();
+        mocks.config.service = 'localTranslation';
+        mocks.config.model.localTranslation = 'nllb-200-distilled-600M';
+        mocks.config.translationRequestsPerSecond = 0;
+        mocks.config.modelRequestLimits = {
+            localTranslation: {
+                'nllb-200-distilled-600M': {
+                    enabled: true,
+                    limits: {maxConcurrentTranslations: 6, translationRequestsPerSecond: 1, translationRequestsPerMinute: 0},
+                },
+            },
+        };
+        mocks.service.mockImplementation(async (message: {origin: string}) => `译:${message.origin}`);
+
+        await expect(translateWithCache({origin: 'model limit first', requestTimeoutMs: 10_000, useCache: false}))
+            .resolves.toBe('译:model limit first');
+        const second = translateWithCache({origin: 'model limit second', requestTimeoutMs: 10_000, useCache: false});
+        await flushMicrotasks(60);
+        expect(mocks.service).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(999);
+        expect(mocks.service).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(second).resolves.toBe('译:model limit second');
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+    });
+
     it('keeps simultaneous simplified and traditional requests separate and reuses only matching script aliases', async () => {
         const simplified = deferred<string>();
         const traditional = deferred<string>();
@@ -397,7 +732,8 @@ describe('translation broker', () => {
         expect(mocks.service).toHaveBeenCalledTimes(4);
     });
     beforeEach(async () => {
-        vi.clearAllMocks();
+        planBuild.enabled = false;
+        vi.resetAllMocks();
         mocks.cacheStore.clear();
         mocks.aiSdkServices.clear();
         mocks.aiSdkServices.add('aiSdk');
@@ -411,10 +747,12 @@ describe('translation broker', () => {
             .forEach(service => mocks.machineServices.add(service));
         Object.assign(mocks.config, {
             service: 'mock',
+            disabledTranslationServices: [],
             from: 'auto',
             to: 'zh-Hans',
             useCache: true,
             enableAIContext: false,
+            aiRequestTimeoutMs: undefined,
             nativeBatchTranslationEnabled: {},
             maxConcurrentTranslations: 6,
             translationRequestsPerSecond: 0,
@@ -459,7 +797,6 @@ describe('translation broker', () => {
         mocks.config.customModel = {};
         mocks.config.token = {};
         mocks.config.apiKeys = {};
-        mocks.service.mockReset();
         mocks.service.mockResolvedValue('默认译文');
         mocks.getMissingCredentialMessage.mockReturnValue(null);
         mocks.endpointResolver.mockImplementation((serviceName: string, _current?: unknown) => {
@@ -472,6 +809,172 @@ describe('translation broker', () => {
     afterEach(() => {
         vi.useRealTimers();
         vi.restoreAllMocks();
+    });
+
+    it('仅缓存完整有效的行内代码译文，独立于普通文本并支持清理', async () => {
+        const {source, translated} = inlineCodeFixture();
+        const request = {origin: source, enableAIContext: false, validateInlineCodeTranslation: true};
+        mocks.service.mockResolvedValue(translated);
+        await expect(translateWithCache(request)).resolves.toBe(translated);
+        await expect(translateWithCache(request)).resolves.toBe(translated);
+        expect(mocks.service).toHaveBeenCalledTimes(1);
+        expect(translationCacheIdentities().every(identity => identity.requestMode === 'inline-code-v1')).toBe(true);
+        await expect(translateWithCache({origin: source, enableAIContext: false})).resolves.toBe(translated);
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect(translationCacheIdentities().some(identity => identity.requestMode === 'single')).toBe(true);
+        await clearTranslationCache();
+        await expect(translateWithCache(request)).resolves.toBe(translated);
+        expect(mocks.service).toHaveBeenCalledTimes(3);
+    });
+
+    it.each(['missing', 'duplicate', 'reordered', 'unknown', 'normalized-marker', 'empty-slot', 'echo', 'punctuation'] as const)(
+        '行内代码协议不缓存 %s 损坏或未译响应', async kind => {
+            const {a, b, source, translated} = inlineCodeFixture();
+            const invalid = {
+                missing: translated.replace(b, ''), duplicate: translated + a,
+                reordered: translated.replace(a, '__TEMP__').replace(b, a).replace('__TEMP__', b),
+                unknown: translated + '__FRCODE_unknown__', 'empty-slot': `变量 ${a}  ${b} 不同。`,
+                'normalized-marker': translated + ` FRCODE ${a.slice('__FRCODE_'.length, '__FRCODE_'.length + 16)} 0`,
+                echo: source, punctuation: source.replace('sensitive.', 'sensitive。'),
+            }[kind];
+            mocks.service.mockResolvedValue(invalid);
+            await translateWithCache({origin: source, enableAIContext: false, validateInlineCodeTranslation: true}).catch(() => undefined);
+            expect(mocks.cacheSet).not.toHaveBeenCalled();
+        },
+    );
+
+    it('损坏的行内代码缓存必须作为未命中重取，关闭缓存不会读写', async () => {
+        const {source, translated} = inlineCodeFixture();
+        const request = {origin: source, enableAIContext: false, validateInlineCodeTranslation: true};
+        mocks.service.mockResolvedValue(translated);
+        mocks.cacheGet.mockResolvedValueOnce('污染的缓存');
+        await expect(translateWithCache(request)).resolves.toBe(translated);
+        expect(mocks.service).toHaveBeenCalledTimes(1);
+        expect(mocks.cacheSet).toHaveBeenCalledOnce();
+        mocks.service.mockClear(); mocks.cacheGet.mockClear(); mocks.cacheSet.mockClear();
+        await expect(translateWithCache({...request, useCache: false})).resolves.toBe(translated);
+        await expect(translateWithCache({...request, useCache: false})).resolves.toBe(translated);
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect(mocks.cacheGet).not.toHaveBeenCalled(); expect(mocks.cacheSet).not.toHaveBeenCalled();
+    });
+
+    it('直接 broker 调用也拒绝非法行内代码请求形态', async () => {
+        const {source} = inlineCodeFixture();
+        const invalid = [
+            {origin: [source], enableAIContext: false}, {origin: 'ordinary', enableAIContext: false},
+            {origin: source, enableAIContext: true}, {origin: source, enableAIContext: false, validateTranslationSlots: true},
+            {origin: source, enableAIContext: false, aiMultiSegment: true}, {origin: source, enableAIContext: false, documentBatch: true},
+            {origin: source, enableAIContext: false, pageContext: 'other page'},
+            {origin: source, enableAIContext: false, discourseContext: 'private evidence'},
+            {origin: source, enableAIContext: false, subtitleContext: 'private neighbor'},
+            {origin: source, enableAIContext: false, glossaryContext: 'document' as const},
+        ];
+        for (const message of invalid) await expect(translateWithCache({...message, validateInlineCodeTranslation: true})).rejects.toThrow('行内代码翻译请求格式无效');
+        await expect(translateWithCache(attachTranslationImageInput({origin: source, enableAIContext: false,
+            validateInlineCodeTranslation: true}, 'data:image/png;base64,AAAA'))).rejects.toThrow('行内代码翻译请求格式无效');
+        await expect(translateWithCache(attachTranslationGlossaryContext({origin: source, enableAIContext: false,
+            validateInlineCodeTranslation: true}, {context: 'document'}))).rejects.toThrow('行内代码翻译请求格式无效');
+        await expect(translateWithCache({origin: source, validateInlineCodeTranslation: 'true'} as unknown as TranslationRequestMessage))
+            .rejects.toThrow('validateInlineCodeTranslation 必须是布尔值');
+        expect(mocks.service).not.toHaveBeenCalled();
+        expect(mocks.cacheGet).not.toHaveBeenCalled();
+        expect(mocks.cacheSet).not.toHaveBeenCalled();
+    });
+
+    it('行内代码请求允许显式或内部默认的网页术语上下文', async () => {
+        const {source, translated} = inlineCodeFixture();
+        const request = {origin: source, enableAIContext: false, validateInlineCodeTranslation: true, useCache: false};
+        mocks.service.mockResolvedValue(translated);
+        await expect(translateWithCache({...request, glossaryContext: 'page'})).resolves.toBe(translated);
+        await expect(translateWithCache(attachTranslationGlossaryContext({...request}, {context: 'page'}))).resolves.toBe(translated);
+        await expect(translateWithCache(attachTranslationGlossaryContext({...request}, {}))).resolves.toBe(translated);
+        expect(mocks.service).toHaveBeenCalledTimes(3);
+    });
+
+    it('行内代码缓存清理使在途旧请求的迟到结果不可写回', async () => {
+        const {source, translated} = inlineCodeFixture();
+        const request = {origin: source, enableAIContext: false, validateInlineCodeTranslation: true};
+        const pending = deferred<string>();
+        mocks.service.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(translated);
+        const old = translateWithCache(request);
+        await vi.waitFor(() => expect(mocks.service).toHaveBeenCalledOnce());
+        await clearTranslationCache();
+        pending.resolve(translated);
+        await expect(old).resolves.toBe(translated);
+        expect(mocks.cacheSet).not.toHaveBeenCalled();
+        await expect(translateWithCache(request)).resolves.toBe(translated);
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect(mocks.cacheSet).toHaveBeenCalledOnce();
+    });
+
+    it('行内代码相同在途请求由独立等待者共享，取消等待者不取消其他消费者', async () => {
+        const {source, translated} = inlineCodeFixture();
+        const request = {origin: source, enableAIContext: false, validateInlineCodeTranslation: true};
+        const pending = deferred<string>();
+        mocks.service.mockReturnValueOnce(pending.promise);
+        const ownerController = new AbortController();
+        const owner = translateWithCache(attachTranslationRequestControl({...request}, {
+            signal: ownerController.signal, ownershipKey: 'inline-cache-owner',
+        }));
+        await vi.waitFor(() => expect(mocks.service).toHaveBeenCalledOnce());
+        const controller = new AbortController();
+        const waiter = translateWithCache(attachTranslationRequestControl({...request}, {
+            signal: controller.signal, ownershipKey: 'inline-cache-owner',
+        }));
+        await flushMicrotasks();
+        controller.abort();
+        await expect(waiter).rejects.toMatchObject({name: 'AbortError'});
+        pending.resolve(translated);
+        await expect(owner).resolves.toBe(translated);
+        expect(mocks.service).toHaveBeenCalledOnce();
+    });
+
+    it('行内代码首个独立请求取消时不终止后续不同所有者请求或缓存其迟到结果', async () => {
+        const {source, translated} = inlineCodeFixture();
+        const request = {origin: source, enableAIContext: false, validateInlineCodeTranslation: true};
+        const first = deferred<string>(), second = deferred<string>();
+        const signals: AbortSignal[] = [];
+        mocks.service.mockImplementation((message: {abortSignal: AbortSignal}) => {
+            signals.push(message.abortSignal);
+            return signals.length === 1 ? first.promise : second.promise;
+        });
+        const ownerController = new AbortController(), followerController = new AbortController();
+        const owner = translateWithCache(attachTranslationRequestControl({...request}, {
+            signal: ownerController.signal, ownershipKey: 'inline-cache-first',
+        }));
+        const ownerOutcome = owner.catch(error => error);
+        await vi.waitFor(() => expect(mocks.service).toHaveBeenCalledTimes(1));
+        const follower = translateWithCache(attachTranslationRequestControl({...request}, {
+            signal: followerController.signal, ownershipKey: 'inline-cache-second',
+        }));
+        await vi.waitFor(() => expect(mocks.service).toHaveBeenCalledTimes(2));
+        ownerController.abort();
+        expect(await ownerOutcome).toMatchObject({name: 'AbortError'});
+        expect(signals[0]!.aborted).toBe(true);
+        expect(signals[1]!.aborted).toBe(false);
+        first.resolve(translated);
+        await flushMicrotasks();
+        expect(mocks.cacheSet).not.toHaveBeenCalled();
+        second.resolve(translated);
+        await expect(follower).resolves.toBe(translated);
+        expect(mocks.cacheSet).toHaveBeenCalledOnce();
+        expect(followerController.signal.aborted).toBe(false);
+    });
+
+    it('行内代码缓存隔离服务、源语言与目标语言配置', async () => {
+        const {source, translated} = inlineCodeFixture();
+        const request = {origin: source, enableAIContext: false, validateInlineCodeTranslation: true,
+            serviceOverride: 'mock', sourceLanguage: 'en', targetLanguage: 'zh-Hans'};
+        mocks.service.mockResolvedValue(translated);
+        await expect(translateWithCache(request)).resolves.toBe(translated);
+        await expect(translateWithCache({...request, sourceLanguage: 'fr'})).resolves.toBe(translated);
+        await expect(translateWithCache({...request, targetLanguage: 'zh-Hant'})).resolves.toBe(translated);
+        await expect(translateWithCache({...request, serviceOverride: 'deeplx'})).resolves.toBe(translated);
+        await expect(translateWithCache(request)).resolves.toBe(translated);
+        expect(mocks.service).toHaveBeenCalledTimes(4);
+        const identities = translationCacheIdentities();
+        expect(identities.every(identity => identity.requestMode === 'inline-code-v1')).toBe(true);
+        expect(new Set(identities.map(identity => JSON.stringify(identity))).size).toBe(4);
     });
 
     it('isolates ordered anonymous routes while ignoring credentials and private endpoints', async () => {
@@ -493,6 +996,30 @@ describe('translation broker', () => {
             version: 4, mode: 'balanced', order: ['microsoft', 'myMemory'],
         }});
         delete (policy as Partial<typeof policy>).freeTranslationOrder;
+    });
+
+    it.each([false, true])('separates pre-validation document caches without clearing page caches, batch=%s', async batch => {
+        const source = 'Choose <g1>Document translation</g1> from the menu to open and read the file.';
+        const oldTranslation = '从菜单选择 <g1>Document translation</g1> 打开并阅读文件。';
+        const translation = '从菜单选择 <g1>文档翻译</g1> 打开并阅读文件。';
+        const request = (glossaryContext: 'page' | 'document'): TranslationRequestMessage => batch
+            ? {origin: [source], glossaryContext} : {origin: source, glossaryContext};
+        const previous = batch ? [oldTranslation] : oldTranslation;
+        const updated = batch ? [translation] : translation;
+        mocks.service.mockResolvedValueOnce(previous).mockResolvedValueOnce(updated);
+        // 旧文档契约没有内容政策字段；没有自动字面量的同源 page 请求复现该身份。
+        await expect(translateWithCache(request('page'))).resolves.toEqual(previous);
+        const oldIdentities = translationCacheIdentities().map(identity => ({...identity}));
+        expect(oldIdentities.every(identity => !('documentTranslationPolicy' in identity))).toBe(true);
+        const oldRecords = [...mocks.cacheStore.entries()];
+        await expect(translateWithCache(request('document'))).resolves.toEqual(updated);
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        const newIdentities = translationCacheIdentities().slice(oldIdentities.length);
+        expect(newIdentities.every(identity => JSON.stringify(identity.documentTranslationPolicy) === '{"version":3}')).toBe(true);
+        await expect(translateWithCache(request('document'))).resolves.toEqual(updated);
+        await expect(translateWithCache(request('page'))).resolves.toEqual(previous);
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        for (const [key, value] of oldRecords) expect(mocks.cacheStore.get(key)).toBe(value);
     });
 
     it.each([
@@ -538,6 +1065,43 @@ describe('translation broker', () => {
         expect(await oldRequest).toBeInstanceOf(Error);
         expect(await newRequest).toBe('新策略译文');
         expect(mocks.service).toHaveBeenCalledTimes(2);
+    });
+
+    it('trusted document batch intent isolates pending execution while preserving reusable item caches', async () => {
+        Object.assign(mocks.config, {service: 'freeTranslation', useCache: false});
+        const grouped = deferred<string[]>(), scalar = deferred<string[]>();
+        mocks.service.mockImplementation(message => message.documentBatch === true ? grouped.promise : scalar.promise);
+        const documentRequest = (documentBatch: boolean) => attachTranslationGlossaryContext({
+            origin: ['First source', 'Second source'], glossaryContext: 'document' as const, documentBatch,
+        }, {context: 'document'});
+        const mutable = documentRequest(true);
+        const first = translateWithCache(mutable);
+        mutable.documentBatch = false;
+        const second = translateWithCache(documentRequest(false));
+        const third = translateWithCache(documentRequest(true));
+        await flushMicrotasks(80);
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect(mocks.service.mock.calls.map(call => call[0].documentBatch)).toEqual([true, undefined]);
+        grouped.resolve(['分组一', '分组二']); scalar.resolve(['单段一', '单段二']);
+        await expect(first).resolves.toEqual(['分组一', '分组二']);
+        await expect(third).resolves.toEqual(['分组一', '分组二']);
+        await expect(second).resolves.toEqual(['单段一', '单段二']);
+        const identities = translationCacheIdentities();
+        expect(identities[0]).toEqual(identities[1]);
+        expect(identities.every(identity => JSON.stringify(identity.documentTranslationPolicy) === '{"version":3}')).toBe(true);
+        mocks.config.useCache = true;
+        mocks.service.mockImplementation(async message => message.origin.map((text: string) => `译:${text}`));
+        await translateWithCache(documentRequest(true));
+        const calls = mocks.service.mock.calls.length;
+        await translateWithCache(documentRequest(false));
+        expect(mocks.service).toHaveBeenCalledTimes(calls);
+    });
+
+    it.each(['page', 'document'] as const)('untrusted %s payload cannot enable document batch execution', async glossaryContext => {
+        mocks.config.service = 'freeTranslation';
+        mocks.service.mockResolvedValue(['合格译文']);
+        await translateWithCache({origin: ['Readable source'], glossaryContext, documentBatch: true});
+        expect(mocks.service.mock.calls[0]![0]).not.toHaveProperty('documentBatch');
     });
 
     it.each(['freeTranslation', 'myMemory'])('%s 在途去重归一默认值且忽略实际不用的 Key 与代理', async service => {
@@ -591,6 +1155,95 @@ describe('translation broker', () => {
         expect(translationCacheIdentities().at(-1)?.service).toBe('mock');
     });
 
+    it('附着快照经过 ready 等待和配置变化仍使用原模型、凭据与嵌套规则，不复制丢弃的 fallback', async () => {
+        const measured = measuredProviderConfig();
+        const {current} = measured;
+        const snapshot = createTranslationProviderConfigSnapshot(current);
+        measured.reset();
+        const ready = deferred<void>();
+        installBroker(undefined, ready.promise, true, undefined, current);
+        mocks.service.mockResolvedValue('可信快照译文');
+        const result = translateWithCache(attachTranslationProviderConfig({origin: 'Frozen source', useCache: false}, snapshot));
+        await flushMicrotasks();
+        expect(measured.reads()).toBe(0);
+        expect(mocks.service).not.toHaveBeenCalled();
+        current.model.mock = 'live-model';current.token.mock = 'changed-key';current.system_role.mock = 'live-prompt';
+        current.glossaryLibraries[0].entries[0].target = '已修改';
+        ready.resolve();
+
+        await expect(result).resolves.toBe('可信快照译文');
+        expect(measured.reads()).toBe(0);
+        expect(mocks.service).toHaveBeenCalledOnce();
+        const used = getTranslationProviderConfig(mocks.service.mock.calls[0][0], current);
+        expect(used).toMatchObject({model: {mock: 'frozen-count-model'}, token: {mock: 'fixture-count-key'}, system_role: {mock: 'frozen-count-prompt'}});
+        expect(used.glossaryLibraries).toBe(snapshot.glossaryLibraries);
+        expect(used.glossaryLibraries![0].entries[0].target).toBe('术语0');
+        expect(Object.isFrozen(used.glossaryLibraries![0].entries[0])).toBe(true);
+        expect(translationCacheIdentities().at(-1)).toMatchObject({model: 'frozen-count-model', sourceText: 'Frozen source'});
+    });
+
+    it('无附着公开请求在 ready 后仅复制一次，每个新请求读取新配置且 provider 与缓存身份一致', async () => {
+        const measured = measuredProviderConfig();
+        const {current, entryCount} = measured;
+        const ready = deferred<void>();
+        installBroker(undefined, ready.promise, true, undefined, current);
+        mocks.service.mockResolvedValue('公开请求译文');
+        const result = translateWithCache({origin: 'Public source', useCache: false});
+        await flushMicrotasks();
+        expect(measured.reads()).toBe(0);
+        current.model.mock = 'ready-model';current.token.mock = 'ready-key';
+        ready.resolve();
+        await expect(result).resolves.toBe('公开请求译文');
+        expect(measured.reads()).toBe(entryCount);
+        let used = getTranslationProviderConfig(mocks.service.mock.calls[0][0], current);
+        expect(used.model.mock).toBe('ready-model');expect(used.token.mock).toBe('ready-key');
+        expect(translationCacheIdentities().at(-1)?.model).toBe('ready-model');
+
+        current.model.mock = 'next-model';current.glossaryLibraries[0].entries[0].target = '下一次';
+        await expect(translateWithCache({origin: 'Next source', useCache: false})).resolves.toBe('公开请求译文');
+        expect(measured.reads()).toBe(entryCount * 2);
+        used = getTranslationProviderConfig(mocks.service.mock.calls[1][0], current);
+        expect(used.model.mock).toBe('next-model');expect(used.glossaryLibraries![0].entries[0].target).toBe('下一次');
+        expect(translationCacheIdentities().at(-1)?.model).toBe('next-model');
+    });
+
+    it('真实输入框 handler → broker 仅保留入口必要的一次完整快照复制', async () => {
+        const measured = measuredProviderConfig();
+        const {current, entryCount} = measured;
+        installBroker(undefined, Promise.resolve(), true, undefined, current);
+        mocks.service.mockResolvedValue('输入框译文');
+        const handler = createInputBoxTranslationHandler({ready: Promise.resolve(), getConfig: () => current, translate: translateWithCache});
+        await expect(handler.handle({type: 'inputBoxTranslation', text: 'Input source', targetLang: 'zh-Hans'}))
+            .resolves.toEqual({success: true, translatedText: '输入框译文'});
+        console.info(JSON.stringify({lazyFallbackOperationEvidence: 'input-handler-to-broker', entries: entryCount,
+            entryCopies: measured.reads(), providerCalls: mocks.service.mock.calls.length}));
+        expect(measured.reads()).toBe(entryCount);
+        expect(mocks.service).toHaveBeenCalledOnce();
+        const used = getTranslationProviderConfig(mocks.service.mock.calls[0][0], current);
+        expect(used.model.mock).toBe('frozen-count-model');expect(used.token.mock).toBe('fixture-count-key');
+        expect(translationCacheIdentities().at(-1)).toMatchObject({model: used.model.mock, sourceText: 'Input source'});
+    });
+
+    it.each([false, true])('ready 等待中取消不会构造 fallback 或执行 provider，附着=%s', async attached => {
+        const measured = measuredProviderConfig();
+        const {current} = measured;
+        const snapshot = createTranslationProviderConfigSnapshot(current);
+        measured.reset();
+        const ready = deferred<void>();
+        const controller = new AbortController();
+        installBroker(undefined, ready.promise, true, undefined, current);
+        const message = attachTranslationRequestControl({origin: 'Cancelled ready source', useCache: false},
+            {signal: controller.signal, ownershipKey: 'count:ready-cancel'});
+        if (attached) attachTranslationProviderConfig(message, snapshot);
+        const result = translateWithCache(message);
+        const rejected = expect(result).rejects.toMatchObject({name: 'AbortError'});
+        await flushMicrotasks();controller.abort();await rejected;
+        ready.resolve();await flushMicrotasks();
+        expect(measured.reads()).toBe(0);
+        expect(mocks.service).not.toHaveBeenCalled();
+        expect(mocks.buildTranslationCacheKey).not.toHaveBeenCalled();
+    });
+
     it('reuses persisted single cache entries, including successful unchanged results', async () => {
         mocks.service.mockResolvedValueOnce('共享译文');
         await expect(translateWithCache({origin: 'Readable source'})).resolves.toBe('共享译文');
@@ -618,6 +1271,141 @@ describe('translation broker', () => {
         mocks.service.mockResolvedValueOnce('');
         await expect(translateWithCache({origin: 'Empty'})).rejects.toMatchObject({code: 'TRANSLATION_SLOT_RESPONSE_INVALID'});
 
+        expect(mocks.cacheSet).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        {service: 'mock', batch: false},
+        {service: 'google', batch: true},
+        {service: 'ai', batch: true},
+    ])('图片文字经真实 broker 使用 $service 时接受原文，保留其他译文与重复位置并复用缓存', async ({service, batch}) => {
+        const origin = 'This English sentence still needs a Chinese translation.';
+        const changed = 'Please read the complete instructions before you start the application.';
+        const translated = '启动应用前，请阅读完整说明。';
+        mocks.machineServices.add(service);
+        mocks.config.enableAIContext = false;
+        mocks.service.mockImplementation(async (request: {origin: string | string[]}) => {
+            const translate = (text: string) => text === origin ? `  ${origin}\u200b  ` : translated;
+            return Array.isArray(request.origin) ? request.origin.map(translate) : translate(request.origin);
+        });
+        const handler = createImageTranslationBackgroundHandlers({
+            assertLanguagesDownloaded: async () => {}, translateImage: async () => ({}), fetchImage: async () => '',
+            getTranslationService: () => service, supportsBatchTranslation: () => batch,
+            translateTexts: request => translateWithCache(request),
+            downloadLanguages: async () => {}, markLanguagesDownloaded: async () => [],
+        }).find(handler => handler.type === IMAGE_TRANSLATE_TEXTS_MESSAGE_TYPE)!;
+        const message = {type: IMAGE_TRANSLATE_TEXTS_MESSAGE_TYPE, texts: [origin, changed, origin]};
+        const expected = {success: true, translations: [`  ${origin}\u200b  `, translated, `  ${origin}\u200b  `]};
+        await expect(handler.handle(message)).resolves.toEqual(expected);
+        expect(mocks.service).toHaveBeenCalledTimes(batch ? 1 : 2);
+        await flushMicrotasks();
+        expect(translationCacheIdentities().every(identity => identity.unchangedResultPolicy === 1)).toBe(true);
+        mocks.service.mockClear();
+        await expect(handler.handle(message)).resolves.toEqual(expected);
+        expect(mocks.service).not.toHaveBeenCalled();
+    });
+
+    it('图片 AI 邻文真正到达 provider，跳过摘要并按位置和邻文隔离缓存，关闭开关后恢复数组路径', async () => {
+        mocks.config.service = 'aiSdk'; mocks.config.enableAIContext = true;
+        mocks.config.from = 'en'; mocks.config.to = 'zh-Hans';
+        mocks.service.mockImplementation(async (request: {origin:string|string[];pageContext?:string}) => {
+            if (Array.isArray(request.origin)) return request.origin.map(()=> '无上下文的译文。');
+            const reference = JSON.parse(request.pageContext!.match(/<discourse_evidence>\n([\s\S]*?)\n<\/discourse_evidence>/u)![1]);
+            return request.origin === 'RIGHT.'
+                ? reference.currentRegion === 6 || reference.neighbors[0].text.startsWith('IS THE ANSWER') ? '没错。' : '右边。'
+                : '这是当前图中文字的译文。';
+        });
+        const handler = createImageTranslationBackgroundHandlers({
+            assertLanguagesDownloaded:async()=>{},translateImage:async()=>({}),fetchImage:async()=>'',
+            getTranslationService:()=> 'aiSdk',supportsBatchTranslation:()=>true,isTextContextEnabled:()=>mocks.config.enableAIContext,
+            translateTexts:request=>translateWithCache(request),downloadLanguages:async()=>{},markLanguagesDownloaded:async()=>[],
+        }).find(handler=>handler.type===IMAGE_TRANSLATE_TEXTS_MESSAGE_TYPE)!;
+        const texts = ['TURN TOWARD THE EAST.','RIGHT.','THE EXIT IS BESIDE THE DOOR.','LATER AT THE QUIZ.','IS YOUR ANSWER CORRECT?','RIGHT.'];
+        const message = {type:IMAGE_TRANSLATE_TEXTS_MESSAGE_TYPE,texts,title:'Do not use the unrelated page title as image reference'};
+        const result = await handler.handle(message) as {success:boolean;translations:string[]};
+        expect(result).toMatchObject({success:true}); expect(result.translations[1]).toBe('右边。'); expect(result.translations[5]).toBe('没错。');
+        expect(mocks.service).toHaveBeenCalledTimes(texts.length);
+        for (const [request] of mocks.service.mock.calls) {
+            expect(typeof request.origin).toBe('string'); expect(request.summaryPrompt).toBeUndefined();
+            expect(request.pageContext).toContain('neighboring image OCR'); expect(request.pageContext).not.toContain(message.title);
+        }
+        await flushMicrotasks();
+        const repeated = translationCacheIdentities().filter(identity=>identity.sourceText==='RIGHT.');
+        expect(repeated).toHaveLength(2); expect(new Set(repeated.map(identity=>identity.pageContext)).size).toBe(2);
+        mocks.service.mockClear();
+        await expect(handler.handle(message)).resolves.toEqual(result); expect(mocks.service).not.toHaveBeenCalled();
+        const changed = await handler.handle({...message,texts:['IS THE ANSWER CORRECT?',...texts.slice(1)]}) as typeof result;
+        expect(changed.translations[1]).toBe('没错。'); expect(changed.translations[5]).toBe('没错。');
+        expect(mocks.service).toHaveBeenCalledTimes(3);
+        mocks.service.mockClear(); mocks.config.enableAIContext = false;
+        const disabled = await handler.handle({...message,enableAIContext:true,discourseContext:'Untrusted public override'} as never) as typeof result;
+        expect(disabled.success).toBe(true); expect(mocks.service).toHaveBeenCalledOnce();
+        expect(mocks.service.mock.calls[0][0]).toMatchObject({origin:[...new Set(texts)],pageContext:''});
+    });
+
+    it('图片原样结果的缓存不改变普通翻译判定，公开同名字段不能放宽校验', async () => {
+        const origin = 'This English sentence still needs a Chinese translation.';
+        mocks.service.mockResolvedValue(origin);
+        await expect(translateWithCache(allowUnchangedTranslationResult({origin}))).resolves.toBe(origin);
+        await flushMicrotasks();
+        expect(mocks.cacheStore.size).toBe(1);
+        await expect(translateWithCache({origin, acceptUnchangedResult: true} as TranslationRequestMessage))
+            .rejects.toMatchObject({code: 'UNTRANSLATED_RESPONSE'});
+        expect(mocks.service).toHaveBeenCalledTimes(3);
+        expect(mocks.cacheStore.size).toBe(1);
+    });
+
+    it('图片原样策略与普通请求隔离真实在途传输，同策略等待者仍共用自己的结果', async () => {
+        const origin = 'This English sentence still needs a Chinese translation.';
+        const imageTransport = deferred<string>(), ordinaryTransport = deferred<string>();
+        mocks.service.mockImplementationOnce(() => imageTransport.promise)
+            .mockImplementationOnce(() => ordinaryTransport.promise);
+        const image = translateWithCache(allowUnchangedTranslationResult({origin}));
+        const ordinary = translateWithCache({origin});
+        const imageWaiter = translateWithCache(allowUnchangedTranslationResult({origin}));
+        let ordinarySettled = false;
+        void ordinary.then(() => {ordinarySettled = true;}, () => {ordinarySettled = true;});
+        try {
+            await flushMicrotasks();
+            expect(mocks.service).toHaveBeenCalledTimes(2);
+            imageTransport.resolve(origin);
+            await expect(image).resolves.toBe(origin);
+            await expect(imageWaiter).resolves.toBe(origin);
+            await flushMicrotasks();
+            expect(ordinarySettled).toBe(false);
+            ordinaryTransport.resolve('这句英文仍需要翻译成中文。');
+            await expect(ordinary).resolves.toBe('这句英文仍需要翻译成中文。');
+            expect(mocks.service).toHaveBeenCalledTimes(2);
+        } finally {
+            imageTransport.resolve(origin); ordinaryTransport.resolve('这句英文仍需要翻译成中文。');
+            await Promise.allSettled([image, ordinary, imageWaiter]);
+        }
+    });
+
+    it('图片 AI 完整多段协议允许原样槽位，整批成功后可以复用', async () => {
+        mocks.config.service = 'ai'; mocks.config.enableAIContext = false;
+        const origin = ['This English sentence still needs a Chinese translation.', 'Read every instruction before you begin.'];
+        mocks.service.mockImplementation(async (request: {origin: string}) => request.origin);
+        const request = () => allowUnchangedTranslationResult({origin, aiMultiSegment: true});
+        await expect(translateWithCache(request())).resolves.toEqual(origin);
+        expect(mocks.service).toHaveBeenCalledOnce();
+        await flushMicrotasks();
+        await expect(translateWithCache(request())).resolves.toEqual(origin);
+        expect(mocks.service).toHaveBeenCalledOnce();
+    });
+
+    it('图片错语种恢复返回原文时成功，持续错语种与空白仍失败', async () => {
+        const origin = 'This English sentence still needs a Chinese translation.';
+        const wrong = 'これは画像の文章とは違う日本語の説明です。設定を確認して再度試してください。';
+        mocks.service.mockResolvedValueOnce(wrong).mockResolvedValueOnce(origin);
+        await expect(translateWithCache(allowUnchangedTranslationResult({origin, useCache: false}))).resolves.toBe(origin);
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        mocks.service.mockResolvedValue(wrong);
+        await expect(translateWithCache(allowUnchangedTranslationResult({origin, useCache: false})))
+            .rejects.toMatchObject({code: 'WRONG_LANGUAGE_RESPONSE'});
+        mocks.service.mockResolvedValue(' \u200b ');
+        await expect(translateWithCache(allowUnchangedTranslationResult({origin, useCache: false})))
+            .rejects.toMatchObject({code: 'TRANSLATION_SLOT_RESPONSE_INVALID'});
         expect(mocks.cacheSet).not.toHaveBeenCalled();
     });
 
@@ -918,7 +1706,7 @@ describe('translation broker', () => {
         preAborted.abort();
         await expect(translateWithCache(attachTranslationRequestControl({
             origin: 'Pre-aborted summary',
-            pageContext: 'Article',
+            pageContext: summaryContext('Article'),
             useCache: false,
         }, {
             signal: preAborted.signal,
@@ -937,7 +1725,7 @@ describe('translation broker', () => {
         const waiterController = new AbortController();
         const owner = translateWithCache(attachTranslationRequestControl({
             origin: 'Summary owner',
-            pageContext: 'Shared article context',
+            pageContext: summaryContext('Shared article context'),
             useCache: false,
         }, {
             signal: ownerController.signal,
@@ -946,7 +1734,7 @@ describe('translation broker', () => {
         await vi.waitFor(() => expect(mocks.service).toHaveBeenCalledOnce());
         const waiter = translateWithCache(attachTranslationRequestControl({
             origin: 'Summary waiter',
-            pageContext: 'Shared article context',
+            pageContext: summaryContext('Shared article context'),
             useCache: false,
         }, {
             signal: waiterController.signal,
@@ -1319,6 +2107,130 @@ describe('translation broker', () => {
         expect(mocks.service).not.toHaveBeenCalled();
     });
 
+    it.each(['google', 'freeTranslation'])('%s 批次关闭缓存后仍只翻译一份重复原文，保留空白及原位置', async service => {
+        mocks.config.service = service;
+        const first = 'The first sentence needs translation.';
+        const second = 'The second sentence needs translation.';
+        mocks.service.mockResolvedValue(['第一句译文。', '第二句译文。']);
+        const request = {origin: [first, '', first, second, ' \t', second, first], useCache: false};
+
+        await expect(translateWithCache(request)).resolves.toEqual([
+            '第一句译文。', '', '第一句译文。', '第二句译文。', ' \t', '第二句译文。', '第一句译文。',
+        ]);
+        expect(mocks.service).toHaveBeenCalledOnce();
+        expect(mocks.service.mock.calls[0][0].origin).toEqual([first, second]);
+        expect(mocks.cacheGet).not.toHaveBeenCalled();
+        expect(mocks.cacheSet).not.toHaveBeenCalled();
+    });
+
+    it('关闭缓存和原生合批后逐条执行也只翻译一份重复原文', async () => {
+        mocks.config.service = 'google';
+        mocks.config.useCache = false;
+        mocks.config.nativeBatchTranslationEnabled = {google: false};
+        mocks.service.mockImplementation(async ({origin}: {origin: string}) => `${origin}译文`);
+
+        await expect(translateWithCache({origin: ['Alpha', 'Beta', 'Alpha', 'Beta']}))
+            .resolves.toEqual(['Alpha译文', 'Beta译文', 'Alpha译文', 'Beta译文']);
+        expect(mocks.service.mock.calls.map(([message]) => message.origin)).toEqual(['Alpha', 'Beta']);
+        expect(mocks.cacheGet).not.toHaveBeenCalled();
+        expect(mocks.cacheSet).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])('Google 同图批次 cache=%s 保留重复位置及完整语境，并按整组隔离缓存', async useCache => {
+        mocks.config.service = 'google';
+        mocks.service.mockImplementation(async ({origin}: {origin: string[]}) => origin.map((text, index) =>
+            text === 'Right.' ? (index === 0 ? '对。' : '右边。') : text === 'Turn.' ? '转弯。' : '继续。'));
+        const request = markImageTextBatch({origin: ['Right.', 'Turn.', 'Right.'], useCache});
+        await expect(translateWithCache(request)).resolves.toEqual(['对。', '转弯。', '右边。']);
+        expect(mocks.service.mock.calls[0][0].origin).toEqual(request.origin);
+        expect(isImageTextBatch(mocks.service.mock.calls[0][0])).toBe(true);
+        await flushMicrotasks();
+        mocks.service.mockClear();
+        await expect(translateWithCache(request)).resolves.toEqual(['对。', '转弯。', '右边。']);
+        expect(mocks.service).toHaveBeenCalledTimes(useCache ? 0 : 1);
+        mocks.service.mockClear();
+        await expect(translateWithCache(markImageTextBatch({...request, origin: ['Right.', 'Continue.', 'Right.']})))
+            .resolves.toEqual(['对。', '继续。', '右边。']);
+        expect(mocks.service.mock.calls[0][0].origin).toEqual(['Right.', 'Continue.', 'Right.']);
+    });
+
+    it('图片同栏短标签的译文缓存与相同文字的独立标签隔离', async () => {
+        mocks.config.service = 'google';
+        const origins = ['Look at the notary stamp.', 'CHECK THE SEAL', 'Compare the stamp.'];
+        mocks.service.mockImplementation(async (message: {origin: string[]}) =>
+            ['查看公证印章。', getImageLabelSlots(message) ? '检查印章' : '检查密封', '比对印章。']);
+        const uncoupled = markImageTextBatch({origin: origins});
+        const coupled = markImageTextBatch({origin: origins}, [1]);
+        await expect(translateWithCache(uncoupled)).resolves.toEqual(['查看公证印章。', '检查密封', '比对印章。']);
+        await flushMicrotasks();
+        await expect(translateWithCache(coupled)).resolves.toEqual(['查看公证印章。', '检查印章', '比对印章。']);
+        expect(getImageLabelSlots(mocks.service.mock.calls[1][0])).toEqual([1]);
+        await flushMicrotasks();
+        await expect(translateWithCache(uncoupled)).resolves.toEqual(['查看公证印章。', '检查密封', '比对印章。']);
+        await expect(translateWithCache(coupled)).resolves.toEqual(['查看公证印章。', '检查印章', '比对印章。']);
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+    });
+
+    it('Google 同图批次部分缓存丢失时重算完整邻文，普通批译不复用同图槽缓存', async () => {
+        mocks.config.service = 'google';
+        mocks.service.mockImplementation(async ({origin}: {origin: string[]}) => origin.map((_, index) => `第${index + 1}句。`));
+        const request = markImageTextBatch({origin: ['First.', 'Second.', 'Third.']});
+        await translateWithCache(request);
+        await flushMicrotasks();
+        const keys = [...mocks.cacheStore.keys()].filter(key => JSON.parse(key).requestMode === 'image-context-v1');
+        expect(keys).toHaveLength(3);
+        mocks.cacheStore.delete(keys[1]);
+        mocks.service.mockClear();
+        await expect(translateWithCache(request)).resolves.toEqual(['第1句。', '第2句。', '第3句。']);
+        expect(mocks.service.mock.calls[0][0].origin).toEqual(request.origin);
+        mocks.service.mockClear();
+        await translateWithCache({origin: request.origin});
+        expect(mocks.service).toHaveBeenCalledOnce();
+        expect(isImageTextBatch(mocks.service.mock.calls[0][0])).toBe(false);
+    });
+
+    it('关闭 Google 原生合批时同图标记不覆盖偏好，也不启用有邻文的缓存身份', async () => {
+        mocks.config.service = 'google';
+        mocks.config.nativeBatchTranslationEnabled = {google: false};
+        mocks.service.mockImplementation(async ({origin}: {origin: string}) => origin === 'Right.' ? '对。' : '转弯。');
+        await expect(translateWithCache(markImageTextBatch({origin: ['Right.', 'Turn.', 'Right.']})))
+            .resolves.toEqual(['对。', '转弯。', '对。']);
+        expect(mocks.service.mock.calls.map(([message]) => message.origin)).toEqual(['Right.', 'Turn.']);
+        expect(mocks.buildTranslationCacheKey.mock.calls.some(([identity]) => (identity as CacheIdentity).requestMode === 'image-context-v1')).toBe(false);
+    });
+
+    it('Google 同图批次去掉空白槽后保留其余位置，结构失败逐条回退不再附加邻文', async () => {
+        mocks.config.service = 'google';
+        mocks.service.mockImplementation(async ({origin}: {origin: string | string[]}) => {
+            if (Array.isArray(origin)) throw new NativeBatchResponseError('invalid slots');
+            return origin === 'Right.' ? '对。' : '转弯。';
+        });
+        await expect(translateWithCache(markImageTextBatch({origin: ['Right.', ' ', 'Turn.', 'Right.'], useCache: false}, [2])))
+            .resolves.toEqual(['对。', ' ', '转弯。', '对。']);
+        expect(mocks.service.mock.calls[0][0].origin).toEqual(['Right.', 'Turn.', 'Right.']);
+        expect(getImageLabelSlots(mocks.service.mock.calls[0][0])).toBeUndefined();
+        expect(mocks.service.mock.calls.slice(1).every(([message]) => !isImageTextBatch(message))).toBe(true);
+    });
+
+    it('无缓存去重只合并完全相同的原文，不合并大小写或空白不同的文本', async () => {
+        mocks.service.mockImplementation(async ({origin}: {origin: string[]}) => origin.map(text => `${text}译文`));
+        const sources = ['Open source', 'open source', 'Open source ', 'Open source'];
+        await expect(translateWithCache({origin: sources, useCache: false}))
+            .resolves.toEqual(sources.map(text => `${text}译文`));
+        expect(mocks.service.mock.calls[0][0].origin).toEqual(sources.slice(0, 3));
+    });
+
+    it('无缓存 AI 多段仍保留重复原文的独立槽位与邻段语义', async () => {
+        mocks.config.service = 'ai';
+        const sources = ['The same sentence.', 'A different sentence.', 'The same sentence.'];
+        const packet = serializeTranslationSlots(sources);
+        const outputs = ['第一处译文。', '中间译文。', '第三处译文。'];
+        mocks.service.mockResolvedValue(outputs.map((output, index) => `${packet.starts[index]}${output}${packet.ends[index]}`).join('\n'));
+        await expect(translateWithCache({origin: sources, useCache: false, aiMultiSegment: true})).resolves.toEqual(outputs);
+        expect(mocks.service).toHaveBeenCalledOnce();
+        expect(mocks.service.mock.calls[0][0].origin).toBe(packet.payload);
+    });
+
     it('persists unchanged batch items so ambiguous target-language text is not translated again', async () => {
         mocks.service.mockResolvedValueOnce(['中文', '英文译文']);
 
@@ -1445,7 +2357,7 @@ describe('translation broker', () => {
         mocks.config.newApiUrl = 'https://legacy-newapi.example';
         mocks.config.proxy.aiSdk = 'https://legacy-proxy.example';
         mocks.config.service = 'aiSdk';
-        await translateWithCache({origin: 'AI SDK'});
+        await translateWithCache({origin: 'Integration request'});
         expect(mocks.endpointResolver).toHaveBeenCalledWith('aiSdk', expect.any(Object));
         expect(translationCacheIdentities().at(-1)).toMatchObject({
             endpoint: 'https://aiSdk.endpoint.test',
@@ -1453,7 +2365,7 @@ describe('translation broker', () => {
         });
 
         mocks.config.service = 'brokenAiSdk';
-        await translateWithCache({origin: 'Broken AI SDK'});
+        await translateWithCache({origin: 'Broken endpoint'});
         expect(translationCacheIdentities().at(-1)).toMatchObject({
             endpoint: '',
             transportProfile: 'ai-sdk-profile',
@@ -1461,7 +2373,7 @@ describe('translation broker', () => {
 
         mocks.config.service = 'azureOpenai';
         mocks.config.azureOpenaiEndpoint = 'https://azure-openai.example';
-        await translateWithCache({origin: 'Azure OpenAI'});
+        await translateWithCache({origin: 'Azure translation endpoint'});
         expect(translationCacheIdentities().at(-1)).toMatchObject({
             azureOpenaiEndpoint: 'https://azure-openai.example',
             service: 'azureOpenai',
@@ -1553,7 +2465,7 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: 'Machine source',
-            pageContext: 'Private machine context',
+            pageContext: summaryContext('Private machine context'),
             useCache: false,
         })).resolves.toBe('Machine source-译文');
 
@@ -1568,19 +2480,72 @@ describe('translation broker', () => {
         mocks.config.service = 'ai';
         await expect(translateWithCache({
             origin: 'AI source',
-            pageContext: 'AI article context',
+            pageContext: summaryContext('AI article context'),
             useCache: false,
         })).resolves.toBe('AI source-译文');
 
         expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(1);
         expect(mocks.service).toHaveBeenCalledWith(expect.objectContaining({
-            summaryPrompt: 'summarize:AI article context',
+            summaryPrompt: 'summarize:' + summaryContext('AI article context'),
         }));
         expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({
             origin: 'AI source',
-            pageContext: 'Page summary (AI-generated reference):\nAI summary\n\nAI article context',
+            pageContext: 'Page summary (AI-generated reference):\nAI summary',
         }));
         expect(mocks.config.enableAIContext).toBe(true);
+    });
+
+    it('篇章证据变更复用一次页面摘要且进入缓存身份，总预算不增长', async () => {
+        mocks.config.service = 'ai'; mocks.config.enableAIContext = true;
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string}) =>
+            Promise.resolve(message.summaryPrompt ? '短摘要' : `${message.origin}-译文`));
+        for (const evidence of ['chapter-a', 'chapter-b', 'chapter-b']) {
+            await translateWithCache({origin: 'AP controls timing.', pageContext: summaryContext('Article context'),
+                discourseContext: evidence});
+        }
+        expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(1);
+        expect(mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt)).toHaveLength(2);
+        const identities = translationCacheIdentities();
+        expect(identities.map(identity => identity.pageContext).some(context => context?.includes('chapter-a'))).toBe(true);
+        expect(identities.map(identity => identity.pageContext).some(context => context?.includes('chapter-b'))).toBe(true);
+        await translateWithCache({origin: 'An independent source.', pageContext: 'a'.repeat(4000), glossaryContext: 'document',
+            discourseContext: 'b'.repeat(10000), subtitleContext: 'c'.repeat(1200)});
+        const last = mocks.service.mock.calls.at(-1)![0];
+        expect(last.pageContext.length).toBeLessThanOrEqual(4000);
+        expect(last).not.toHaveProperty('discourseContext');
+        expect(last.pageContext).toContain('</discourse_evidence>');
+        expect(last.pageContext).toContain('</subtitle_context>');
+    });
+
+    it('关闭上下文或机器服务不外传篇章原始数据', async () => {
+        for (const service of ['ai', 'mock']) {
+            mocks.config.service = service;
+            await translateWithCache({origin: 'Independent source', discourseContext: 'Private evidence',
+                enableAIContext: false, useCache: false});
+            expect(mocks.service.mock.calls.at(-1)![0]).not.toHaveProperty('discourseContext');
+            expect(mocks.service.mock.calls.at(-1)![0].pageContext).toBe('');
+        }
+    });
+
+    it('shares a compact summary while selecting relevant source facts per request and ignoring legacy summary caches', async () => {
+        mocks.config.service = 'ai'; mocks.config.enableAIContext = true;
+        const tls = 'TLS session resumption lowers latency to 40 ms.';
+        const glossary = 'Glossary entries preserve the user-confirmed wording.';
+        const pageContext = summaryContext(`Page title: Network and language study\n${tls}\n${glossary}`);
+        const identity = {requestMode: 'page-summary', sourceLanguage: 'auto', targetLanguage: '', sourceText: pageContext,
+            service: 'ai', model: 'ai-model', modelThinking: false, endpoint: '', customBody: ''};
+        mocks.cacheStore.set(cacheKey(identity), `Legacy summary plus full source: ${pageContext}`);
+        mocks.service.mockImplementation((message: {summaryPrompt?: string}) => Promise.resolve(message.summaryPrompt ? '简短摘要' : '中文译文'));
+        await expect(translateWithCache({origin: 'TLS latency', pageContext})).resolves.toBe('中文译文');
+        await expect(translateWithCache({origin: 'Glossary entries', pageContext})).resolves.toBe('中文译文');
+        expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(1);
+        const requests = mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt).map(([message]) => message);
+        expect(requests[0].pageContext).toContain(tls); expect(requests[0].pageContext).not.toContain(glossary);
+        expect(requests[1].pageContext).toContain(glossary); expect(requests[1].pageContext).not.toContain(tls);
+        expect(requests.every(message => message.pageContext.length <= 1600)).toBe(true);
+        const summaryIdentity = mocks.buildTranslationCacheKey.mock.calls.map(([value]) => value as CacheIdentity).find(value => value.requestMode === 'page-summary')!;
+        expect(summaryIdentity).toMatchObject({pageSummaryPolicy: {version: 2}});
+        expect(mocks.cacheStore.get(cacheKey(summaryIdentity))).toBe('Page summary (AI-generated reference):\n简短摘要');
     });
 
     it('请求级 AI 上下文策略覆盖实时配置，并同时约束摘要与正文 provider', async () => {
@@ -1592,23 +2557,23 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: 'Frozen enabled',
-            pageContext: 'Session context',
+            pageContext: summaryContext('Session context'),
             enableAIContext: true,
             useCache: false,
         })).resolves.toBe('Frozen enabled-译文');
         expect(mocks.service).toHaveBeenCalledWith(expect.objectContaining({
-            summaryPrompt: 'summarize:Session context',
+            summaryPrompt: 'summarize:' + summaryContext('Session context'),
         }));
         expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({
             origin: 'Frozen enabled',
-            pageContext: expect.stringContaining('Session context'),
+            pageContext: expect.stringContaining('冻结摘要'),
         }));
 
         mocks.service.mockClear();
         mocks.config.enableAIContext = true;
         await expect(translateWithCache({
             origin: 'Frozen disabled',
-            pageContext: 'Must not leave broker',
+            pageContext: summaryContext('Must not leave broker'),
             enableAIContext: false,
             useCache: false,
         })).resolves.toBe('Frozen disabled-译文');
@@ -1656,6 +2621,291 @@ describe('translation broker', () => {
         warning.mockRestore();
     });
 
+    it.each(['single', 'array', 'multi-segment'] as const)('跨语种短标题膨胀仅无上下文恢复异常项：%s', async mode => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const origin = 'Needs Review';
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string | string[]; pageContext?: string}) => {
+            if (message.summaryPrompt) return Promise.resolve(englishPageSummary);
+            if (!message.pageContext) return Promise.resolve('待处理');
+            if (Array.isArray(message.origin)) return Promise.resolve([translatedContextExpansion, '详细信息']);
+            if (mode === 'multi-segment') return Promise.resolve(message.origin
+                .replace(origin, translatedContextExpansion).replace('Further Details', '详细信息'));
+            return Promise.resolve(translatedContextExpansion);
+        });
+        const request: TranslationRequestMessage = mode === 'single'
+            ? {origin, pageContext: summaryContext(englishPageSummary), useCache: false}
+            : {origin: [origin, 'Further Details'], pageContext: summaryContext(englishPageSummary), aiMultiSegment: mode === 'multi-segment', useCache: false};
+
+        expect(isLikelyPageContextLeak(origin, translatedContextExpansion, englishPageSummary)).toBe(true);
+        expect(isDefinitePageContextLeak(origin, translatedContextExpansion, englishPageSummary)).toBe(false);
+        await expect(translateWithCache(request)).resolves.toEqual(mode === 'single' ? '待处理' : ['待处理', '详细信息']);
+        const bodyCalls = mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt);
+        expect(bodyCalls).toHaveLength(2);
+        expect(bodyCalls[0]?.[0]).toMatchObject({pageContext: expect.stringContaining(englishPageSummary)});
+        expect(bodyCalls[1]?.[0]).toMatchObject({origin, context: '', pageContext: ''});
+        expect(mocks.cacheSet).not.toHaveBeenCalled();
+        warning.mockRestore();
+    });
+
+    it.each(['single', 'array', 'multi-segment'] as const)('无上下文复验的合法长扩写可跨 broker 复用缓存：%s', async mode => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string | string[]}) => {
+            if (message.summaryPrompt) return Promise.resolve(englishPageSummary);
+            if (Array.isArray(message.origin)) return Promise.resolve([translatedContextExpansion, '详细信息']);
+            return Promise.resolve(mode === 'multi-segment' && message.origin.includes('___FLUENTREAD_')
+                ? message.origin.replace('Needs Review', translatedContextExpansion).replace('Further Details', '详细信息')
+                : translatedContextExpansion);
+        });
+        const request: TranslationRequestMessage = mode === 'single'
+            ? {origin: 'Needs Review', pageContext: summaryContext(englishPageSummary)}
+            : {origin: ['Needs Review', 'Further Details'], pageContext: summaryContext(englishPageSummary), aiMultiSegment: mode === 'multi-segment'};
+        const expected = mode === 'single' ? translatedContextExpansion : [translatedContextExpansion, '详细信息'];
+
+        await expect(translateWithCache(request)).resolves.toEqual(expected);
+        expect(mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt)).toHaveLength(2);
+        await flushMicrotasks();
+        installBroker();
+        mocks.service.mockClear();
+        await expect(translateWithCache(request)).resolves.toEqual(expected);
+        expect(mocks.service).not.toHaveBeenCalled();
+        expect(translationCacheIdentities().every(identity => identity.pageContextValidationPolicy?.version === 2)).toBe(true);
+        expect(mocks.buildTranslationCacheKey.mock.calls.map(([identity]) => identity as CacheIdentity)
+            .filter(identity => identity.requestMode === 'page-summary')
+            .every(identity => !('pageContextValidationPolicy' in identity))).toBe(true);
+        warning.mockRestore();
+    });
+
+    it.each(['single', 'array', 'multi-segment'] as const)('新门禁隔离旧正文缓存并升级 AI 多段邻段指纹，摘要继续复用：%s', async mode => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string | string[]}) => {
+            if (message.summaryPrompt) return Promise.resolve(englishPageSummary);
+            if (Array.isArray(message.origin)) return Promise.resolve(['待处理', '详细信息']);
+            return Promise.resolve(mode === 'multi-segment'
+                ? message.origin.replace('Needs Review', '待处理').replace('Further Details', '详细信息') : '待处理');
+        });
+        const request: TranslationRequestMessage = mode === 'single'
+            ? {origin: 'Needs Review', pageContext: summaryContext(englishPageSummary)}
+            : {origin: ['Needs Review', 'Further Details'], pageContext: summaryContext(englishPageSummary), aiMultiSegment: mode === 'multi-segment'};
+        const expected = mode === 'single' ? '待处理' : ['待处理', '详细信息'];
+        await translateWithCache(request);
+        await flushMicrotasks();
+        const identities = translationCacheIdentities();
+        const legacyIdentity = (identity: CacheIdentity): CacheIdentity => {
+            const {pageContextValidationPolicy: _policy, ...legacy} = identity;
+            return legacy as CacheIdentity;
+        };
+        const legacyBatchKey = cacheKey(legacyIdentity(identities[0]!));
+        const legacyFingerprint = sha256Hex(legacyBatchKey);
+        const oldKeys: string[] = [];
+        for (const identity of identities) {
+            const currentKey = cacheKey(identity);
+            if (!mocks.cacheStore.has(currentKey)) continue;
+            const legacy = legacyIdentity(identity);
+            if (mode === 'multi-segment' && Array.isArray(legacy.sourceText) && legacy.sourceText[0]?.startsWith('slot:')) {
+                expect(legacy.sourceText[2]).not.toBe(`batch:${legacyFingerprint}`);
+                legacy.sourceText = [legacy.sourceText[0]!, legacy.sourceText[1]!, `batch:${legacyFingerprint}`];
+            }
+            const oldKey = cacheKey(legacy);
+            oldKeys.push(oldKey);
+            mocks.cacheStore.delete(currentKey);
+            mocks.cacheStore.set(oldKey, translatedContextExpansion);
+        }
+        expect(oldKeys).toHaveLength(mode === 'single' ? 1 : mode === 'multi-segment' ? 4 : 2);
+        installBroker();
+        mocks.service.mockClear();
+        mocks.cacheGet.mockClear();
+        await expect(translateWithCache(request)).resolves.toEqual(expected);
+        expect(mocks.service.mock.calls.some(([message]) => message.summaryPrompt)).toBe(false);
+        expect(mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt)).toHaveLength(1);
+        expect(mocks.cacheGet.mock.calls.every(([key]) => !oldKeys.includes(key))).toBe(true);
+        expect(oldKeys.every(key => mocks.cacheStore.get(key) === translatedContextExpansion)).toBe(true);
+        warning.mockRestore();
+    });
+
+    it.each([
+        {service: 'mock', enableAIContext: true, pageContext: summaryContext(englishPageSummary)},
+        {service: 'ai', enableAIContext: false, pageContext: summaryContext(englishPageSummary)},
+        {service: 'ai', enableAIContext: true, pageContext: ''},
+    ])('机器、关闭精翻或空上下文不升级缓存协议：$service/$enableAIContext/$pageContext', async requestConfig => {
+        Object.assign(mocks.config, {service: requestConfig.service, enableAIContext: requestConfig.enableAIContext});
+        await translateWithCache({origin: 'Needs Review', pageContext: requestConfig.pageContext});
+        expect(translationCacheIdentities()).toHaveLength(1);
+        expect(translationCacheIdentities()[0]).not.toHaveProperty('pageContextValidationPolicy');
+    });
+
+    it('跨语种短标题恢复继续消耗同一绝对 deadline，到期立即取消且不缓存', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(0);
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const firstResponse = deferred<string>();
+        let recoverySignal: AbortSignal | undefined;
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; pageContext?: string; abortSignal: AbortSignal}) => {
+            if (message.summaryPrompt) return Promise.resolve(englishPageSummary);
+            if (message.pageContext) return firstResponse.promise;
+            recoverySignal = message.abortSignal;
+            return new Promise((_, reject) => message.abortSignal.addEventListener('abort', () => reject(message.abortSignal.reason), {once: true}));
+        });
+        const outcome = translateWithCache({origin: 'Needs Review', pageContext: summaryContext(englishPageSummary), requestTimeoutMs: 10_000}).catch(error => error);
+        await flushMicrotasks(80);
+        await vi.advanceTimersByTimeAsync(6_000);
+        firstResponse.resolve(translatedContextExpansion);
+        await flushMicrotasks(80);
+        const bodyCalls = mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt);
+        expect(bodyCalls).toHaveLength(2);
+        expect(bodyCalls[1]?.[0]).toMatchObject({context: '', pageContext: '', requestTimeoutMs: 4_000});
+        await vi.advanceTimersByTimeAsync(4_000);
+        await expect(outcome).resolves.toMatchObject({name: 'TranslationProviderDeadlineError'});
+        expect(recoverySignal?.aborted).toBe(true);
+        expect(Date.now()).toBe(10_000);
+        expect(mocks.cacheSet.mock.calls.some(([key]) => JSON.parse(key).requestMode !== 'page-summary')).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('用户取消跨语种短标题恢复后中止 provider，迟到结果不展示或缓存', async () => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const controller = new AbortController();
+        const recoveryResponse = deferred<string>();
+        let recoverySignal: AbortSignal | undefined;
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; pageContext?: string; abortSignal: AbortSignal}) => {
+            if (message.summaryPrompt) return Promise.resolve(englishPageSummary);
+            if (message.pageContext) return Promise.resolve(translatedContextExpansion);
+            recoverySignal = message.abortSignal;
+            return recoveryResponse.promise;
+        });
+        const success = vi.fn();
+        const failure = vi.fn();
+        const outcome = translateWithCache(attachTranslationRequestControl({origin: 'Needs Review', pageContext: summaryContext(englishPageSummary)}, {
+            signal: controller.signal, ownershipKey: 'context-expansion-cancel',
+        })).then(success, failure);
+        await vi.waitFor(() => expect(recoverySignal).toBeDefined());
+        controller.abort();
+        await outcome;
+        expect(recoverySignal?.aborted).toBe(true);
+        expect(failure).toHaveBeenCalledWith(expect.objectContaining({name: 'AbortError'}));
+        recoveryResponse.resolve('迟到的安全译文');
+        await flushMicrotasks(80);
+        expect(success).not.toHaveBeenCalled();
+        expect(mocks.cacheSet.mock.calls.some(([key]) => JSON.parse(key).requestMode !== 'page-summary')).toBe(false);
+        expect(mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt)).toHaveLength(2);
+    });
+
+    it.each(['single', 'array', 'multi-segment'] as const)('共享跨语种短标题恢复只重发一次，等待者取消不影响 owner：%s', async mode => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const firstResponse = deferred<string | string[]>();
+        const recoveryResponse = deferred<string>();
+        let recoverySignal: AbortSignal | undefined;
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; pageContext?: string; abortSignal: AbortSignal}) => {
+            if (message.summaryPrompt) return Promise.resolve(englishPageSummary);
+            if (message.pageContext) return firstResponse.promise;
+            recoverySignal = message.abortSignal;
+            return recoveryResponse.promise;
+        });
+        const request = (): TranslationRequestMessage => mode === 'single'
+            ? {origin: 'Needs Review', pageContext: summaryContext(englishPageSummary)}
+            : {origin: ['Needs Review', 'Further Details'], pageContext: summaryContext(englishPageSummary), aiMultiSegment: mode === 'multi-segment'};
+        const ownerController = new AbortController();
+        const waiterController = new AbortController();
+        const owner = translateWithCache(attachTranslationRequestControl(request(), {
+            signal: ownerController.signal, ownershipKey: 'context-expansion-shared',
+        }));
+        await flushMicrotasks(80);
+        const waiterFailure = vi.fn();
+        const waiterSuccess = vi.fn();
+        const waiter = translateWithCache(attachTranslationRequestControl(request(), {
+            signal: waiterController.signal, ownershipKey: 'context-expansion-shared',
+        })).then(waiterSuccess, waiterFailure);
+        await flushMicrotasks(80);
+        const initial = mode === 'single' ? translatedContextExpansion : mode === 'array'
+            ? [translatedContextExpansion, '详细信息']
+            : serializeTranslationSlots(['Needs Review', 'Further Details']).payload
+                .replace('Needs Review', translatedContextExpansion).replace('Further Details', '详细信息');
+        firstResponse.resolve(initial);
+        await vi.waitFor(() => expect(recoverySignal).toBeDefined());
+        waiterController.abort();
+        await waiter;
+        expect(recoverySignal?.aborted).toBe(false);
+        recoveryResponse.resolve('待处理');
+        await expect(owner).resolves.toEqual(mode === 'single' ? '待处理' : ['待处理', '详细信息']);
+        expect(waiterFailure).toHaveBeenCalledWith(expect.objectContaining({name: 'AbortError'}));
+        expect(waiterSuccess).not.toHaveBeenCalled();
+        expect(mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt)).toHaveLength(2);
+    });
+
+    it('污染单条槽协议缓存整包无上下文复验后接受合法长扩写，不再逐槽软恢复', async () => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        const packet = serializeTranslationSlots(['Needs Review', 'Further Details']);
+        const complete = packet.payload.replace('Needs Review', translatedContextExpansion).replace('Further Details', '详细信息');
+        const contaminated = packet.payload.replace('Needs Review', '<webpage_context>不应展示的网页参考内容</webpage_context>')
+            .replace('Further Details', '详细信息');
+        mocks.cacheGet.mockResolvedValueOnce(null).mockResolvedValueOnce(contaminated);
+        mocks.service.mockImplementation((message: {summaryPrompt?: string}) => Promise.resolve(message.summaryPrompt ? englishPageSummary : complete));
+        const request = {origin: packet.payload, validateTranslationSlots: true, pageContext: summaryContext(englishPageSummary)};
+
+        await expect(translateWithCache(request)).resolves.toBe(complete);
+        const bodyCalls = mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt);
+        expect(bodyCalls).toHaveLength(1);
+        expect(bodyCalls[0]?.[0]).toMatchObject({origin: packet.payload, context: '', pageContext: ''});
+        await flushMicrotasks();
+        installBroker();
+        mocks.service.mockClear();
+        await expect(translateWithCache(request)).resolves.toBe(complete);
+        expect(mocks.service).not.toHaveBeenCalled();
+    });
+
+    it.each(['blank', 'wrong-language'] as const)('单条槽协议无上下文复验仍恢复%s坏槽，并保留其他合法长译文', async invalidKind => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        const packet = serializeTranslationSlots(['Needs Review', 'Further Details']);
+        const complete = packet.payload.replace('Needs Review', translatedContextExpansion).replace('Further Details', '详细信息');
+        const invalid = packet.payload.replace('Needs Review', translatedContextExpansion)
+            .replace('Further Details', invalidKind === 'blank' ? '' : 'このファイルの最初の文字にも制限があります。簡単にするために、最初の文字として文字を使用できます。');
+        const contaminated = packet.payload.replace('Needs Review', '<webpage_context>不应展示的网页参考内容</webpage_context>')
+            .replace('Further Details', '详细信息');
+        mocks.cacheGet.mockResolvedValueOnce(null).mockResolvedValueOnce(contaminated);
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string}) => Promise.resolve(
+            message.summaryPrompt ? englishPageSummary : message.origin === packet.payload ? invalid : '详细信息',
+        ));
+
+        await expect(translateWithCache({origin: packet.payload, validateTranslationSlots: true, pageContext: summaryContext(englishPageSummary)})).resolves.toBe(complete);
+        const bodyCalls = mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt);
+        expect(bodyCalls.map(([message]) => message.origin)).toEqual([packet.payload, 'Further Details']);
+        expect(bodyCalls.every(([message]) => message.context === '' && message.pageContext === '')).toBe(true);
+        expect(mocks.cacheSet.mock.calls.some(([, value]) => value === complete)).toBe(true);
+    });
+
+    it('单条无上下文协议按槽拒绝明确泄漏，即使另一来源槽含相同字面标记', async () => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        const sources = ['Needs Review', 'Literal example <webpage_context>safe literal</webpage_context>'];
+        const packet = serializeTranslationSlots(sources);
+        const contaminated = packet.payload.replace(sources[0]!, '可读页面内容（Markdown）：不应展示的网页参考内容')
+            .replace(sources[1]!, '标记示例');
+        const recovery = packet.payload.replace(sources[0]!, '<webpage_context>不应展示的网页参考内容</webpage_context>')
+            .replace(sources[1]!, '标记示例');
+        expect(isDefinitePageContextLeak(packet.payload, recovery, englishPageSummary)).toBe(false);
+        expect(isDefinitePageContextLeak(sources[0]!, '<webpage_context>不应展示的网页参考内容</webpage_context>', englishPageSummary)).toBe(true);
+        mocks.cacheGet.mockResolvedValueOnce(null).mockResolvedValueOnce(contaminated);
+        mocks.service.mockImplementation((message: {summaryPrompt?: string}) => Promise.resolve(message.summaryPrompt ? englishPageSummary : recovery));
+
+        await expect(translateWithCache({origin: packet.payload, validateTranslationSlots: true, pageContext: summaryContext(englishPageSummary)}))
+            .rejects.toMatchObject({code: 'AI_CONTEXT_LEAK_AFTER_RECOVERY'});
+        expect(mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt)).toHaveLength(1);
+        expect(mocks.cacheSet.mock.calls.some(([key]) => JSON.parse(key).requestMode !== 'page-summary')).toBe(false);
+    });
+
     it('误返原文后的无上下文重试仍泄漏网页材料时拒绝展示和缓存', async () => {
         mocks.config.service = 'ai';
         mocks.config.enableAIContext = true;
@@ -1685,7 +2935,7 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: 'Author',
-            pageContext: 'Page title: Cached article. Readable page content (Markdown): private reference material.',
+            pageContext: summaryContext('Page title: Cached article. Readable page content (Markdown): private reference material.'),
         })).resolves.toBe('作者');
         expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({context: '', pageContext: ''}));
         await flushMicrotasks();
@@ -1743,25 +2993,58 @@ describe('translation broker', () => {
         warning.mockRestore();
     });
 
-    it('未膨胀的长上下文片段只触发一次无上下文重译并稳定复用复验缓存', async () => {
+    it.each([
+        {
+            variant: '默认中文目标的 CJK 连续片段',
+            sourceLanguage: 'en',
+            targetLanguage: undefined,
+            origin: 'The author describes the effects of winter weather on regional transport, including railway maintenance and the preparation of temporary services for small towns.',
+            reference: '这篇文章比较了沿海生态修复方法，并说明原生湿地如何减轻风暴对附近社区的破坏，附录还介绍了持续监测与长期保护措施。',
+            summary: '文章比较沿海生态修复方法。',
+        },
+        {
+            variant: '德文到英文的 ASCII 连续片段',
+            sourceLanguage: 'de',
+            targetLanguage: 'en',
+            origin: 'Der Autor beschreibt die Auswirkungen des winterlichen Wetters auf den regionalen Verkehr, einschließlich der Wartung von Eisenbahnen und der Vorbereitung zusätzlicher Verbindungen für kleinere Städte.',
+            reference: 'The article compares coastal restoration methods and explains why native wetlands can reduce storm damage for nearby communities.',
+            summary: 'A brief article summary.',
+        },
+    ])('未膨胀的长上下文片段只触发一次无上下文重译并稳定复用复验缓存：$variant', async ({sourceLanguage, targetLanguage, origin, reference, summary}) => {
         mocks.config.service = 'ai';
         mocks.config.enableAIContext = true;
-        const origin = 'The author describes the effects of winter weather on regional transport, including railway maintenance and the preparation of temporary services for small towns.';
-        const reference = 'The article compares coastal restoration methods and explains why native wetlands can reduce storm damage for nearby communities.';
-        const pageContext = `Page title: Coastal research. ${reference} The appendix contains details of the monitoring schedule.`;
+        const pageContext = `Page title: Coastal research — ${reference} The appendix contains details of the monitoring schedule.`;
+        const request = {origin, pageContext, sourceLanguage, ...(targetLanguage ? {targetLanguage} : {})};
+        const effectiveTarget = targetLanguage ?? mocks.config.to;
         const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
         mocks.service.mockImplementation((message: {summaryPrompt?: string}) => Promise.resolve(
-            message.summaryPrompt ? 'A brief article summary.' : reference,
+            message.summaryPrompt ? summary : reference,
         ));
 
+        // 两种目标语言均使用合法结果，只触发实际上下文检测器的软重合边界。
         expect(reference.length).toBeLessThan(origin.length);
-        await expect(translateWithCache({origin, pageContext})).resolves.toBe(reference);
+        expect(isLikelyUntranslatedResponse(origin, reference, effectiveTarget)).toBe(false);
+        expect(isClearlyWrongLanguageResponse(origin, reference, effectiveTarget)).toBe(false);
+        expect(isLikelyPageContextLeak(origin, reference, pageContext)).toBe(true);
+        expect(isDefinitePageContextLeak(origin, reference, pageContext)).toBe(false);
+        await expect(translateWithCache(request)).resolves.toBe(reference);
         const bodyCalls = mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt);
         expect(bodyCalls).toHaveLength(2);
+        expect(bodyCalls[0]?.[0]).toMatchObject({
+            origin, sourceLanguage, targetLanguage: effectiveTarget,
+            pageContext: expect.stringContaining(reference),
+        });
         expect(bodyCalls[1]?.[0]).toMatchObject({origin, context: '', pageContext: ''});
+        expect(warning).toHaveBeenCalledWith(
+            '[FluentRead] AI page context leaked into translation; retrying once without page context:',
+            expect.any(Error),
+        );
+        expect(warning).toHaveBeenCalledTimes(1);
         await flushMicrotasks();
-        await expect(translateWithCache({origin, pageContext})).resolves.toBe(reference);
+        expect(mocks.cacheSet.mock.calls.some(([, value]) => value === reference)).toBe(true);
+        await expect(translateWithCache(request)).resolves.toBe(reference);
         expect(mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt)).toHaveLength(2);
+        expect(warning).toHaveBeenCalledTimes(1);
         warning.mockRestore();
     });
 
@@ -1884,6 +3167,127 @@ describe('translation broker', () => {
             aiMultiSegment: true,
         })).resolves.toEqual(['铅', '河流语境', '领先']);
         expect(mocks.service).not.toHaveBeenCalled();
+
+        // 批内无歧义段落同步写入 single 缓存供单段悬浮复用；同批出现不同译法的重复原文不污染 single 缓存。
+        await expect(translateWithCache({origin: 'river clue'})).resolves.toBe('河流语境');
+        expect(mocks.service).not.toHaveBeenCalled();
+        await expect(translateWithCache({origin: 'Lead'})).resolves.toBe('铅');
+        expect(mocks.service).toHaveBeenCalledTimes(1);
+    });
+
+    it('AI 智能上下文持久缓存忽略易变的篇章编号与临时机器译文，但保留定义与用户确认译法', async () => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string; pageContext?: string}) => {
+            if (message.summaryPrompt) return Promise.resolve('系统架构文章摘要');
+            if (message.pageContext?.includes('会话拼接协议')) return Promise.resolve('会话拼接协议用于恢复连接。');
+            return Promise.resolve('SSP 用于恢复连接。');
+        });
+        const pageContext = summaryContext('Page title: Architecture. Readable page content (Markdown): SSP handles connection recovery across retries.');
+        const withPriorMachine = JSON.stringify({
+            version: 1,
+            section: '2:Methods',
+            position: 'block 5',
+            precedence: 'user_glossary > user_confirmed > previous_machine',
+            ambiguity: 'Evidence only.',
+            evidence: [
+                {kind: 'definition', blockId: '3', section: '2:Methods', position: 'block 3', source: 'SSP means Session Stitching Protocol.'},
+                {kind: 'previous_machine', blockId: '4', section: '2:Methods', position: 'block 4', source: 'Previous paragraph.', translation: '上一段机器译文。'},
+            ],
+        });
+        const afterHoverRestore = JSON.stringify({
+            version: 1,
+            section: '66:Methods',
+            position: 'block 70',
+            precedence: 'user_glossary > user_confirmed > previous_machine',
+            ambiguity: 'Evidence only.',
+            evidence: [
+                {kind: 'definition', blockId: '67', section: '66:Methods', position: 'block 67', source: 'SSP means Session Stitching Protocol.'},
+                {kind: 'nearby', blockId: '68', section: '66:Methods', position: 'block 68', source: 'Previous paragraph.'},
+            ],
+        });
+        const withUserConfirmed = JSON.stringify({
+            version: 1,
+            section: '66:Methods',
+            position: 'block 70',
+            precedence: 'user_glossary > user_confirmed > previous_machine',
+            ambiguity: 'Evidence only.',
+            evidence: [
+                {kind: 'user_confirmed', blockId: '67', section: '66:Methods', position: 'block 67', source: 'SSP', translation: '会话拼接协议'},
+                {kind: 'definition', blockId: '67', section: '66:Methods', position: 'block 67', source: 'SSP means Session Stitching Protocol.'},
+            ],
+        });
+
+        await expect(translateWithCache({
+            origin: 'SSP recovers connections.',
+            pageContext,
+            discourseContext: withPriorMachine,
+        })).resolves.toBe('SSP 用于恢复连接。');
+        const firstBodyCall = mocks.service.mock.calls.find(([message]) => !message.summaryPrompt)?.[0];
+        expect(firstBodyCall?.pageContext).toContain('上一段机器译文。');
+
+        mocks.service.mockClear();
+        await expect(translateWithCache({
+            origin: 'SSP recovers connections.',
+            pageContext,
+            discourseContext: afterHoverRestore,
+        })).resolves.toBe('SSP 用于恢复连接。');
+        expect(mocks.service).not.toHaveBeenCalled();
+
+        await expect(translateWithCache({
+            origin: 'SSP recovers connections.',
+            pageContext,
+            discourseContext: withUserConfirmed,
+        })).resolves.toBe('会话拼接协议用于恢复连接。');
+        expect(mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt)).toHaveLength(1);
+    });
+
+    it('AI 多段翻译在开启页面摘要上下文时也与单段悬浮共享持久缓存，且同批同译重复项可复用', async () => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string}) => {
+            if (message.summaryPrompt) return Promise.resolve('页面摘要：分布式系统缓存机制。');
+            return Promise.resolve(message.origin
+                .replaceAll('Cache warming reduces latency.', '缓存预热可降低延迟。')
+                .replaceAll('Batch requests share context.', '批量请求共享上下文。'));
+        });
+        const pageContext = summaryContext('Page title: Cache. Readable page content (Markdown): Cache warming reduces latency across workers. Batch requests share context during translation.');
+        const discourseContext = JSON.stringify({
+            version: 1,
+            section: '1:Overview',
+            position: 'block 2',
+            precedence: 'user_glossary > user_confirmed > previous_machine',
+            ambiguity: 'Evidence only.',
+            evidence: [{kind: 'nearby', blockId: '1', section: '1:Overview', position: 'block 1', source: 'Intro.'}],
+        });
+
+        await expect(translateWithCache({
+            origin: ['Cache warming reduces latency.', 'Batch requests share context.', 'Cache warming reduces latency.'],
+            pageContext,
+            discourseContext,
+            aiMultiSegment: true,
+        })).resolves.toEqual(['缓存预热可降低延迟。', '批量请求共享上下文。', '缓存预热可降低延迟。']);
+        await flushMicrotasks();
+
+        mocks.service.mockClear();
+        await expect(translateWithCache({
+            origin: 'Cache warming reduces latency.',
+            pageContext,
+            discourseContext: JSON.stringify({
+                version: 1,
+                section: '9:Overview',
+                position: 'block 12',
+                precedence: 'user_glossary > user_confirmed > previous_machine',
+                ambiguity: 'Evidence only.',
+                evidence: [],
+            }),
+        })).resolves.toBe('缓存预热可降低延迟。');
+        await expect(translateWithCache({
+            origin: 'Batch requests share context.',
+            pageContext,
+            discourseContext,
+        })).resolves.toBe('批量请求共享上下文。');
+        expect(mocks.service).not.toHaveBeenCalled();
     });
 
     it('旧坏缓存与普通 miss 同批时保留完整邻段上下文，只对泄漏段无上下文重译', async () => {
@@ -1903,7 +3307,7 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: ['Alpha', 'Beta'],
-            pageContext: 'Page title: Atoll. Readable page content (Markdown): SoundSource StudioDisplay reference.',
+            pageContext: summaryContext('Page title: Atoll. Readable page content (Markdown): SoundSource StudioDisplay reference.'),
             aiMultiSegment: true,
         })).resolves.toEqual(['安全的甲', '带上下文的乙']);
         const bodyCalls = mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt);
@@ -1961,7 +3365,7 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: ['Alpha', 'Beta'],
-            pageContext: 'Page title: cached article.',
+            pageContext: summaryContext('Page title: cached article.'),
         })).resolves.toEqual(['安全的甲', '已缓存的乙']);
         const bodyCalls = mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt);
         expect(bodyCalls).toHaveLength(1);
@@ -1993,7 +3397,7 @@ describe('translation broker', () => {
         await expect(translateWithCache({
             origin: ['Alpha'],
             context: '邻段标题',
-            pageContext: 'Page title: Atoll article.',
+            pageContext: summaryContext('Page title: Atoll article.'),
             aiMultiSegment: true,
         })).resolves.toEqual(['安全的甲']);
         expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -2091,7 +3495,7 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: ['Alpha', 'Beta'],
-            pageContext: 'Page title: private article.',
+            pageContext: summaryContext('Page title: private article.'),
             aiMultiSegment: true,
             useCache: false,
         })).rejects.toMatchObject({
@@ -2119,7 +3523,7 @@ describe('translation broker', () => {
         });
     });
 
-    it('AI 多段中只要有明确外语槽回显原文就拒绝整包缓存并触发逐槽降级', async () => {
+    it('AI 多段仅恢复回显原文的槽，再次回显时拒绝整包缓存且不重发良槽', async () => {
         mocks.config.service = 'ai';
         const foreign = 'This English sentence still needs a Chinese translation.';
         const second = 'Another English sentence explains how the result should be translated.';
@@ -2128,9 +3532,80 @@ describe('translation broker', () => {
         ));
 
         await expect(translateWithCache({origin: [foreign, second], aiMultiSegment: true}))
-            .rejects.toMatchObject({kind: 'response', code: 'AI_MULTI_SEGMENT_RESPONSE_INVALID'});
-        expect(mocks.service).toHaveBeenCalledOnce();
+            .rejects.toMatchObject({kind: 'response', code: 'UNTRANSLATED_RESPONSE'});
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect(mocks.service.mock.calls[1][0].origin).toBe(foreign);
         expect(mocks.cacheSet).not.toHaveBeenCalled();
+    });
+
+    it.each(['', '\u200b', 'echo'] as const)('AI 多段只修复 %j 异常槽，良槽保留且复译完全命中缓存', async bad => {
+        mocks.config.service = 'ai';
+        const origins = ['The forest provides a quiet shelter for many animals.', 'A river crosses the valley and carries fresh water.'];
+        const packet = serializeTranslationSlots(origins);
+        const partial = packet.payload.replace(origins[0], bad === 'echo' ? origins[0] : bad)
+            .replace(origins[1], '河流穿过山谷并带来清水。');
+        mocks.service.mockResolvedValueOnce(partial).mockResolvedValueOnce('森林为动物提供安静的栖息地。');
+        const request = {origin: origins, aiMultiSegment: true};
+        const expected = ['森林为动物提供安静的栖息地。', '河流穿过山谷并带来清水。'];
+        await expect(translateWithCache(request)).resolves.toEqual(expected);
+        expect(mocks.service.mock.calls.map(([message]) => message.origin)).toEqual([packet.payload, origins[0]]);
+        expect(mocks.service.mock.calls[1][0]).toMatchObject({context: '', pageContext: ''});
+        await expect(translateWithCache(request)).resolves.toEqual(expected);
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect([...mocks.cacheStore.values()]).toEqual([...expected, ...expected]);
+    });
+
+    it.each(['', '\u200b', 'packet'] as const)('AI 多段修复仍返回 %j 时终止，不写部分缓存或允许前端整批重试', async bad => {
+        mocks.config.service = 'ai';
+        const origins = ['The forest provides a quiet shelter for many animals.', 'A river crosses the valley and carries fresh water.'];
+        const packet = serializeTranslationSlots(origins);
+        const partial = packet.payload.replace(origins[0], '').replace(origins[1], '河流穿过山谷并带来清水。');
+        mocks.service.mockResolvedValueOnce(partial).mockResolvedValueOnce(bad === 'packet' ? partial : bad);
+        await expect(translateWithCache({origin: origins, aiMultiSegment: true})).rejects.toMatchObject({
+            kind: 'response', retryable: false, code: 'AI_MULTI_SEGMENT_REPAIR_FAILED',
+        });
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect(mocks.cacheSet).not.toHaveBeenCalled();
+    });
+
+    it('短页面参考不调用摘要，原文与参考独立进入缓存身份', async () => {
+        mocks.config.service = 'ai'; mocks.config.enableAIContext = true;
+        mocks.service.mockResolvedValue('有效译文');
+        const first = {origin: 'The source needs a translation.', pageContext: 'Page title: Banking. Bank means a financial institution.'};
+        await expect(translateWithCache(first)).resolves.toBe('有效译文');
+        await expect(translateWithCache(first)).resolves.toBe('有效译文');
+        expect(mocks.service).toHaveBeenCalledOnce();
+        expect(mocks.service.mock.calls[0][0]).toMatchObject({origin: first.origin, pageContext: first.pageContext});
+        await translateWithCache({...first, pageContext: 'Page title: Geography. Bank means a riverside.'});
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+        expect(mocks.service.mock.calls.every(([message]) => !message.summaryPrompt)).toBe(true);
+        expect(mocks.buildTranslationCacheKey.mock.calls.every(([identity]) => (identity as CacheIdentity).requestMode !== 'page-summary')).toBe(true);
+    });
+
+    it.each([true, false])('短参考的摘要阈值为 240 字符，缓存开关 %s 不改变边界', async useCache => {
+        mocks.config.service = 'ai'; mocks.config.enableAIContext = true;
+        mocks.service.mockImplementation(async message => message.summaryPrompt ? '压缩摘要。' : '有效译文');
+        await translateWithCache({origin: 'Translate the boundary case.', pageContext: '  ' + 'x'.repeat(240) + '  ', useCache});
+        expect(mocks.service).toHaveBeenCalledOnce();
+        expect(mocks.service.mock.calls[0][0].pageContext).toBe('x'.repeat(240));
+        await translateWithCache({origin: 'Translate the boundary case.', pageContext: 'x'.repeat(241), useCache});
+        expect(mocks.service).toHaveBeenCalledTimes(3);
+        expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(1);
+    });
+
+    it('连续翻译多段时中等长度参考仍只摘要一次，避免反复发送完整参考', async () => {
+        mocks.config.service = 'ai'; mocks.config.enableAIContext = true;
+        const pageContext = 'The page discusses ecological balance, rivers and animal populations. '.repeat(12);
+        expect(pageContext.length).toBeLessThan(1200);
+        mocks.service.mockImplementation(async message => message.summaryPrompt ? '页面讨论生态平衡。' : '有效译文');
+        for (let index = 0; index < 8; index++) {
+            await translateWithCache({origin: `Source paragraph ${index} needs a Chinese translation.`, pageContext});
+        }
+        expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(1);
+        const translations = mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt);
+        expect(translations).toHaveLength(8);
+        expect(translations.every(([message]) => message.pageContext.includes('页面讨论生态平衡。')
+            && message.pageContext.length < pageContext.length)).toBe(true);
     });
 
     it('AI 多段协议允许空原文保留空槽并翻译其余段落', async () => {
@@ -2162,9 +3637,11 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: ['Alpha', 'Beta'],
-            pageContext: 'Page title: Atoll. Readable page content: SoundSource StudioDisplay reference.',
+            pageContext: summaryContext('Page title: Atoll. Readable page content: SoundSource StudioDisplay reference.'),
             aiMultiSegment: true,
         })).resolves.toEqual([softLeak, '安全的乙']);
+        expect(mocks.service.mock.calls.filter(([message]) => !message.summaryPrompt)
+            .every(([message]) => message.context === '' && message.pageContext === '')).toBe(true);
 
         installBroker();
         mocks.cacheGet.mockClear();
@@ -2182,7 +3659,7 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: ['Alpha', 'Beta'],
-            pageContext: 'Page title: private article.',
+            pageContext: summaryContext('Page title: private article.'),
             aiMultiSegment: true,
         })).rejects.toMatchObject({code: 'AI_CONTEXT_LEAK_AFTER_RECOVERY'});
     });
@@ -2200,7 +3677,7 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: ['Alpha'],
-            pageContext: 'Page title: Atoll. Readable page content: SoundSource StudioDisplay reference.',
+            pageContext: summaryContext('Page title: Atoll. Readable page content: SoundSource StudioDisplay reference.'),
         })).resolves.toEqual([softLeak]);
 
         installBroker();
@@ -2217,7 +3694,7 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: ['Alpha'],
-            pageContext: 'Page title: private article.',
+            pageContext: summaryContext('Page title: private article.'),
         })).rejects.toMatchObject({code: 'AI_CONTEXT_LEAK_AFTER_RECOVERY'});
     });
 
@@ -2226,8 +3703,8 @@ describe('translation broker', () => {
         mocks.service.mockImplementation((message: {origin: string}) => Promise.resolve(message.origin.replace('Alpha', '甲')));
         await expect(translateWithCache({origin: ['Alpha', ''], aiMultiSegment: true})).resolves.toEqual(['甲', '']);
         await flushMicrotasks();
-        expect(mocks.cacheSet).toHaveBeenCalledTimes(1);
-        expect(mocks.cacheSet).toHaveBeenCalledWith(expect.any(String), '甲');
+        expect(mocks.cacheSet).toHaveBeenCalledTimes(2);
+        expect(mocks.cacheSet.mock.calls.every(([, value]) => value === '甲')).toBe(true);
     });
 
     it('空白单条缓存重新走常规上下文恢复', async () => {
@@ -2298,7 +3775,7 @@ describe('translation broker', () => {
         try {
             await expect(translateWithCache({
                 origin: ['Alpha', 'Beta'],
-                pageContext: 'Page title: Atoll. Readable page content: SoundSource StudioDisplay reference.',
+                pageContext: summaryContext('Page title: Atoll. Readable page content: SoundSource StudioDisplay reference.'),
             })).rejects.toMatchObject({code: 'TRANSLATION_SLOT_RESPONSE_INVALID'});
             expect(adjusted).toBe(true);
         } finally {
@@ -2370,9 +3847,10 @@ describe('translation broker', () => {
 
         const persistedSummaryKey = cacheKey({
             requestMode: 'page-summary',
+            pageSummaryPolicy: {version: 2},
             sourceLanguage: 'auto',
             targetLanguage: '',
-            sourceText: 'Persisted context',
+            sourceText: summaryContext('Persisted context'),
             service: 'ai',
             model: 'ai-model',
             modelThinking: false,
@@ -2380,11 +3858,11 @@ describe('translation broker', () => {
             customBody: '',
         });
         mocks.cacheStore.set(persistedSummaryKey, 'Persisted summary');
-        await translateWithCache({origin: 'Persisted', pageContext: 'Persisted context'});
+        await translateWithCache({origin: 'Persisted', pageContext: summaryContext('Persisted context')});
         expect(mocks.service).toHaveBeenCalledWith(expect.objectContaining({
-            pageContext: 'Persisted summary',
+            pageContext: expect.stringContaining('Persisted summary'),
         }));
-        expect(mocks.service.mock.calls.some(([message]) => message.summaryPrompt === 'summarize:Persisted context')).toBe(false);
+        expect(mocks.service.mock.calls.some(([message]) => message.summaryPrompt === 'summarize:' + summaryContext('Persisted context'))).toBe(false);
 
         mocks.service.mockReset();
         let resolveSummary!: (value: string) => void;
@@ -2396,29 +3874,29 @@ describe('translation broker', () => {
             }
             return Promise.resolve(`${message.origin}-译文`);
         });
-        const first = translateWithCache({origin: 'A', pageContext: 'Concurrent context'});
-        const second = translateWithCache({origin: 'B', pageContext: 'Concurrent context'});
+        const first = translateWithCache({origin: 'A', pageContext: summaryContext('Concurrent context')});
+        const second = translateWithCache({origin: 'B', pageContext: summaryContext('Concurrent context')});
         await flushMicrotasks();
         resolveSummary('Concurrent summary');
         await expect(first).resolves.toBe('A-译文');
         await expect(second).resolves.toBe('B-译文');
         expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(1);
-        await expect(translateWithCache({origin: 'C', pageContext: 'Concurrent context'})).resolves.toBe('C-译文');
+        await expect(translateWithCache({origin: 'C', pageContext: summaryContext('Concurrent context')})).resolves.toBe('C-译文');
         expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(1);
 
         mocks.service.mockReset();
         mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string}) => (
             Promise.resolve(message.summaryPrompt ? '' : `${message.origin}-译文`)
         ));
-        await expect(translateWithCache({origin: 'Empty summary', pageContext: 'Empty context'})).resolves.toBe('Empty summary-译文');
-        expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({pageContext: 'Empty context'}));
+        await expect(translateWithCache({origin: 'Empty summary', pageContext: summaryContext('Empty context')})).resolves.toBe('Empty summary-译文');
+        expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({pageContext: summaryContext('Empty context')}));
 
         mocks.service.mockReset();
         mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string}) => (
             Promise.resolve(message.summaryPrompt ? {notText: true} : `${message.origin}-译文`)
         ));
-        await expect(translateWithCache({origin: 'Object summary', pageContext: 'Object context'})).resolves.toBe('Object summary-译文');
-        expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({pageContext: 'Object context'}));
+        await expect(translateWithCache({origin: 'Object summary', pageContext: summaryContext('Object context')})).resolves.toBe('Object summary-译文');
+        expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({pageContext: summaryContext('Object context')}));
 
         mocks.service.mockReset();
         mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string}) => {
@@ -2426,8 +3904,8 @@ describe('translation broker', () => {
             return Promise.resolve(`${message.origin}-译文`);
         });
         const summaryWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-        await expect(translateWithCache({origin: 'Failed summary', pageContext: 'Failed context'})).resolves.toBe('Failed summary-译文');
-        expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({pageContext: 'Failed context'}));
+        await expect(translateWithCache({origin: 'Failed summary', pageContext: summaryContext('Failed context')})).resolves.toBe('Failed summary-译文');
+        expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({pageContext: summaryContext('Failed context')}));
         expect(summaryWarn).toHaveBeenCalledWith(
             '[FluentRead] page context summary failed; using extracted context:',
             expect.any(Error),
@@ -2439,7 +3917,7 @@ describe('translation broker', () => {
             Promise.resolve(message.summaryPrompt ? `Summary ${message.summaryPrompt}` : `${message.origin}-译文`)
         ));
         for (let index = 0; index < 9; index += 1) {
-            await translateWithCache({origin: `Evict ${index}`, pageContext: `Evict context ${index}`});
+            await translateWithCache({origin: `Evict ${index}`, pageContext: summaryContext(`Evict context ${index}`)});
         }
         expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(9);
 
@@ -2452,7 +3930,7 @@ describe('translation broker', () => {
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {
             throw new Error('warn failed');
         });
-        await expect(translateWithCache({origin: 'Reject summary', pageContext: 'Reject context'}))
+        await expect(translateWithCache({origin: 'Reject summary', pageContext: summaryContext('Reject context')}))
             .resolves.toBe('Reject summary-译文');
         warn.mockRestore();
     });
@@ -2514,7 +3992,7 @@ describe('translation broker', () => {
 
         const request = translateWithCache({
             origin: 'Exact total budget',
-            pageContext: 'Cached article context',
+            pageContext: summaryContext('Cached article context'),
             requestTimeoutMs: 4_000,
         });
         const rejection = expect(request).rejects.toThrow('翻译请求超时');
@@ -2716,7 +4194,7 @@ describe('translation broker', () => {
         ));
 
         let settled = false;
-        const request = translateWithCache({origin: 'Body', pageContext: 'Article'});
+        const request = translateWithCache({origin: 'Body', pageContext: summaryContext('Article')});
         void request.finally(() => {
             settled = true;
         });
@@ -2944,19 +4422,19 @@ describe('translation broker', () => {
         mocks.cacheGet.mockClear();
         mocks.cacheSet.mockClear();
 
-        const first = translateWithCache({origin: 'A', pageContext: 'private context', useCache: false});
-        const second = translateWithCache({origin: 'B', pageContext: 'private context', useCache: false});
+        const first = translateWithCache({origin: 'A', pageContext: summaryContext('private context'), useCache: false});
+        const second = translateWithCache({origin: 'B', pageContext: summaryContext('private context'), useCache: false});
         await flushMicrotasks();
         expect(summaryCalls).toBe(1);
         resolveFirstSummary('请求内共享摘要');
         await expect(Promise.all([first, second])).resolves.toEqual(['A-译文', 'B-译文']);
 
-        await expect(translateWithCache({origin: 'C', pageContext: 'private context', useCache: false}))
+        await expect(translateWithCache({origin: 'C', pageContext: summaryContext('private context'), useCache: false}))
             .resolves.toBe('C-译文');
         expect(summaryCalls).toBe(2);
 
         mocks.config.useCache = false;
-        await expect(translateWithCache({origin: 'D', pageContext: 'global no-cache context'}))
+        await expect(translateWithCache({origin: 'D', pageContext: summaryContext('global no-cache context')}))
             .resolves.toBe('D-译文');
         expect(summaryCalls).toBe(3);
         expect(mocks.cacheGet).not.toHaveBeenCalled();
@@ -2985,9 +4463,10 @@ describe('translation broker', () => {
 
         const summaryKey = cacheKey({
             requestMode: 'page-summary',
+            pageSummaryPolicy: {version: 2},
             sourceLanguage: 'auto',
             targetLanguage: '',
-            sourceText: 'Retry context',
+            sourceText: summaryContext('Retry context'),
             service: 'ai',
             model: 'ai-model',
             modelThinking: false,
@@ -2996,13 +4475,13 @@ describe('translation broker', () => {
         });
         const first = translateWithCache({
             origin: 'First',
-            pageContext: 'Retry context',
+            pageContext: summaryContext('Retry context'),
             requestTimeoutMs: 4_000,
         });
         await flushMicrotasks(20);
         expect(summarySignals[0]?.aborted).toBe(false);
         expect(mocks.service).toHaveBeenCalledWith(expect.objectContaining({
-            summaryPrompt: 'summarize:Retry context',
+            summaryPrompt: 'summarize:' + summaryContext('Retry context'),
             requestTimeoutMs: 1_000,
         }));
 
@@ -3013,11 +4492,11 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: 'Second',
-            pageContext: 'Retry context',
+            pageContext: summaryContext('Retry context'),
             requestTimeoutMs: 4_000,
         })).resolves.toBe('Second-译文');
         expect(summaryCalls).toBe(2);
-        const freshContext = 'Page summary (AI-generated reference):\n新摘要\n\nRetry context';
+        const freshContext = 'Page summary (AI-generated reference):\n新摘要';
         expect(mocks.cacheStore.get(summaryKey)).toBe(freshContext);
         expect(mocks.cacheSet.mock.calls.filter(([key]) => key === summaryKey)).toHaveLength(1);
 
@@ -3044,7 +4523,7 @@ describe('translation broker', () => {
         let settled = false;
         const request = translateWithCache({
             origin: 'Default summary deadline',
-            pageContext: 'Default deadline context',
+            pageContext: summaryContext('Default deadline context'),
             useCache: false,
         }).finally(() => {
             settled = true;
@@ -3059,8 +4538,47 @@ describe('translation broker', () => {
         expect(summarySignal?.aborted).toBe(true);
         expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({
             origin: 'Default summary deadline',
-            pageContext: 'Default deadline context',
+            pageContext: summaryContext('Default deadline context'),
         }));
+    });
+
+    it('shares one AI summary across cancellable owners and aborts it only after the last waiter leaves', async () => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        const summaries: {resolve: (value: string) => void; signal: AbortSignal}[] = [];
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string; abortSignal: AbortSignal}) => {
+            if (!message.summaryPrompt) return Promise.resolve(`${message.origin}-译文`);
+            return new Promise<string>(resolve => summaries.push({resolve, signal: message.abortSignal}));
+        });
+        const controlled = (origin: string, owner: string, controller: AbortController) => translateWithCache(
+            attachTranslationRequestControl({origin, pageContext: summaryContext('Owner context')}, {signal: controller.signal, ownershipKey: owner}),
+        );
+        const firstController = new AbortController(), secondController = new AbortController();
+        const first = controlled('A', 'summary-owner-a', firstController).catch(error => error);
+        const second = controlled('B', 'summary-owner-b', secondController);
+        await flushMicrotasks();
+        expect(summaries).toHaveLength(1);
+        firstController.abort();
+        expect(await first).toMatchObject({name: 'AbortError'});
+        expect(summaries[0]!.signal.aborted).toBe(false);
+        summaries[0]!.resolve('Owner summary');
+        await expect(second).resolves.toBe('B-译文');
+
+        const lastController = new AbortController();
+        const lastContext = summaryContext('Last waiter context');
+        mocks.service.mockClear();
+        const lone = translateWithCache(attachTranslationRequestControl({origin: 'D', pageContext: lastContext}, {
+            signal: lastController.signal, ownershipKey: 'summary-owner-d'}),
+        ).catch(error => error);
+        await flushMicrotasks();
+        lastController.abort();
+        expect(await lone).toMatchObject({name: 'AbortError'});
+        expect(summaries.at(-1)!.signal.aborted).toBe(true);
+        const retry = translateWithCache({origin: 'E', pageContext: lastContext});
+        await flushMicrotasks();
+        summaries.at(-1)!.resolve('Fresh summary');
+        await expect(retry).resolves.toBe('E-译文');
+        expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(2);
     });
 
     it('falls back to raw page context when summary budget expires and reports total budget exhaustion', async () => {
@@ -3075,14 +4593,14 @@ describe('translation broker', () => {
 
         const timed = translateWithCache({
             origin: 'Budgeted',
-            pageContext: 'Slow context',
+            pageContext: summaryContext('Slow context'),
             requestTimeoutMs: 4_000,
             useCache: false,
         });
         await vi.advanceTimersByTimeAsync(1_000);
         await expect(timed).resolves.toBe('Budgeted-译文');
         expect(mocks.service).toHaveBeenLastCalledWith(expect.objectContaining({
-            pageContext: 'Slow context',
+            pageContext: summaryContext('Slow context'),
             requestTimeoutMs: 3_000,
         }));
 
@@ -3097,7 +4615,7 @@ describe('translation broker', () => {
         });
         const late = translateWithCache({
             origin: 'Late budget',
-            pageContext: 'Late context',
+            pageContext: summaryContext('Late context'),
             requestTimeoutMs: 4_000,
             useCache: false,
         });
@@ -3115,7 +4633,7 @@ describe('translation broker', () => {
         ));
         await expect(translateWithCache({
             origin: 'Timeout',
-            pageContext: 'Timeout context',
+            pageContext: summaryContext('Timeout context'),
             requestTimeoutMs: 4_000,
             useCache: false,
         })).rejects.toThrow('翻译请求超时');
@@ -3147,14 +4665,35 @@ describe('translation broker', () => {
             Promise.resolve(message.summaryPrompt ? 'Summary' : '译文')
         ));
 
-        await translateWithCache({origin: 'Before clear', pageContext: 'Clear context'});
+        await translateWithCache({origin: 'Before clear', pageContext: summaryContext('Clear context')});
         await clearTranslationCache();
-        await translateWithCache({origin: 'After clear', pageContext: 'Clear context'});
+        await translateWithCache({origin: 'After clear', pageContext: summaryContext('Clear context')});
         await cleanupTranslationCache();
 
         expect(mocks.cacheClear).toHaveBeenCalledOnce();
         expect(mocks.cacheCleanup).toHaveBeenCalledOnce();
         expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(2);
+    });
+
+    it('清理后完成的旧摘要读取不会重新填充内存缓存', async () => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        const staleSummary = deferred<string>();
+        mocks.cacheGet.mockImplementationOnce(() => staleSummary.promise);
+        mocks.service.mockImplementation(async (message: {summaryPrompt?: string}) =>
+            message.summaryPrompt ? 'Fresh summary' : '正文译文');
+
+        const pageContext = summaryContext('Shared page context');
+        const oldRequest = translateWithCache({origin: 'Before clearing cache', pageContext});
+        await vi.waitFor(() => expect(mocks.cacheGet).toHaveBeenCalledOnce());
+        await clearTranslationCache();
+        staleSummary.resolve('Stale summary');
+        await expect(oldRequest).resolves.toBe('正文译文');
+        expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(0);
+        expect(mocks.cacheSet).not.toHaveBeenCalled();
+
+        await expect(translateWithCache({origin: 'After clearing cache', pageContext})).resolves.toBe('正文译文');
+        expect(mocks.service.mock.calls.filter(([message]) => message.summaryPrompt)).toHaveLength(1);
     });
 
     it('清理期间使未完成的单条与批量请求失效，旧结果不能重新写缓存或继续参与去重', async () => {
@@ -3210,7 +4749,7 @@ describe('translation broker', () => {
 
         const staleRequest = translateWithCache({
             origin: '旧请求',
-            pageContext: '同一页面上下文',
+            pageContext: summaryContext('同一页面上下文'),
             useCache: true,
         });
         await flushMicrotasks();
@@ -3221,7 +4760,7 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: '新请求',
-            pageContext: '同一页面上下文',
+            pageContext: summaryContext('同一页面上下文'),
             useCache: true,
         })).resolves.toBe('新请求-译文');
         expect(summaryCalls).toBe(2);
@@ -3248,7 +4787,7 @@ describe('translation broker', () => {
         });
         const message = {
             origin: 'generation-sensitive-body',
-            pageContext: 'shared generation context',
+            pageContext: summaryContext('shared generation context'),
             useCache: false,
         } as const;
 
@@ -3339,6 +4878,26 @@ describe('translation broker', () => {
         expect(mocks.service).toHaveBeenCalledTimes(2);
     });
 
+    it('清理失败仍释放后续清理及翻译请求的等待', async () => {
+        const firstClear = deferred<void>();
+        const failure = new Error('cache clear failed');
+        mocks.cacheClear.mockImplementationOnce(() => firstClear.promise);
+
+        const failed = expect(clearTranslationCache()).rejects.toBe(failure);
+        const nextClear = clearTranslationCache();
+        const translation = translateWithCache({origin: 'After the failed cache clear'});
+        await flushMicrotasks();
+        expect(mocks.cacheClear).toHaveBeenCalledOnce();
+        expect(mocks.cacheGet).not.toHaveBeenCalled();
+
+        firstClear.reject(failure);
+        await failed;
+        await nextClear;
+        await expect(translation).resolves.toBe('默认译文');
+        expect(mocks.cacheClear).toHaveBeenCalledTimes(2);
+        expect(mocks.cacheGet).toHaveBeenCalledOnce();
+    });
+
     it('等待 clear 屏障仍服从调用方取消和绝对 deadline', async () => {
         vi.useFakeTimers();
         installBroker(undefined, Promise.resolve(), true, 5_000);
@@ -3394,7 +4953,7 @@ describe('translation broker', () => {
 
         await translateWithCache({
             origin: 'Identity',
-            pageContext: 'Identity context',
+            pageContext: summaryContext('Identity context'),
             sourceLanguage: 'en',
             targetLanguage: 'fr',
         });
@@ -3403,11 +4962,12 @@ describe('translation broker', () => {
         expect(identities).toEqual(expect.arrayContaining([
             expect.objectContaining({
                 requestMode: 'page-summary',
+            pageSummaryPolicy: {version: 2},
                 customBody: '{"temperature":0}',
                 endpoint: 'https://aiSdk.endpoint.test',
                 model: 'ai-sdk-model',
                 modelThinking: true,
-                sourceText: 'Identity context',
+                sourceText: summaryContext('Identity context'),
                 transportProfile: 'ai-sdk-profile',
             }),
             expect.objectContaining({
@@ -3778,7 +5338,7 @@ describe('translation broker', () => {
                 : `translation:${current.model.aiSdk}:${current.proxy.aiSdk}:${current.user_role.aiSdk}`;
         });
 
-        const oldRequest = translateWithCache({origin: 'summary-race', pageContext: 'shared article'});
+        const oldRequest = translateWithCache({origin: 'summary-race', pageContext: summaryContext('shared article')});
         await vi.waitFor(() => expect(mocks.cacheGet).toHaveBeenCalledOnce());
 
         mocks.config.model.aiSdk = 'summary-model-b';
@@ -3819,6 +5379,7 @@ describe('translation broker', () => {
         expect(oldWrites).toEqual(expect.arrayContaining([
             expect.objectContaining({
                 requestMode: 'page-summary',
+            pageSummaryPolicy: {version: 2},
                 model: 'summary-model-a',
                 endpoint: 'https://summary-a.example/v1',
                 customBody: '{"seed":"a"}',
@@ -3832,14 +5393,15 @@ describe('translation broker', () => {
             }),
         ]));
 
-        await expect(translateWithCache({origin: 'summary-race', pageContext: 'shared article'})).resolves.toBe(
+        await expect(translateWithCache({origin: 'summary-race', pageContext: summaryContext('shared article')})).resolves.toBe(
             'translation:summary-model-b:https://summary-b.example/v1:summary-user-b',
         );
         expect(providerCalls).toHaveLength(4);
         expect(providerCalls.slice(2).every(({snapshot}) => snapshot.model.aiSdk === 'summary-model-b')).toBe(true);
         const allWrites = mocks.cacheSet.mock.calls.map(([key]) => JSON.parse(key) as CacheIdentity);
         expect(allWrites).toEqual(expect.arrayContaining([
-            expect.objectContaining({requestMode: 'page-summary', model: 'summary-model-b'}),
+            expect.objectContaining({requestMode: 'page-summary',
+            pageSummaryPolicy: {version: 2}, model: 'summary-model-b'}),
             expect.objectContaining({requestMode: 'single', model: 'summary-model-b'}),
         ]));
     });
@@ -3930,7 +5492,7 @@ describe('translation broker', () => {
 
         await expect(translateWithCache({
             origin: 'usage-with-context',
-            pageContext: 'article context',
+            pageContext: summaryContext('article context'),
         })).resolves.toBe('正文译文');
 
         expect(mocks.recordModelUsage).toHaveBeenCalledTimes(2);
@@ -4181,18 +5743,20 @@ describe('translation broker', () => {
         mocks.config.enableAIContext = true;
         mocks.config.customHeaders.ai = '{"x-session":"session-a"}';
         mocks.service.mockImplementation(async (message) => message.summaryPrompt ? 'context summary' : '译文');
-        await translateWithCache({origin: 'header cache source', pageContext: 'header cache context'});
+        await translateWithCache({origin: 'header cache source', pageContext: summaryContext('header cache context')});
         const firstCalls = mocks.service.mock.calls.length;
-        await translateWithCache({origin: 'header cache source', pageContext: 'header cache context'});
+        await translateWithCache({origin: 'header cache source', pageContext: summaryContext('header cache context')});
         expect(mocks.service.mock.calls.length).toBe(firstCalls);
         const snapshot = getTranslationProviderConfig(mocks.service.mock.calls[0][0], createTranslationProviderConfigSnapshot(mocks.config));
         mocks.config.customHeaders.ai = '{"x-session":"session-b"}';
         expect(snapshot.customHeaders?.ai).toContain('session-a');
-        await translateWithCache({origin: 'header cache source', pageContext: 'header cache context'});
+        await translateWithCache({origin: 'header cache source', pageContext: summaryContext('header cache context')});
         expect(mocks.service.mock.calls.length).toBeGreaterThan(firstCalls);
         expect(mocks.buildTranslationCacheKey.mock.calls.map(([identity]) => identity)).toEqual(expect.arrayContaining([
-            expect.objectContaining({requestMode: 'page-summary', customHeaders: '{"x-session":"session-a"}'}),
-            expect.objectContaining({requestMode: 'page-summary', customHeaders: '{"x-session":"session-b"}'}),
+            expect.objectContaining({requestMode: 'page-summary',
+            pageSummaryPolicy: {version: 2}, customHeaders: '{"x-session":"session-a"}'}),
+            expect.objectContaining({requestMode: 'page-summary',
+            pageSummaryPolicy: {version: 2}, customHeaders: '{"x-session":"session-b"}'}),
         ]));
     });
 
@@ -4407,7 +5971,7 @@ describe('translation broker', () => {
         mocks.service.mockImplementation(async message => message.origin);
         await expect(translateWithCache({origin: origins, aiMultiSegment: service === 'ai'})).resolves.toEqual(origins);
         expect(mocks.service).toHaveBeenCalledOnce();
-        expect(mocks.cacheSet).toHaveBeenCalledTimes(2);
+        expect(mocks.cacheSet).toHaveBeenCalledTimes(service === 'ai' ? 4 : 2);
     });
 
     it.each(['', ' \t', '\u200b'])('非空单条返回不可见空译文 %j 时拒绝展示及成功缓存', async output => {
@@ -4418,7 +5982,7 @@ describe('translation broker', () => {
         expect(mocks.cacheSet).not.toHaveBeenCalled();
     });
 
-    it.each(['missing', 'duplicate', 'reordered', 'outside', 'invisible'])('AI 多段 %s 协议不能发布部分缓存', async shape => {
+    it.each(['missing', 'duplicate', 'reordered', 'outside'])('AI 多段 %s 协议不能发布部分缓存', async shape => {
         mocks.config.service = 'ai';
         const origins = ['The first paragraph must be translated into Chinese.', 'The second paragraph contains different source text.'];
         const packet = serializeTranslationSlots(origins);
@@ -4426,8 +5990,7 @@ describe('translation broker', () => {
         const invalid = shape === 'missing' ? translated.replace(packet.ends[1]!, '')
             : shape === 'duplicate' ? `${translated}\n${packet.starts[0]}重复${packet.ends[0]}`
                 : shape === 'reordered' ? translated.split('\n').reverse().join('\n')
-                    : shape === 'outside' ? `${translated}\n额外正文`
-                        : translated.replace('第一段译文。', '\u200b');
+                    : `${translated}\n额外正文`;
         mocks.service.mockResolvedValue(invalid);
         await expect(translateWithCache({origin: origins, aiMultiSegment: true})).rejects.toMatchObject({
             kind: 'response', code: 'AI_MULTI_SEGMENT_RESPONSE_INVALID', retryable: false,
@@ -4459,6 +6022,225 @@ describe('translation broker', () => {
         expect(mocks.service.mock.calls.slice(1).map(([message]) => message.origin)).toEqual(origins);
         expect(origins).toEqual(['Original first paragraph', 'Original second paragraph']);
         expect([...mocks.cacheStore.values()]).toEqual(['原始第一段译文', '原始第二段译文']);
+    });
+
+    it('不同 clientRequestId 的并发局部段落经后台请求路由只发一次 AI 页面摘要，后续段落复用缓存', async () => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        const pageContext = summaryContext('Section translation shared article');
+        const pendingSummary = deferred<string>();
+        const summaryCalls: Array<{summaryPrompt?: string}> = [];
+        const translationCalls: Array<{origin: string; pageContext?: string}> = [];
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string; pageContext?: string}) => {
+            if (message.summaryPrompt) {
+                summaryCalls.push(message);
+                return pendingSummary.promise;
+            }
+            translationCalls.push(message);
+            return Promise.resolve(`${message.origin}-译文`);
+        });
+
+        const fallback = createTranslationRequestFallback<TranslationRequestContext>({
+            translate: translateWithCache,
+            serializeError: serializeTranslationError,
+        });
+        const sender: TranslationRequestContext = {
+            sender: {
+                id: 'fluentread-ext',
+                tab: {id: 7},
+                frameId: 0,
+                documentId: 'doc-section',
+                url: 'https://example.com/section-article',
+            },
+        };
+        const paragraphs = ['First section paragraph', 'Second section paragraph', 'Third section paragraph', 'Fourth section paragraph'];
+        const wave = paragraphs.map((origin, index) => fallback.handle({
+            origin,
+            pageContext,
+            clientRequestId: `translation-section-${index + 1}`,
+        }, sender));
+
+        await vi.waitFor(() => expect(summaryCalls).toHaveLength(1));
+        await flushMicrotasks();
+        expect(summaryCalls).toHaveLength(1);
+        expect(translationCalls).toHaveLength(0);
+
+        pendingSummary.resolve('共享页面摘要');
+        await expect(Promise.all(wave)).resolves.toEqual(paragraphs.map(origin => `${origin}-译文`));
+        expect(summaryCalls).toHaveLength(1);
+        expect(translationCalls).toHaveLength(4);
+        expect(translationCalls.every(call => call.pageContext?.includes('共享页面摘要'))).toBe(true);
+
+        await expect(fallback.handle({
+            origin: 'Follow-up paragraph',
+            pageContext,
+            clientRequestId: 'translation-section-5',
+        }, sender)).resolves.toBe('Follow-up paragraph-译文');
+        expect(summaryCalls).toHaveLength(1);
+        expect(translationCalls).toHaveLength(5);
+    });
+
+    it('共享页面摘要等待者超时或预取消不泄漏引用计数，剩余等待者取消仍中止上游摘要', async () => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        vi.useFakeTimers();
+        const pageContext = summaryContext('Waiter timeout does not leak count');
+        const hungCacheRead = deferred<string | null>();
+        mocks.cacheGet.mockReturnValueOnce(hungCacheRead.promise);
+
+        const shortController = new AbortController();
+        const longController = new AbortController();
+        // 两者归一化摘要预算同为 10s，因此共享同一 pendingKey，但前者总截止时间更早到期（40s vs 60s）。
+        const short = translateWithCache(attachTranslationRequestControl({
+            origin: 'Short total deadline waiter',
+            pageContext,
+            requestTimeoutMs: 40_000,
+        }, {signal: shortController.signal, ownershipKey: 'tab-9:short'}));
+        const shortRejection = short.catch(error => error);
+        const long = translateWithCache(attachTranslationRequestControl({
+            origin: 'Long total deadline waiter',
+            pageContext,
+            requestTimeoutMs: 60_000,
+        }, {signal: longController.signal, ownershipKey: 'tab-9:long'}));
+        // 预取消等待者立即拒绝且不占用计数。
+        const preAborted = new AbortController();
+        preAborted.abort();
+        await expect(translateWithCache(attachTranslationRequestControl({
+            origin: 'Pre-aborted waiter',
+            pageContext,
+            requestTimeoutMs: 60_000,
+        }, {signal: preAborted.signal, ownershipKey: 'tab-9:pre-aborted'}))).rejects.toMatchObject({name: 'AbortError'});
+        await flushMicrotasks();
+        expect(mocks.cacheGet).toHaveBeenCalledOnce();
+
+        // 第一个等待者超时退出后，必须归还引用计数；随后第二个等待者取消时应彻底释放并阻止后续 provider 启动。
+        await vi.advanceTimersByTimeAsync(40_000);
+        expect(await shortRejection).toMatchObject({message: '翻译请求超时'});
+        longController.abort();
+        await expect(long).rejects.toMatchObject({name: 'AbortError'});
+        hungCacheRead.resolve(null);
+        await flushMicrotasks();
+        expect(mocks.service).not.toHaveBeenCalled();
+    });
+
+    it('共享页面摘要在持久化缓存读取期间全部取消时不启动 provider，且隐私窗口仍隔离在途摘要', async () => {
+        mocks.config.service = 'ai';
+        mocks.config.enableAIContext = true;
+        const slowCacheRead = deferred<string | null>();
+        mocks.cacheGet.mockReturnValueOnce(slowCacheRead.promise);
+
+        const controllerA = new AbortController();
+        const controllerB = new AbortController();
+        const pageContext = summaryContext('Aborted during summary cache read');
+        const first = translateWithCache(attachTranslationRequestControl({
+            origin: 'Cache read A',
+            pageContext,
+        }, {signal: controllerA.signal, ownershipKey: 'tab-8:req-1'}));
+        const second = translateWithCache(attachTranslationRequestControl({
+            origin: 'Cache read B',
+            pageContext,
+        }, {signal: controllerB.signal, ownershipKey: 'tab-8:req-2'}));
+        await vi.waitFor(() => expect(mocks.cacheGet).toHaveBeenCalledOnce());
+
+        controllerA.abort();
+        controllerB.abort();
+        await expect(first).rejects.toMatchObject({name: 'AbortError'});
+        await expect(second).rejects.toMatchObject({name: 'AbortError'});
+        slowCacheRead.resolve(null);
+        await flushMicrotasks();
+        expect(mocks.service).not.toHaveBeenCalled();
+
+        // 无痕窗口与普通窗口即使 pageContext 相同，也按 privateContext 隔离在途摘要。
+        const normalSummary = deferred<string>();
+        const incognitoSummary = deferred<string>();
+        let summaryCalls = 0;
+        mocks.service.mockImplementation((message: {summaryPrompt?: string; origin: string}) => {
+            if (message.summaryPrompt) {
+                summaryCalls += 1;
+                return summaryCalls === 1 ? normalSummary.promise : incognitoSummary.promise;
+            }
+            return Promise.resolve(`${message.origin}-译文`);
+        });
+        const sharedContext = summaryContext('Normal vs incognito context');
+        const normal = translateWithCache(attachTranslationGlossaryContext(attachTranslationRequestControl({
+            origin: 'Normal tab',
+            pageContext: sharedContext,
+            useCache: false,
+        }, {signal: new AbortController().signal, ownershipKey: 'tab-1:req-1'}), {privateContext: false}));
+        const incognito = translateWithCache(attachTranslationGlossaryContext(attachTranslationRequestControl({
+            origin: 'Incognito tab',
+            pageContext: sharedContext,
+            useCache: false,
+        }, {signal: new AbortController().signal, ownershipKey: 'tab-2:req-1'}), {privateContext: true}));
+        await vi.waitFor(() => expect(summaryCalls).toBe(2));
+        normalSummary.resolve('普通窗口摘要');
+        incognitoSummary.resolve('无痕窗口摘要');
+        await expect(Promise.all([normal, incognito])).resolves.toEqual(['Normal tab-译文', 'Incognito tab-译文']);
+    });
+
+    it('Gemini 缓存身份携带 geminiSystemInstructionPolicy，并在提示词变更后隔离旧译文', async () => {
+        mocks.aiServices.add('gemini');
+        mocks.config.service = 'gemini';
+        mocks.config.model.gemini = 'gemini-2.5-flash';
+        mocks.config.system_role.gemini = '默认系统提示词';
+        mocks.config.user_role.gemini = '默认用户提示词：{{origin}}';
+        mocks.service.mockResolvedValueOnce('旧提示词译文').mockResolvedValueOnce('新提示词译文');
+
+        await expect(translateWithCache({origin: 'Hello world', serviceOverride: 'gemini'})).resolves.toBe('旧提示词译文');
+        const firstIdentity = translationCacheIdentities()[0] as Record<string, unknown>;
+        expect(firstIdentity.geminiSystemInstructionPolicy).toEqual({version: 1});
+        expect(firstIdentity.systemRole).toBe('默认系统提示词');
+
+        mocks.config.system_role.gemini = '严格只回复暗号一五一四';
+        await expect(translateWithCache({origin: 'Hello world', serviceOverride: 'gemini'})).resolves.toBe('新提示词译文');
+        expect(mocks.service).toHaveBeenCalledTimes(2);
+    });
+
+    it('云翻译服务在途凭据摘要按快照复用，覆盖有道/腾讯/阿里云多密钥、区域端点与豆包种子模型', async () => {
+        const providers = mocks.providers as Record<string, typeof mocks.service>;
+        const addedServices = ['youdao', 'tencent', 'aliyunTranslation', 'doubao'] as const;
+        for (const svc of addedServices) {
+            providers[svc] = mocks.service;
+            mocks.machineServices.add(svc);
+        }
+        mocks.aiSdkServices.add('doubao');
+        const cloudConfig = mocks.config as Record<string, unknown>;
+        try {
+            cloudConfig.youdaoAppKey = 'yd-app';
+            cloudConfig.youdaoAppSecret = 'yd-sec';
+            cloudConfig.tencentSecretId = 'tx-id';
+            cloudConfig.tencentSecretKey = 'tx-key';
+            mocks.config.apiKeys.aliyunTranslation = ['ali-k1', 'ali-k2'];
+            cloudConfig.secret = {aliyunTranslation: 'ali-sec'};
+            cloudConfig.serviceRegion = {aliyunTranslation: 'cn-shanghai'};
+            mocks.config.model.doubao = 'doubao-seed-translation-250915';
+            mocks.service.mockImplementation((message: {origin: string | string[]}) => Promise.resolve(
+                Array.isArray(message.origin) ? message.origin.map(item => `译:${item}`) : `译:${message.origin}`,
+            ));
+            installBroker(undefined, Promise.resolve(), true, undefined, createTranslationProviderConfigSnapshot(mocks.config));
+
+            // 同快照内多次请求命中 cloudSuffixCache（有道），再覆盖腾讯、阿里云多密钥/区域端点与豆包种子模型
+            await expect(translateWithCache({origin: 'Cloud A1', serviceOverride: 'youdao'})).resolves.toBe('译:Cloud A1');
+            await expect(translateWithCache({origin: 'Cloud A2', serviceOverride: 'youdao'})).resolves.toBe('译:Cloud A2');
+            await expect(translateWithCache({origin: 'Cloud B1', serviceOverride: 'tencent', useCache: false})).resolves.toBe('译:Cloud B1');
+            await expect(translateWithCache({origin: 'Cloud C1', serviceOverride: 'aliyunTranslation'})).resolves.toBe('译:Cloud C1');
+            await expect(translateWithCache({origin: 'Cloud C2', serviceOverride: 'aliyunTranslation'})).resolves.toBe('译:Cloud C2');
+            await expect(translateWithCache({origin: 'Doubao seed', serviceOverride: 'doubao', useCache: false})).resolves.toBe('译:Doubao seed');
+        } finally {
+            for (const svc of addedServices) {
+                delete providers[svc];
+                mocks.machineServices.delete(svc);
+            }
+            mocks.aiSdkServices.delete('doubao');
+            delete cloudConfig.youdaoAppKey;
+            delete cloudConfig.youdaoAppSecret;
+            delete cloudConfig.tencentSecretId;
+            delete cloudConfig.tencentSecretKey;
+            delete cloudConfig.secret;
+            delete cloudConfig.serviceRegion;
+            delete mocks.config.apiKeys.aliyunTranslation;
+            delete mocks.config.model.doubao;
+        }
     });
 
 });

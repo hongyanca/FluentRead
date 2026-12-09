@@ -14,14 +14,13 @@ describe('hard-wrapped plain-text paragraphs', () => {
     const notes = ['MEETING NOTES FOR THE ORCHARD PROJECT AND ITS PARTNERS', '', 'Attendees: Dana, Luis, Mei', 'Date: 12 March', '', ...wrapped, '',
         '- Design freeze moves to the end of April and', '- Testing starts one week after the freeze has', '', 'Action items for everyone attending the meeting', '* Dana sends the plan', '', '---', 'Next meeting: 26 March'];
 
-    it('translates a wrapped paragraph as one segment and leaves headings, short lines and lists alone', () => {
-        expect(sources(notes.join('\n'))).toEqual([
+    it.each(['\n', '\r\n', '\r'])('translates a wrapped paragraph with %j line endings as one segment and preserves original bytes', ending => {
+        expect(sources(notes.join(ending))).toEqual([
             'MEETING NOTES FOR THE ORCHARD PROJECT AND ITS PARTNERS', 'Attendees: Dana, Luis, Mei', 'Date: 12 March', wrapped.join(' '),
             '- Design freeze moves to the end of April and', '- Testing starts one week after the freeze has', 'Action items for everyone attending the meeting', '* Dana sends the plan', '---', 'Next meeting: 26 March',
         ]);
-        // 没有译文时原样导出；Windows 换行同样合并，换行符留在原处。
-        expect(renderDocument(parseDocument('notes.txt', notes.join('\r\n')), [], 'translated')).toBe(notes.join('\r\n'));
-        expect(sources(notes.join('\r\n'))[3]).toBe(wrapped.join(' '));
+        expect(renderDocument(parseDocument('notes.txt', notes.join(ending)), [], 'translated')).toBe(notes.join(ending));
+        expect(sources(notes.join(ending))[3]).toBe(wrapped.join(' '));
     });
 
     it('writes the translation as one line and keeps the original lines in bilingual output', () => {
@@ -43,7 +42,68 @@ describe('hard-wrapped plain-text paragraphs', () => {
         expect(sources(`${wrapped[0]}\n    ${wrapped[1]}`)).toEqual([wrapped[0], wrapped[1]]);
     });
 
+    it.each(['\n', '\r\n', '\r'].flatMap(ending => [
+        ['中', '文'], ['𠀀', '𠀁'], ['𠀀', '文'], ['中', '𠀁'],
+    ].map(([left, right]) => ({ending, left, right}))))('joins complete CJK code points at $left/$right boundaries with $ending line endings', ({ending, left, right}) => {
+        const first = left.repeat(40), second = right.repeat(40), input = first + ending + second;
+        const parsed = parseDocument('code-points.txt', input);
+        expect(parsed.segments.map(segment => segment.source)).toEqual([first + second]);
+        expect(renderDocument(parsed, [], 'translated')).toBe(input);
+    });
+
+    it.each(['\n', '\r\n', '\r'])('removes soft-wrap whitespace beside supplementary Han with %j line endings and preserves the source bytes', ending => {
+        const first = '𠀀'.repeat(40), second = '𠀁'.repeat(40);
+        const input = `  ${first} \t${ending}  ${second}\n`;
+        const parsed = parseDocument('indented-han.txt', input);
+        expect(parsed.segments.map(segment => segment.source)).toEqual([first + second]);
+        expect(renderDocument(parsed, [], 'translated')).toBe(input);
+    });
+
+    it.each([
+        ['中'.repeat(39) + 'a', '𠀁'.repeat(40)],
+        ['𠀀'.repeat(40), 'a' + '中'.repeat(39)],
+        ['中'.repeat(39) + '😀', '𠀁'.repeat(40)],
+        ['𠀀'.repeat(40), '😀' + '中'.repeat(39)],
+    ])('keeps a separator when either immediate boundary code point requires one', (first, second) => {
+        expect(sources(`${first}\n${second}`)).toEqual([`${first} ${second}`]);
+    });
+
+    it('keeps multi-sentence hard-wrapped commit message paragraphs together while preserving blank-line splits', () => {
+        const commit = [
+            'The opaque rect that we report to the compositor is derived from the',
+            'opaque rectangle of the render node, shrunk to whole surface pixels.',
+            'The surface contents are rendered into a buffer that is scaled by the',
+            'ratio between the buffer and the surface, so that ratio is often',
+            'fractional, and the edges of the rect then land within buffer pixels:',
+            'the outermost buffer pixel is only partially covered even though the',
+            'rect claims that it is opaque. A compositor that disables blending for',
+            'the opaque region then shows that partial coverage as a line along the',
+            'window edges.',
+            '',
+            'Keep the edges that cannot be proven opaque out of the region in',
+            '`gdk_surface_set_opaque_rect()`, using the exact buffer to surface',
+            'ratio. Only the misaligned edges are affected, so a window that fills',
+            'its buffer exactly - such as a maximized window - keeps reporting its',
+            'full opaque area, and compositors can still cull windows that it covers.',
+        ].join('\n');
+        const result = sources(commit);
+        expect(result).toHaveLength(2);
+        expect(result[0]).toContain('whole surface pixels. The surface contents');
+        expect(result[0]).toContain('buffer pixels: the outermost buffer pixel');
+        expect(result[1]).toContain('`gdk_surface_set_opaque_rect()`, using the exact buffer to surface ratio.');
+
+        // 中文按固定宽度折行的多句段落也合并为一段，包括句末标点恰好落在折行宽度附近的行。
+        const cjkCommit = [
+            '合成器使用的不透明区域来源于渲染节点的矩形范围，并按整像',
+            '素边界向内收缩，以便准确反映可绘制的表面内容区域范围。',
+            '当表面内容绘制到缩放后的缓冲区时，边缘可能落在缓冲区内',
+            '部，因此只排除无法证明完全不透明的区域以保留裁剪能力。',
+        ].join('\n');
+        expect(sources(cjkCommit)).toEqual([cjkCommit.replaceAll('\n', '')]);
+    });
+
     it('does not merge lines that end a sentence, numbered items or anything in Markdown', () => {
+        expect(sources('MEETING NOTES FOR THE ORCHARD PROJECT AND ITS PARTNERS\nThe budget for the second quarter was approved without changes.')).toHaveLength(2);
         expect(sources('This line is long enough and ends its sentence here.\nThis one starts another sentence of similar length')).toHaveLength(2);
         expect(sources('The first numbered step is long enough to look wrapped\n2) the second step follows on the next line here')).toHaveLength(2);
         expect(sources('An introduction that is long enough to look like wrapped\n(a) but the next line is a lettered item in a list')).toHaveLength(2);

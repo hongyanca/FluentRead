@@ -1,12 +1,13 @@
+import {readFileSync} from 'node:fs';
 import {parseHTML} from 'linkedom';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {
     applyTranslationsToSnapshot,
+    buildSingleTranslationSlots,
     buildWholeBlockTranslationSource,
     collectLiveTranslationTextSlots,
     createDeclarativeAdapter,
-    createTranslationCore,
     createCurrentTranslationResolverBatch,
     createTranslationSourceSnapshot,
     extractTranslationText,
@@ -21,12 +22,16 @@ import {
     TranslationCandidateCore,
     resolveTranslationCandidateAtPoint,
 } from '@/src/core/translation/public';
+import {createTranslationCore} from './helpers/translationCore';
 import {shouldSkipTranslationForTarget} from '@/src/core/language/detect';
+import productionReleaseCases from './fixtures/target-language-releases.json';
 import {
+    evaluateElementHardGuard,
     evaluateHardGuard,
     getElementTagName,
     isDocumentSurfaceNoTranslateShell,
     isTextInNestedTranslationTooltip,
+    isTranslationTooltip,
     findElementsAtPoint,
     findTextPointAtPoint,
     findNodeAtPoint,
@@ -36,6 +41,8 @@ import {
 } from '@/src/core/translation/dom';
 import {
     classifyGenericCandidate,
+    collectDoubleBrParagraphBarriers,
+    getAllScopeCandidateKind,
     getDirectInlineRuns,
     hasStructuralAncestor,
     hasDirectReadableText,
@@ -46,12 +53,11 @@ import {
     hasMeaningfulTranslationTextInNodes,
     isIdentifierLikeText,
     isTranslationTextNodeProtected,
+    setMinimumTranslationTextLength,
 } from '@/src/core/translation/text';
 import {
     findAdapterPrunedAncestor,
     inheritCachedFlag,
-    partitionInlineRunAtBarriers,
-    readCachedFlagOr,
 } from '@/src/core/translation/internal';
 import {resolveVisualTranslationRange} from '@/src/core/translation/visual';
 import {defaultTranslationAdapters} from '@/src/core/translation/registry';
@@ -100,6 +106,237 @@ function candidateIds(document: Document, url?: string): string[] {
     return core.discover(document).map((candidate) => candidate.element.id).filter(Boolean);
 }
 
+describe('Hacker News reading boundaries', () => {
+    const hnUrl = 'https://news.ycombinator.com/item?id=123';
+    const readableText = (core: TranslationCandidateCore, candidate: ReturnType<TranslationCandidateCore['discover']>[number]) =>
+        extractTranslationTextFromNodes(candidate.nodes ?? [candidate.element], core.shouldStayOriginal);
+
+    it('separates Ask HN and comment paragraphs while retaining the direct opening text, links and inline code', () => {
+        const {document, core} = page(`
+            <table><tr><td class="title"><span class="titleline"><a id="story-title" href="item?id=123">Ask HN: How do you keep browser translation responsive?</a></span></td></tr>
+            <tr><td><div class="toptext" id="ask-body">The author introduces the question before the first paragraph.
+                <p id="ask-detail">The author explains the reading problem in detail.</p>
+            </div></td></tr>
+            <tr class="comtr"><td><div class="comment"><span class="commtext c00" id="comment-body">The reader shares a <a id="reference-link" href="https://example.test/guide">useful reference</a> and <code id="inline-code">requestIdleCallback()</code>.
+                <p id="comment-detail">The second paragraph explains how the implementation works.</p>
+                <p id="comment-conclusion">The final paragraph discusses performance on long threads.</p>
+                <pre id="code-block"><code>function sample() { return 42; }</code></pre>
+            </span></div></td></tr></table>
+        `, hnUrl);
+        const candidates = core.discover(document);
+        expect(candidates.map(candidate => candidate.element.id)).toEqual([
+            'story-title', 'ask-detail', 'ask-body', 'comment-detail', 'comment-conclusion', 'comment-body',
+        ]);
+        const opening = candidates.find(candidate => candidate.element.id === 'comment-body')!;
+        expect(opening.nodes).toBeDefined();
+        expect(readableText(core, opening)).toContain('useful reference');
+        expect(readableText(core, opening)).not.toContain('requestIdleCallback');
+        expect(readableText(core, opening)).not.toContain('second paragraph');
+        expect(core.resolve(document.getElementById('reference-link')!.firstChild)?.nodes).toEqual(opening.nodes);
+        expect(core.resolve(document.getElementById('comment-detail')!.firstChild)?.element.id).toBe('comment-detail');
+        expect(core.resolve(document.getElementById('ask-detail')!.firstChild)?.element.id).toBe('ask-detail');
+        expect(document.getElementById('inline-code')!.textContent).toBe('requestIdleCallback()');
+        const detail = document.getElementById('comment-detail') as HTMLElement;
+        const snapshot = createTranslationSourceSnapshot(detail, core.shouldStayOriginal);
+        expect(snapshot.slots.map(slot => slot.source).join(' ')).toContain('second paragraph');
+        expect(snapshot.clone.querySelector('pre')).toBeNull();
+        expect(candidates.some(candidate => candidate.element.id === 'code-block')).toBe(false);
+    });
+
+    it('prunes identity, vote and navigation metadata from full and hover discovery and ignores their mutations', () => {
+        const {document, core} = page(`
+            <table><tr><td><span class="pagetop" id="navigation"><a>Hacker News</a> | new | past | comments</span></td></tr>
+            <tr><td class="rank" id="rank">One</td><td class="votelinks" id="vote"><a>upvote this story</a></td><td class="title"><span class="titleline"><a id="story-title">A useful article about browser performance</a><span class="sitebit comhead" id="site-meta">(<a><span class="sitestr">example.test</span></a>)</span></span></td></tr>
+            <tr><td class="subtext" id="story-meta"><span class="score">one hundred points</span> by <a class="hnuser">reader</a> <span class="age">three hours ago</span> | hide | ten comments</td></tr>
+            <tr class="comtr"><td><span class="comhead" id="comment-meta"><a class="hnuser">reader</a> <span class="age">three hours ago</span> | <a>parent</a> | <a>next</a> <a>[–]</a></span>
+            <div class="comment"><span class="commtext" id="comment-body">This comment is the readable content of the discussion.</span><div class="reply" id="reply"><p><font><u><a>reply</a></u></font></p></div></div></td></tr>
+            <tr><td><a class="morelink" id="more">More</a></td></tr></table>
+            <span class="yclinks" id="footer"><a>Guidelines</a> | <a>FAQ</a></span><form id="search"><label>Search:</label><input name="q"></form>
+        `, hnUrl);
+        expect(core.discover(document).map(candidate => candidate.element.id)).toEqual(['story-title', 'comment-body']);
+        for (const id of ['navigation', 'rank', 'vote', 'site-meta', 'story-meta', 'comment-meta', 'reply', 'more', 'footer', 'search']) {
+            const metadata = document.getElementById(id)!;
+            expect(core.resolve(metadata.firstChild), id).toBeNull();
+            expect(core.shouldStayOriginal(metadata), id).toBe(true);
+            expect(core.shouldIgnoreMutation(metadata), id).toBe(true);
+        }
+        expect(core.shouldIgnoreMutation(document.getElementById('comment-body')!)).toBe(false);
+    });
+
+    it.each(['/faq', '/newsguidelines.html'])('retains generic reading content on %s', path => {
+        const {document, core} = page('<main><h1 id="heading">Frequently asked questions</h1><p id="answer">This explanation should remain available for reading and translation.</p></main>', `https://news.ycombinator.com${path}`);
+        expect(core.discover(document).map(candidate => candidate.element.id)).toEqual(['heading', 'answer']);
+        expect(core.resolve(document.getElementById('answer')!.firstChild)?.element.id).toBe('answer');
+    });
+
+    it('keeps dense thread discovery bounded by the visible prose and does not visit metadata descendants', () => {
+        const count = 300;
+        const {document, core} = page(`<table>${Array.from({length: count}, (_, index) => `<tr class="comtr"><td>
+            <span class="comhead"><a class="hnuser"><span id="metadata-${index}">reader ${index}</span></a><span class="age"><a>three hours ago</a></span><a>parent</a><a>next</a></span>
+            <div class="comment"><span class="commtext" id="comment-${index}">The direct introduction presents a useful idea.
+                <p id="detail-${index}">The implementation paragraph provides enough reading context.</p><p id="conclusion-${index}">The conclusion explains the tradeoff for a long discussion.</p>
+            </span><div class="reply"><p><font><u><a>reply</a></u></font></p></div></div>
+        </td></tr>`).join('')}</table>`, hnUrl);
+        const steps = [...core.discoverSteps(document)];
+        const candidates = steps.flatMap(step => step.candidate ? [step.candidate] : []);
+        expect(candidates).toHaveLength(count * 3);
+        expect(candidates.every(candidate => readableText(core, candidate).length < 100)).toBe(true);
+        expect(steps.some(step => step.element.id.startsWith('metadata-'))).toBe(false);
+        expect(steps.length).toBeLessThan(count * 21 + 10);
+    }, 30_000);
+});
+
+describe('Explicit non-atomic inline reading containers', () => {
+    function inlineCore() {
+        return new TranslationCandidateCore({url: new URL('https://inline-reader.test'), adapters: [
+            createDeclarativeAdapter({id: 'inline-reader', hosts: ['inline-reader.test'], genericCandidatePolicy: 'targets-only', targets: [
+                {selector: '.prose p', match: 'closest', reason: 'paragraph'},
+                {selector: '.prose', match: 'self', atomic: false, reason: 'container'},
+            ]}),
+        ]});
+    }
+
+    it('keeps ordinary inline containers outside the generic paragraph-splitting boundary', () => {
+        const {document} = page('<main><span id="inline">Opening text outside an explicitly selected reading container.<p id="paragraph">The nested paragraph remains independently readable.</p></span></main>');
+        const core = new TranslationCandidateCore({adapters: []});
+        const inline = document.getElementById('inline')!;
+        expect(core.discover(document).map(candidate => candidate.element.id)).toEqual(['paragraph']);
+        expect(getDirectInlineRuns(inline, undefined, true)).toEqual([]);
+        expect(core.resolve(inline.firstChild)).toBeNull();
+    });
+
+    it('retains the explicit span opening beside a separate paragraph and rejects an empty container', () => {
+        const {document} = page('<main><span class="prose" id="source">The directly owned opening remains readable.<p id="paragraph">The nested paragraph has its own reading boundary.</p></span><span class="prose" id="empty"></span></main>');
+        const core = inlineCore();
+        const source = document.getElementById('source')!;
+        const candidates = core.discover(document);
+        expect(candidates.map(candidate => candidate.element.id)).toEqual(['paragraph', 'source']);
+        const opening = candidates.find(candidate => candidate.element === source)!;
+        expect(extractTranslationTextFromNodes(opening.nodes!)).toBe('The directly owned opening remains readable.');
+        expect(core.resolve(source.firstChild)?.nodes).toEqual(opening.nodes);
+        expect(core.resolve(document.getElementById('paragraph')!.firstChild)?.element.id).toBe('paragraph');
+        expect(core.resolve(document.getElementById('empty'))).toBeNull();
+    });
+
+    it('preserves an explicit container inside a shadow root without crossing its neighboring reading boundary', () => {
+        const {document} = page('<main><div id="host"><p id="light-neighbor">The light DOM paragraph is outside the explicit rule.</p></div></main>');
+        const host = document.getElementById('host')!;
+        const shadow = host.attachShadow({mode: 'open'});
+        shadow.innerHTML = '<span class="prose" id="shadow-source">The shadow opening remains directly owned.<p id="shadow-paragraph">The shadow paragraph remains independently readable.</p></span><p id="shadow-neighbor">The neighboring shadow paragraph is outside the rule.</p>';
+        const core = inlineCore();
+        const original = shadow.innerHTML;
+        const candidates = core.discover(document);
+        expect(candidates.map(candidate => candidate.element.id)).toEqual(['shadow-paragraph', 'shadow-source']);
+        const source = shadow.querySelector('#shadow-source')!;
+        expect(core.resolve(source.firstChild)?.nodes).toEqual(candidates[1]!.nodes);
+        expect(core.resolve(shadow.querySelector('#shadow-paragraph')!.firstChild)?.element.id).toBe('shadow-paragraph');
+        expect(core.resolve(shadow.querySelector('#shadow-neighbor')!.firstChild)).toBeNull();
+        expect(core.resolve(document.getElementById('light-neighbor')!.firstChild)).toBeNull();
+        expect(shadow.innerHTML).toBe(original);
+    });
+});
+
+describe('Forced discovery synchronous inspection', () => {
+    it.each([false, true])('rescans an inline mutation from its explicit non-atomic reading owner (explicit target: %s)', explicitTarget => {
+        const {document} = parseHTML('<html><body><main><div id="owner">The opening remains readable. <span id="bridge"><span id="dirty">The changed inline sentence remains owned.</span></span> The closing remains readable.</div><p id="neighbor">The neighboring paragraph is outside this rescan.</p></main></body></html>');
+        const owner = document.getElementById('owner')!;
+        const dirty = document.getElementById('dirty')!;
+        const core = new TranslationCandidateCore({adapters: [{
+            id: 'inline-mutation-owner', matches: () => true,
+            decide: element => element === owner
+                ? {kind: 'force-target', atomic: false, reason: 'reading-owner', ...(explicitTarget ? {target: owner} : {})}
+                : {kind: 'pass'},
+        }]});
+        const original = document.body.innerHTML;
+        const full = core.discover(owner);
+        const partialSteps = [...core.discoverSteps(dirty)];
+        const partial = partialSteps.flatMap(step => step.candidate ? [step.candidate] : []);
+        expect(partialSteps[0]).toMatchObject({element: owner, phase: 'enter'});
+        expect(partial.map(candidate => candidate.element)).toEqual(full.map(candidate => candidate.element));
+        expect(partial).toHaveLength(1);
+        expect(partial[0]!.element).toBe(owner);
+        expect(extractTranslationText(partial[0]!.element, core.shouldStayOriginal)).toBe(owner.textContent);
+        expect(partialSteps.some(step => step.element.id === 'neighbor')).toBe(false);
+        expect(document.body.innerHTML).toBe(original);
+
+        dirty.textContent = 'A later inline mutation must keep the same reading owner.';
+        expect(core.discover(dirty).map(candidate => candidate.element)).toEqual([owner]);
+        expect(owner.textContent).toContain('A later inline mutation must keep the same reading owner.');
+    });
+
+    it.each(['atomic', 'redirect'] as const)('does not promote a partial rescan past the nearest %s adapter boundary', boundary => {
+        const {document} = parseHTML('<html><body><main><div id="outer"><div id="boundary"><span id="dirty">The inline mutation stays within its nearest boundary.</span></div></div><p id="redirect-target">An unrelated declared target.</p></main></body></html>');
+        const outer = document.getElementById('outer')!;
+        const nearest = document.getElementById('boundary')!;
+        const dirty = document.getElementById('dirty')!;
+        const target = document.getElementById('redirect-target')!;
+        const core = new TranslationCandidateCore({adapters: [{
+            id: 'nearest-reading-boundary', matches: () => true,
+            decide: element => element === nearest
+                ? boundary === 'atomic'
+                    ? {kind: 'force-target', atomic: true, reason: 'atomic-boundary'}
+                    : {kind: 'force-target', atomic: false, target, reason: 'redirect-boundary'}
+                : element === outer
+                    ? {kind: 'force-target', atomic: false, reason: 'outer-reading-owner'}
+                    : {kind: 'pass'},
+        }]});
+        const original = document.body.innerHTML;
+        const steps = [...core.discoverSteps(dirty)];
+        expect(steps[0]).toMatchObject({element: dirty, phase: 'enter'});
+        expect(steps.some(step => step.element === outer || step.element === target)).toBe(false);
+        expect(document.body.innerHTML).toBe(original);
+    });
+
+    it('reuses the declared decision and wide ancestor selector misses within one enter step', () => {
+        const {document} = parseHTML(`<html><body><main>${'<div>'.repeat(48)}<p id="source">The explicitly declared source remains independently readable.</p>${'</div>'.repeat(48)}</main></body></html>`);
+        const source = document.getElementById('source')!;
+        const prune = Array.from({length: 20}, (_, index) => `.missing-prune-${index}`);
+        const adapter = createDeclarativeAdapter({id: 'forced-step', hosts: ['step-reader.test'],
+            prune: [{selector: prune, reason: 'excluded'}],
+            targets: [{selector: '#source', match: 'closest', reason: 'reading-source'}]});
+        const decisions = vi.spyOn(adapter, 'decide');
+        const closestCalls: string[] = [];
+        const spies = Array.from(document.querySelectorAll('*')).map(element => {
+            const nativeClosest = element.closest.bind(element);
+            return vi.spyOn(element, 'closest').mockImplementation(selector => {
+                if (selector === prune.join(',')) closestCalls.push(selector);
+                return nativeClosest(selector);
+            });
+        });
+        try {
+            const core = new TranslationCandidateCore({url: new URL('https://step-reader.test'), adapters: [adapter]});
+            const steps = core.discoverSteps(source);
+            expect(steps.next().value).toMatchObject({element: source, phase: 'enter'});
+            expect(decisions.mock.calls.filter(([element]) => element === source)).toHaveLength(1);
+            expect(closestCalls).toHaveLength(2);
+            expect(steps.next().value?.candidate?.element).toBe(source);
+            expect(source.textContent).toBe('The explicitly declared source remains independently readable.');
+        } finally { decisions.mockRestore(); spies.forEach(spy => spy.mockRestore()); }
+    });
+
+    it.each(['hard-guard', 'site-prune', 'target-loss'] as const)('reads %s afresh after a generator yields its first forced candidate', mutation => {
+        const {document} = parseHTML('<html><body><main id="host" class="allowed"><p id="first">First explicitly eligible reading paragraph.</p><p id="second">Second independently eligible reading paragraph.</p></main></body></html>');
+        const host = document.getElementById('host')!;
+        const core = new TranslationCandidateCore({url: new URL('https://step-reader.test'), adapters: [
+            createDeclarativeAdapter({id: 'yield-boundary', hosts: ['step-reader.test'], genericCandidatePolicy: 'targets-only',
+                prune: [{selector: '.excluded', reason: 'excluded'}],
+                keepOriginal: [{selector: '.excluded', reason: 'excluded-source'}],
+                targets: [{selector: '.allowed p', match: 'closest', reason: 'eligible-paragraph'}]}),
+        ]});
+        const steps = core.discoverSteps(document);
+        let first: ReturnType<typeof steps.next>;
+        do { first = steps.next(); } while (!first.done && !first.value.candidate);
+        expect(first.value?.candidate?.element.id).toBe('first');
+        if (mutation === 'hard-guard') host.setAttribute('translate', 'no');
+        else if (mutation === 'site-prune') host.classList.add('excluded');
+        else host.classList.remove('allowed');
+        expect([...steps].flatMap(step => step.candidate ? [step.candidate.element.id] : [])).toEqual([]);
+        host.removeAttribute('translate');
+        host.className = 'allowed';
+        expect(core.discover(document).map(candidate => candidate.element.id)).toEqual(['first', 'second']);
+    });
+});
+
 describe('Codeforces named form controls', () => {
     it('issue #492 continues discovery after a form input shadows tagName', () => {
         const {document} = parseHTML('<html><body><form><input name="tagName"></form><p id="statement">Read this problem statement and calculate the answer.</p></body></html>');
@@ -112,6 +349,423 @@ describe('Codeforces named form controls', () => {
         expect(core.discover(document).map(candidate => candidate.element)).toContain(document.querySelector('#statement'));
         expect(core.resolve(form.querySelector('input'))).toBeNull();
         expect(getElementTagName(Object.assign(Object.create(null), {tagName: {}}) as Element)).toBe('');
+    });
+});
+
+describe('候选语言副本保留真实行内文字边界', () => {
+    const languageOptions = {includeInlineCodeForLanguage: true};
+    const withoutCodeAtoms = (copy: string) => copy.replace(/[\uFFFC\uFFFD]/gu, '').trim();
+    const styleSurface = parseHTML('<html></html>').document.defaultView!;
+    let previousStyle: PropertyDescriptor | undefined;
+    beforeEach(() => { previousStyle = Object.getOwnPropertyDescriptor(styleSurface, 'getComputedStyle'); });
+    afterEach(() => {
+        if (previousStyle) Object.defineProperty(styleSurface, 'getComputedStyle', previousStyle);
+        else Reflect.deleteProperty(styleSurface, 'getComputedStyle');
+    });
+    function inlineMarkup(source: string, mode: string): string {
+        let ordinal = 0;
+        return source.replace(/[A-Za-z][A-Za-z0-9_]*(?:[ +→][A-Za-z][A-Za-z0-9_]*)*/gu, token => {
+            const tag = mode === 'mixed' ? ordinal++ % 2 ? 'strong' : 'code' : mode;
+            return `<${tag}>${token}</${tag}>`;
+        });
+    }
+    it.each(['mixed', 'span', 'strong', 'em'].flatMap(mode => productionReleaseCases.map(source => [mode, source] as const)))
+    ('%s 发布说明仍以完整候选判断：%s', (mode, source) => {
+        const {document} = page(`<p id="release">${inlineMarkup(source, mode)}</p><p id="foreign">Please read the complete translation instructions.</p>`);
+        document.documentElement.setAttribute('lang', 'en');
+        const paragraph = document.querySelector<HTMLElement>('#release')!;
+        const providerSource = extractTranslationText(paragraph);
+        const slots = collectLiveTranslationTextSlots(paragraph).map(slot => slot.source);
+        for (const scope of ['content', 'all'] as const) {
+            const core = createTranslationCore({url: new URL('https://github.com/FluentRead/FluentRead/releases'), scope});
+            expect(core.discover(document).map(candidate => candidate.element.id)).toEqual(['release', 'foreign']);
+            const inline = paragraph.querySelector('strong, span, em, code');
+            if (mode !== 'mixed') expect(core.resolve(inline!.firstChild)?.element).toBe(paragraph);
+            const copy = extractTranslationText(paragraph, core.shouldStayOriginal, undefined, languageOptions);
+            expect(copy).toBe(source);
+            expect(extractTranslationTextFromNodes([...paragraph.childNodes], core.shouldStayOriginal, undefined, languageOptions)).toBe(source);
+            expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(true);
+            expect(shouldSkipTranslationForTarget(copy, 'en', ['zh-Hans'])).toBe(true);
+            expect(shouldSkipTranslationForTarget(copy, 'en')).toBe(false);
+            expect(shouldSkipTranslationForTarget(extractTranslationText(document.querySelector('#foreign')!, undefined, undefined, languageOptions), 'zh-Hans')).toBe(false);
+        }
+        expect(extractTranslationText(paragraph)).toBe(providerSource);
+        expect(collectLiveTranslationTextSlots(paragraph).map(slot => slot.source)).toEqual(slots);
+    });
+
+    it.each([
+        '<p>这里的并发队列配置已经完成。<br><span>Birds</span><br><strong>Fly</strong></p>',
+        '<div>这里的并发队列配置已经完成。<p>Birds</p><p>Fly</p></div>',
+        '<div>这里的并发队列配置已经完成。<p>Birds</p>Fly</div>',
+        '<p>页面的运行状态正常，所有功能可以继续使用。<span>Birds</span><span class="notranslate"> gap </span><strong>Fly</strong></p>',
+        '<p>页面的运行状态正常，所有功能可以继续使用。<span>Birds</span><span hidden> gap </span><strong>Fly</strong></p>',
+        '<p>页面的运行状态正常，所有功能可以继续使用。<span>Birds</span><span class="katex"> gap </span><strong>Fly</strong></p>',
+        '<p>页面的运行状态正常，所有功能可以继续使用。<strong>Please read the instructions.</strong></p>',
+    ])('外语正文不跨换行、语义块或保护省略处拼成名称：%s', html => {
+        const {document} = page(html);
+        const element = document.body.firstElementChild!;
+        const copy = extractTranslationText(element, undefined, undefined, languageOptions);
+        expect(copy).not.toContain('BirdsFly');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+        expect(shouldSkipTranslationForTarget(copy, 'en', ['zh-Hans'])).toBe(false);
+    });
+
+    it('不扩大部分根节点范围，也不跨数组省略节点拼接名称', () => {
+        const {document} = page('<p>页面的运行状态正常，所有功能可以继续使用。Birds<span> omitted </span>Fly</p>');
+        const paragraph = document.querySelector('p')!;
+        const copy = extractTranslationTextFromNodes([paragraph.firstChild!, paragraph.lastChild!], undefined, undefined, languageOptions);
+        expect(copy).not.toContain('omitted');
+        expect(copy).toContain('Birds\nFly');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+        expect(shouldSkipTranslationForTarget(extractTranslationTextFromNodes([paragraph.lastChild!], undefined, undefined, languageOptions), 'zh-Hans')).toBe(false);
+    });
+
+    it.each(['Hola', 'Vielen Dank', '这个软件的设置页面已经更新。'])('受保护代码自然正文不能替相邻 %s 证明英语目标', source => {
+        const {document} = page(`<p><code>This application now loads all settings and connects to the server.</code>${source}</p>`);
+        const paragraph = document.querySelector('p')!;
+        expect(extractTranslationText(paragraph)).toBe(source);
+        expect(withoutCodeAtoms(extractTranslationText(paragraph, undefined, undefined, languageOptions))).toBe(source);
+        expect(shouldSkipTranslationForTarget(extractTranslationText(paragraph, undefined, undefined, languageOptions), 'en')).toBe(false);
+    });
+
+    it.each(['This App', 'Please Restart', 'Rivers Flow', 'fetch', 'This Application Works', 'Birds Fly Across Open Fields', 'This extremely long code documentation describes every available configuration parameter on the settings page.'])
+    ('无法证明为技术名称的代码 %s 不提供正文语言证据', code => {
+        const {document} = page(`<p><code>${code}</code>Hola</p>`);
+        expect(shouldSkipTranslationForTarget(extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions), 'en')).toBe(false);
+    });
+
+    it.each(['GPU', 'requestHandler', 'Google Meet', 'MANGA Plus', 'requestHandler Plus', 'const value = 1;', 'api_key', 'browser.runtime', ''])
+    ('有结构的代码/名称 %s 不改变可译槽', code => {
+        const {document} = page(`<p>请求状态已经更新，新增<code>${code}</code>翻译服务，可以继续翻译。</p>`);
+        const paragraph = document.querySelector('p')!;
+        const providerSource = extractTranslationText(paragraph);
+        const copy = extractTranslationText(paragraph, undefined, undefined, languageOptions);
+        if (['const value = 1;', 'api_key', 'browser.runtime'].includes(code)) expect(copy).not.toContain(code);
+        else expect(copy).toContain(code);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(true);
+        expect(extractTranslationText(paragraph)).toBe(providerSource);
+    });
+
+    it('多个受保护功能词不能组合成英语正文证据', () => {
+        const {document} = page('<p><code>The</code> <code>and</code> <code>with</code> <code>this</code> <code>for</code> <code>the</code> Hola</p>');
+        const paragraph = document.querySelector('p')!;
+        const copy = extractTranslationText(paragraph, undefined, undefined, languageOptions);
+        expect(withoutCodeAtoms(copy)).toBe('Hola');
+        expect(extractTranslationText(paragraph)).toBe('Hola');
+        expect(shouldSkipTranslationForTarget(copy, 'en')).toBe(false);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans', ['en'])).toBe(false);
+    });
+
+    it('部分 Text roots 不从代码中未提供的兄弟节点借名称资格', () => {
+        const {document} = page('<p></p>');
+        const paragraph = document.querySelector('p')!;
+        const roots: Node[] = [];
+        for (const word of ['The', 'and', 'with', 'this', 'for', 'the']) {
+            const code = document.createElement('code');
+            const partial = document.createTextNode(word);
+            code.append(partial, document.createTextNode('Handler'));
+            paragraph.append(code);
+            roots.push(partial);
+        }
+        const outside = document.createTextNode(' Hola');
+        paragraph.append(outside);
+        roots.push(outside);
+        const copy = extractTranslationTextFromNodes(roots, undefined, undefined, languageOptions);
+        expect(withoutCodeAtoms(copy)).toBe('Hola');
+        expect(copy).not.toContain('Handler');
+        expect(shouldSkipTranslationForTarget(copy, 'en')).toBe(false);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans', ['en'])).toBe(false);
+    });
+
+    it.each([
+        ['真实相邻行内根', '<p>请求状态已经更新，新增<span>Google</span> <strong>Meet</strong>翻译服务，可以继续翻译。</p>', 'children', true],
+        ['根级 br', '<p>连接字段与并发配置已经完成，<code>scheduler</code><br>/fallback</p>', 'children', false],
+        ['空语义块', '<div>页面的运行状态正常，所有功能可以继续使用。Birds<p></p>Fly</div>', 'children', false],
+        ['空 CSS 块', '<p>页面的运行状态正常，所有功能可以继续使用。Birds<span id="break"></span>Fly</p>', 'css-block', false],
+        ['未提供的中间根', '<p>页面的运行状态正常，所有功能可以继续使用。Birds<span> omitted </span>Fly</p>', 'omitted', false],
+        ['独立控件标签', '<div><p>页面的运行状态正常，所有功能可以继续使用。</p><input type="button" value="Birds"><input type="button" value="Fly"></div>', 'children', false],
+        ['部分代码先于完整根', '<p>连接字段与并发配置已经完成，<code>scheduler</code>/fallback 的连接处理通过。</p>', 'partial-first', true],
+        ['完整根先于部分代码', '<p>连接字段与并发配置已经完成，<code>scheduler</code>/fallback 的连接处理通过。</p>', 'complete-first', true],
+        ['部分代码没有原文前缀', '<p>连接字段与并发配置已经完成，<code>scheduler</code>/fallback 的连接处理通过。</p>', 'partial-only', false],
+        ['空 roots', '<p>页面的运行状态正常，所有功能可以继续使用。</p>', 'none', true],
+    ] as const)('roots 事实边界表：%s', (label, html, mode, skip) => {
+        const {document} = page(html);
+        const element = document.body.firstElementChild!;
+        if (mode === 'css-block') Object.defineProperty(document.defaultView, 'getComputedStyle', {
+            configurable: true,
+            value: (node: Element) => ({display: node.id === 'break' ? 'block' : 'inline'}),
+        });
+        const code = element.querySelector('code');
+        const roots: Node[] = mode === 'partial-first' ? [code!.firstChild!, element]
+            : mode === 'complete-first' ? [element, code!.firstChild!]
+            : mode === 'partial-only' ? [code!.firstChild!, element.lastChild!]
+            : mode === 'omitted' ? [element.firstChild!, element.lastChild!]
+            : mode === 'none' ? [] : [...element.childNodes];
+        const providerSource = extractTranslationTextFromNodes(roots);
+        const copy = extractTranslationTextFromNodes(roots, undefined, undefined, languageOptions);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(skip);
+        expect(shouldSkipTranslationForTarget(copy, 'en', ['zh-Hans'])).toBe(skip);
+        expect(extractTranslationTextFromNodes(roots)).toBe(providerSource);
+        if (mode.startsWith('partial') || mode === 'complete-first') expect(copy).not.toContain('scheduler');
+        if (mode === 'partial-first' || mode === 'complete-first') expect(copy.match(/\uFFFC/gu)).toHaveLength(1);
+        if (mode === 'partial-only') expect(copy).not.toContain('\uFFFC');
+        if (label === '根级 br') expect(copy).toContain('\uFFFC\n/fallback');
+        if (['空语义块', '空 CSS 块', '未提供的中间根', '独立控件标签'].includes(label)) {
+            expect(copy).toMatch(/Birds\n+Fly/u);
+            expect(copy).not.toContain('BirdsFly');
+        }
+        if (mode === 'omitted') expect(copy).not.toContain('omitted');
+        if (mode === 'none') expect(copy).toBe('');
+    });
+
+    it('直接文本 roots 保留隐藏片段省略处的边界', () => {
+        const {document} = page('<p>页面的运行状态正常，所有功能可以继续使用。Birds<span hidden> gap </span>Fly</p>');
+        const paragraph = document.querySelector('p')!;
+        const copy = extractTranslationTextFromNodes([paragraph.firstChild!, paragraph.querySelector('span')!.firstChild!, paragraph.lastChild!], undefined, undefined, languageOptions);
+        expect(copy).toContain('Birds\n');
+        expect(copy).not.toContain('gap');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+    });
+
+    it('宿主在读取间丢失文本值时不把空节点作为语言证据', () => {
+        const {document} = page('<p><span>Hola</span></p>');
+        const empty = document.querySelector('span')!.firstChild!;
+        Object.defineProperty(empty, 'nodeValue', {configurable: true, value: null});
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(copy).toBe('');
+        expect(shouldSkipTranslationForTarget(copy, 'en')).toBe(true);
+    });
+
+    it('复杂代码名称内部的后代不提供正文语言证据', () => {
+        const {document} = page('<p>请求状态已经更新，新增<code>Google <span>Meet</span></code>翻译服务，可以继续翻译。</p>');
+        const paragraph = document.querySelector('p')!;
+        const copy = extractTranslationText(paragraph, undefined, undefined, languageOptions);
+        expect(copy).toBe('请求状态已经更新，新增\uFFFD翻译服务，可以继续翻译。');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(true);
+        expect(extractTranslationText(paragraph)).not.toContain('Google');
+    });
+
+    it.each(['inline-block', 'inline-flex', 'inline-grid', 'ruby', 'contents', ''])('CSS %s 行内布局不会制造额外空格', display => {
+        const {document} = page('<p>请求状态已经更新，新增<span>Google</span> <strong>Meet</strong>翻译服务，可以继续翻译。</p>');
+        Object.defineProperty(document.defaultView, 'getComputedStyle', {
+            configurable: true,
+            value: () => ({display}),
+        });
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(copy).toBe('请求状态已经更新，新增Google Meet翻译服务，可以继续翻译。');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(true);
+    });
+
+    it.each(['block', 'flex', 'grid'])('CSS %s 独立行保留外语边界', display => {
+        const {document} = page('<p>这里的并发队列配置已经完成。<span>Birds</span><strong>Fly</strong></p>');
+        Object.defineProperty(document.defaultView, 'getComputedStyle', {
+            configurable: true,
+            value: () => ({display}),
+        });
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(copy).toContain('Birds\nFly');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+    });
+
+    it.each([
+        ['div', 'block'], ['p', 'block'], ['div', ''], ['p', ''], ['span', 'block'], ['span', 'flex'], ['span', 'grid'],
+    ])('完整候选内部空 %s/%s 块保留分行外语', (tag, display) => {
+        const {document} = page(`<div>页面的运行状态正常，所有功能可以继续使用。<span>Birds</span><${tag} id="gap"></${tag}><strong>Fly</strong></div>`);
+        Object.defineProperty(document.defaultView, 'getComputedStyle', {
+            configurable: true,
+            value: (element: Element) => ({display: element.id === 'gap' ? display : 'inline'}),
+        });
+        const element = document.body.firstElementChild!;
+        const source = extractTranslationText(element);
+        const copy = extractTranslationText(element, undefined, undefined, languageOptions);
+        expect(copy).toMatch(/Birds\n+Fly/u);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+        expect(shouldSkipTranslationForTarget(copy, 'en', ['zh-Hans'])).toBe(false);
+        expect(extractTranslationText(element)).toBe(source);
+    });
+
+    it.each([
+        ['div', 'none'], ['div', 'inline'], ['p', 'inline'], ['span', 'none'], ['span', 'inline'], ['span', 'inline-block'], ['span', 'contents'],
+    ])('空 %s/%s 元素不打断真实相邻名称', (tag, display) => {
+        const {document} = page(`<div>请求状态已经更新，新增<span>Google</span><${tag} id="gap"></${tag}><strong>Meet</strong>翻译服务，可以继续翻译。</div>`);
+        Object.defineProperty(document.defaultView, 'getComputedStyle', {
+            configurable: true,
+            value: (element: Element) => ({display: element.id === 'gap' ? display : 'inline'}),
+        });
+        const element = document.body.firstElementChild!;
+        const copy = extractTranslationText(element, undefined, undefined, languageOptions);
+        expect(copy).toContain('GoogleMeet');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(true);
+        expect(extractTranslationTextFromNodes([...element.childNodes], undefined, undefined, languageOptions)).toContain('GoogleMeet');
+    });
+
+    it('无语义块的离线片段不会因缓存空祖先制造边界', () => {
+        const {document} = page('');
+        const fragment = document.createElement('span');
+        fragment.innerHTML = '请求状态已经更新，新增<span>Google</span> <strong>Meet</strong>翻译服务，可以继续翻译。';
+        Object.defineProperty(document.defaultView, 'getComputedStyle', {
+            configurable: true,
+            value: () => ({display: 'inline'}),
+        });
+        const copy = extractTranslationText(fragment, undefined, undefined, languageOptions);
+        expect(copy).toBe('请求状态已经更新，新增Google Meet翻译服务，可以继续翻译。');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(true);
+    });
+
+    it('布局读取失败仍用语义块判断外语边界', () => {
+        const {document} = page('<div>这里的并发队列配置已经完成。<p><span>Birds</span></p><p><strong>Fly</strong></p></div>');
+        Object.defineProperty(document.defaultView, 'getComputedStyle', {
+            configurable: true,
+            value: () => { throw new Error('layout unavailable'); },
+        });
+        const copy = extractTranslationText(document.querySelector('div')!, undefined, undefined, languageOptions);
+        expect(copy).toContain('Birds\nFly');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+    });
+
+    it('shadow 内容沿现有 composed 祖先受 code 保护，不能替外部正文证明语言', () => {
+        const {document} = page('<p><code><context-source></context-source></code><span id="outside">Hola</span></p>');
+        const host = document.querySelector('context-source')!;
+        const shadow = host.attachShadow({mode: 'open'});
+        shadow.innerHTML = '<span>This application now loads all settings and connects to the server.</span>';
+        const codeText = shadow.querySelector('span')!;
+        const outside = document.querySelector('#outside')!;
+        const copy = extractTranslationTextFromNodes([codeText, outside], undefined, undefined, languageOptions);
+        expect(withoutCodeAtoms(copy)).toBe('Hola');
+        expect(shouldSkipTranslationForTarget(copy, 'en')).toBe(false);
+        expect(extractTranslationTextFromNodes([codeText, outside])).toBe('Hola');
+    });
+
+    it('不展开当前候选范围之外的 slot 投影正文', () => {
+        const {document} = page('<p><context-source><span slot="source">This application now loads all settings and connects to the server.</span></context-source><span id="outside">Hola</span></p>');
+        const host = document.querySelector('context-source')!;
+        const shadow = host.attachShadow({mode: 'open'});
+        shadow.innerHTML = '<code><slot name="source"></slot></code>';
+        const code = shadow.querySelector('code')!;
+        const copy = extractTranslationTextFromNodes([code, document.querySelector('#outside')!], undefined, undefined, languageOptions);
+        expect(copy).toBe('Hola');
+        expect(shouldSkipTranslationForTarget(copy, 'en')).toBe(false);
+    });
+
+    it.each(['scheduler', 'listener→router→typed input'])('结构 code %s 不提供外部 Hola 的正文语言证据', code => {
+        const {document} = page(`<p><code>${code}</code>Hola</p>`);
+        const paragraph = document.querySelector('p')!;
+        const copy = extractTranslationText(paragraph, undefined, undefined, languageOptions);
+        expect(copy).toBe('\uFFFCHola');
+        expect(shouldSkipTranslationForTarget(copy, 'en')).toBe(false);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+        expect(extractTranslationText(paragraph)).toBe('Hola');
+    });
+
+    it.each([
+        '<p>连接字段与并发配置已经完成。<code>scheduler</code>/Please retry</p>',
+        '<p>连接字段与并发配置已经完成，<code>scheduler</code>/Please retry</p>',
+        '<p>连接字段与并发配置已经完成，<code>scheduler</code>、Birds Fly</p>',
+        '<p>连接字段与并发配置已经完成，<code>scheduler</code>、Birds Fly 是一句英文陈述。</p>',
+        '<p>连接字段与并发配置已经完成，<code>scheduler</code>、“Birds Fly” 是原文内容。</p>',
+        '<p>连接字段与并发配置已经完成，<code>scheduler</code>/ACCESS DENIED</p>',
+        '<p>连接字段与并发配置已经完成，英文标题是 <code>scheduler</code>、Birds Fly。</p>',
+        '<p>连接字段与并发配置已经完成，英文错误提示是 <code>scheduler</code>/Memory Corrupted。</p>',
+        '<p>连接字段与并发配置已经完成，<code>scheduler</code><br>/fallback</p>',
+        '<p>连接字段与并发配置已经完成，<code>scheduler</code><span hidden> gap </span>/fallback</p>',
+        '<p>连接字段与并发配置已经完成，<code>Birds Fly Across Open Fields</code>/fallback</p>',
+        '<p>连接字段与并发配置已经完成，<code>Please retry</code>/fallback</p>',
+    ])('结构 code 锚点仍拒绝外语、引述、标题和保护边界：%s', html => {
+        const {document} = page(html);
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+        expect(shouldSkipTranslationForTarget(copy, 'en', ['zh-Hans'])).toBe(false);
+    });
+
+    it('结构原子只补技术表达式，不把相邻普通正文当字段', () => {
+        const {document} = page('<p>请求状态已经更新，<code>scheduler</code> Birds Fly 可以继续显示。</p>');
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+    });
+
+    it('多个结构原子与实际术语形成有界并列技术表达式', () => {
+        const {document} = page('<p>连接字段与并发配置已经完成，<code>scheduler</code>、broker、<code>probe</code>、client 的连接处理通过。</p>');
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(copy).toContain('broker、\uFFFC、client');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(true);
+    });
+
+    it('结构原子没有连接符时不把两侧词串成一个技术表达式', () => {
+        const {document} = page('<p>连接字段与并发配置已经完成，<code>scheduler</code> broker<code>probe</code>client 的字段配置保持独立。</p>');
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+    });
+
+    it.each([
+        ['已启用CPU后端，所有调用经XYZ ABC执行处理并保留原文。', true],
+        ['已启用后台服务，所有调用经XYZ ABC执行处理并保留原文。', false],
+    ] as const)('未知缩写组合需要同句独立技术缩写：%s', (source, skip) => {
+        const {document} = page(`<p>${source}</p>`);
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(skip);
+    });
+
+    it('结构代码多文本节点只产生一个中性原子', () => {
+        const {document} = page('<p>连接字段与并发配置已经完成，<code></code>/fallback 的连接处理通过。</p>');
+        document.querySelector('code')!.append(document.createTextNode('listener→'), document.createTextNode('router'), document.createTextNode('→typed input'));
+        const paragraph = document.querySelector('p')!;
+        const copy = extractTranslationText(paragraph, undefined, undefined, languageOptions);
+        expect(copy.match(/\uFFFC/gu)).toHaveLength(1);
+        expect(copy).not.toContain('router');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(true);
+    });
+
+    it.each([
+        '<code>The<br>and<br>with<br>this<br>for<br>the</code>',
+        '<code>The<span>and</span><strong>with</strong><em>this</em><span>for</span><strong>the</strong></code>',
+        '<code>The<span hidden> x </span>and<span class="notranslate"> y </span>with this for the</code>',
+    ])('含内部换行或保护边界的 code %s 不能把功能词借给外部 Hola', markup => {
+        const {document} = page(`<p>${markup} Hola</p>`);
+        Object.defineProperty(document.defaultView, 'getComputedStyle', {
+            configurable: true,
+            value: (element: Element) => ({display: ['SPAN', 'STRONG', 'EM'].includes(element.tagName) ? 'block' : 'inline'}),
+        });
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(copy).not.toContain('The');
+        expect(copy).not.toContain('and');
+        expect(copy).not.toContain('with');
+        expect(shouldSkipTranslationForTarget(copy, 'en')).toBe(false);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans', ['en'])).toBe(false);
+    });
+
+    it('CSS block 的结构 code 不能跨块为其他行提供技术锚点', () => {
+        const {document} = page('<p>连接字段与并发配置已经完成，<code>scheduler</code>/fallback</p>');
+        Object.defineProperty(document.defaultView, 'getComputedStyle', {
+            configurable: true,
+            value: (element: Element) => ({display: element.tagName === 'CODE' ? 'block' : 'inline'}),
+        });
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(copy).toContain('\n\uFFFC\n/fallback');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
+    });
+
+    it('inline-block code 保留同行结构表达式的物理邻接', () => {
+        const {document} = page('<p>连接字段与并发配置已经完成，<code>scheduler</code>/fallback 的连接处理通过。</p>');
+        Object.defineProperty(document.defaultView, 'getComputedStyle', {
+            configurable: true,
+            value: () => ({display: 'inline-block'}),
+        });
+        const copy = extractTranslationText(document.querySelector('p')!, undefined, undefined, languageOptions);
+        expect(copy).toContain('\uFFFC/fallback');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(true);
+    });
+
+    it('隐藏/代码块污染保持省略，动态外语改文重新判断', () => {
+        const {document} = page('<p>请求状态已经更新，可以继续翻译。<span hidden>Please read the instructions.</span><pre>Do not translate this source code block.</pre><code>中文代码注释</code></p>');
+        const paragraph = document.querySelector('p')!;
+        let copy = extractTranslationText(paragraph, undefined, undefined, languageOptions);
+        expect(copy).not.toContain('Please');
+        expect(copy).not.toContain('Do not');
+        expect(copy).not.toContain('中文代码');
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(true);
+        paragraph.innerHTML = '请求状态已经更新，可以继续翻译。<strong>Please restart the browser.</strong>';
+        copy = extractTranslationText(paragraph, undefined, undefined, languageOptions);
+        expect(shouldSkipTranslationForTarget(copy, 'zh-Hans')).toBe(false);
     });
 });
 
@@ -286,29 +940,14 @@ describe('translation candidate core', () => {
         )).toEqual({result: null, inspected: ['parent']});
     });
 
-    it('直接行内序列在独立候选边界处分段，并跳过连续或首尾边界', () => {
-        const barrier = Symbol('barrier');
-
-        expect(partitionInlineRunAtBarriers(
-            [barrier, 'before', barrier, barrier, 'after', barrier],
-            (node) => node === barrier,
-        )).toEqual([['before'], ['after']]);
-        expect(partitionInlineRunAtBarriers([], () => false)).toEqual([]);
-    });
-
-    it('engine 本轮布尔缓存支持祖先继承，并只在缺失时执行后备计算', () => {
+    it('engine 本轮布尔缓存支持祖先继承', () => {
         const parent = {};
         const child = {};
         const flags = new WeakMap<object, boolean>([[parent, true], [child, false]]);
-        const fallback = vi.fn(() => true);
 
         expect(inheritCachedFlag(parent, flags)).toBe(true);
         expect(inheritCachedFlag(child, flags)).toBe(false);
         expect(inheritCachedFlag(null, flags)).toBe(false);
-        expect(readCachedFlagOr(flags, child, fallback)).toBe(false);
-        expect(fallback).not.toHaveBeenCalled();
-        expect(readCachedFlagOr(flags, {}, fallback)).toBe(true);
-        expect(fallback).toHaveBeenCalledOnce();
     });
 
     it('keeps inline links and emphasis inside one paragraph candidate', () => {
@@ -362,6 +1001,29 @@ describe('translation candidate core', () => {
         }
     });
 
+    it('正文同步批量解析拒绝文档和空命中后仍解析同批普通文本', () => {
+        const {document} = parseHTML('<html><body><p id="source">A readable source after invalid hits.</p></body></html>');
+        const source = document.querySelector('p')!;
+        const resolve = new TranslationCandidateCore().createSynchronousResolver();
+        expect(resolve(document)).toBeNull();
+        expect(resolve(undefined)).toBeNull();
+        expect(resolve(source.firstChild)?.element).toBe(source);
+    });
+
+    it('结构区中的容器保留独立语义标题但不吞并相邻导航文本', () => {
+        const {document} = parseHTML('<html><body><nav><div id="group">Navigation prefix.<h2 id="heading">A readable heading inside navigation.</h2>Navigation suffix.</div></nav></body></html>');
+        const candidates = new TranslationCandidateCore().discover(document);
+        expect(candidates.map(candidate => candidate.element.id)).toEqual(['heading']);
+        expect(candidates.some(candidate => candidate.nodes?.length)).toBe(false);
+    });
+
+    it('全部节点对 ARIA 工具栏自身和内部段落使用原位控件展示', () => {
+        const {document} = parseHTML('<html><body><div role="toolbar" id="toolbar"><p id="label">Toolbar status label.</p></div><p id="article">An independent reading paragraph.</p></body></html>');
+        expect(getAllScopeCandidateKind(document.querySelector('#toolbar')!)).toBe('control');
+        expect(getAllScopeCandidateKind(document.querySelector('#label')!)).toBe('control');
+        expect(getAllScopeCandidateKind(document.querySelector('#article')!)).toBe('content');
+    });
+
     it('正文批量解析不复用其他命中的外壳放行标记或保护边界', () => {
         const {document, core} = page('<div translate="no" id="shell"><p id="inside">Readable application paragraph.</p></div><p id="outside">Another readable paragraph.</p>');
         const resolve = core.createSynchronousResolver();
@@ -370,6 +1032,21 @@ describe('translation candidate core', () => {
         const outside = resolve(document.querySelector('#outside'));
         expect(outside?.element).toBe(document.querySelector('#outside'));
         expect(outside?.allowTopLevelApplicationShell).toBeUndefined();
+    });
+
+    it('无适配器的正文同步解析接受文本，空与非元素命中不污染后续候选', () => {
+        const {document} = parseHTML('<html><body><main><p>Readable paragraph for synchronous resolution.</p></main></body></html>');
+        const paragraph = document.querySelector('p')!;
+        const core = new TranslationCandidateCore({scope: 'content', adapters: []});
+        const resolve = core.createSynchronousResolver();
+        expect(resolve(undefined)).toBeNull();
+        expect(resolve(null)).toBeNull();
+        expect(resolve(document.createComment('not readable text'))).toBeNull();
+        expect(resolve(document.createTextNode('Detached readable text.'))).toBeNull();
+        expect(resolve(paragraph.firstChild)?.element).toBe(paragraph);
+        expect(resolve(paragraph)?.element).toBe(paragraph);
+        expect(resolve(document)).toBeNull();
+        expect(paragraph.textContent).toBe('Readable paragraph for synchronous resolution.');
     });
 
     it('当前文档的同批解析按范围隔离核心，下一批反映新保护属性', () => {
@@ -760,6 +1437,33 @@ describe('translation candidate core', () => {
             .flatMap((step) => step?.candidate ? [step.candidate.element.id] : []);
         expect(incremental).toEqual(core.discover(document).map((candidate) => candidate.element.id));
         expect(incremental).toHaveLength(200);
+    });
+
+    it.each(['content', 'all'] as const)('增量 %s 发现暂停时重挂 ShadowRoot 根节点，每个原文节点只访问和产出一次', scope => {
+        const {document} = parseHTML('<html><body><main><article-host></article-host></main></body></html>');
+        const shadow = document.querySelector('article-host')!.attachShadow({mode: 'open'});
+        shadow.innerHTML = '<section><p id="first">First readable source paragraph.</p></section><p id="moved">Second readable source paragraph.</p>';
+        const section = shadow.querySelector('section')!;
+        const firstParagraph = shadow.querySelector('#first')!;
+        const moved = shadow.querySelector('#moved')!;
+        const core = new TranslationCandidateCore({scope, adapters: []});
+        const steps = core.discoverSteps(shadow);
+        const first = steps.next();
+        expect(first.done).toBe(false);
+        expect(first.value).toMatchObject({element: section, phase: 'enter'});
+        // 根列表已取快照；真实 DOM 在帧预算让出后把另一个根移入当前子树。
+        section.appendChild(moved);
+        const observed = [first.value, ...steps];
+        for (const element of [firstParagraph, moved]) {
+            expect(observed.filter(step => step?.element === element && step.phase === 'enter')).toHaveLength(1);
+            expect(observed.filter(step => step?.candidate?.element === element)).toHaveLength(1);
+        }
+        expect(observed.flatMap(step => step?.candidate ? [step.candidate.element] : []))
+            .toEqual([firstParagraph, moved]);
+        expect(section.children).toHaveLength(2);
+        expect(moved.parentNode).toBe(section);
+        expect(firstParagraph.textContent).toBe('First readable source paragraph.');
+        expect(moved.textContent).toBe('Second readable source paragraph.');
     });
 
     it('bounds one readability probe on an extremely wide subtree', () => {
@@ -1262,7 +1966,9 @@ describe('translation candidate core', () => {
             value: () => ({offsetNode: text, offset: 1}),
         });
         const restoreRange = installRangeStub(document, text, (startOffset) =>
-            startOffset > breakOffset ? [{top: 100, bottom: 110, height: 10}] : [{top: 0, bottom: 10, height: 10}],
+            startOffset > breakOffset
+                ? [{top: 102, bottom: 112, height: 10}, {top: 100, bottom: 110, height: 10}]
+                : [{top: 2, bottom: 12, height: 10}, {top: 0, bottom: 10, height: 10}],
         );
         try {
             const candidate = core.resolveAtPoint(document, 10, 20);
@@ -1800,6 +2506,16 @@ describe('translation candidate core', () => {
             .toBe('___FLUENTREAD_slots_0_BEGIN___');
     });
 
+    it('round-trips the configurable maximum of 32 AI text slots with exact indexed ownership', () => {
+        const sources = Array.from({length: 32}, (_, index) => `Source ${index} 👩🏽‍🔬`);
+        const translations = sources.map((_, index) => `第${index}段译文。`);
+        const packet = serializeTranslationSlots(sources);
+        const slots = packet.starts.map((start, index) => `${start}${translations[index]}${packet.ends[index]}`);
+        expect(parseTranslationSlots(packet, slots.join('\n'))).toEqual(translations);
+        expect(parseTranslationSlots(packet, [...slots.slice(0, 30), slots[31], slots[30]].join('\n'))).toBeNull();
+        expect(parseTranslationSlots(packet, slots.slice(0, 31).join('\n'))).toBeNull();
+    });
+
     it('keeps snapshot serialization bounded to live readable slots', () => {
         const {document, core} = page(`
             <main><p id="target">
@@ -1978,6 +2694,356 @@ describe('translation candidate core', () => {
         expect(core.resolve(document.querySelector('#unscoped-copy')?.firstChild)).toBeNull();
     });
 
+    it.each([
+        ['slot', '<div slot="comment" data-comment-body>', '</div>'],
+        ['rtjson', '<div id="t1_rich-comment-rtjson-content" data-comment-body>', '</div>'],
+    ])('Reddit 普通评论 %s 的完整富文本块同时支持全文发现与悬浮，保留操作和代码', (_name, open, close) => {
+        const headings = Array.from({length: 6}, (_, index) =>
+            `<h${index + 1} id="rich-heading-${index + 1}">Readable section heading number ${index + 1}</h${index + 1}>`).join('');
+        const {document, core} = page(`<main><shreddit-comment>
+            <h3 id="comment-author">Example reader with a long display name</h3>
+            ${open}<p id="rich-paragraph">An ordinary paragraph keeps its reading context.</p>${headings}
+                <ul><li id="rich-list">A separate list item describes another useful detail.</li></ul>
+                <blockquote id="rich-quote">A quoted explanation stays independently readable.</blockquote>
+                <table><thead><tr><th id="rich-table-heading">Reading method</th></tr></thead><tbody>
+                    <tr><td id="rich-table-cell">Follow <a id="rich-link" href="/r/example/wiki/">this practical guide</a> and keep <code id="rich-code">KEEP_SOURCE_CODE</code>.</td></tr>
+                    <tr><td id="rich-table-paragraph-cell"><p id="rich-table-paragraph">A paragraph inside a cell must be translated only once.</p></td></tr>
+                </tbody></table>
+                <pre id="rich-pre"><code>KEEP_BLOCK_CODE</code></pre>
+                <button id="rich-button"><span>Reply to this comment</span></button>
+                <div contenteditable="true"><h3 id="rich-draft">A private reply draft remains unchanged.</h3></div>
+                <h3 id="rich-no-translate" translate="no">Original protected heading</h3>
+            ${close}<button id="outside-button">Open comment options</button>
+        </shreddit-comment><h3 id="outside-heading">Other page navigation remains original</h3>
+        <div slot="comment"><h3 id="unscoped-slot">A matching slot outside a comment is not body content</h3></div>
+        <shreddit-comment><div id="t1_rich-comment-rtjson-content-extra"><h3 id="near-miss-body">A near-miss content identifier remains outside the body</h3></div></shreddit-comment></main>`,
+        'https://www.reddit.com/r/example/comments/123/topic/');
+        const before = document.body.innerHTML;
+        const protectedCode = document.getElementById('rich-code')!;
+        const protectedCodeText = protectedCode.firstChild;
+        const originalCodeHTML = protectedCode.outerHTML;
+        const required = ['rich-paragraph', ...Array.from({length: 6}, (_, index) => `rich-heading-${index + 1}`),
+            'rich-list', 'rich-quote', 'rich-table-heading', 'rich-table-cell', 'rich-table-paragraph'];
+        const candidates = core.discover(document);
+        expect(candidates.map(candidate => candidate.element.id).sort()).toEqual([...required].sort());
+        const sourceText = candidates.map(candidate => extractTranslationTextFromNodes(
+            candidate.nodes ?? [candidate.element], core.shouldStayOriginal)).join('\n');
+        for (const id of required) {
+            const owner = document.getElementById(id)!;
+            const text = id === 'rich-table-cell' ? owner.querySelector('a')!.firstChild : owner.firstChild;
+            const resolved = core.resolve(text);
+            expect({id: resolved?.element.id, adapterId: resolved?.adapterId, reason: resolved?.reason}, id)
+                .toEqual({id: owner.id, adapterId: 'reddit', reason: 'reddit-comment-prose'});
+            expect(resolved?.element, id).toBe(owner);
+            if (id === 'rich-table-paragraph') {
+                const fullOwner = candidates.filter(candidate => candidate.element === owner);
+                expect(fullOwner).toHaveLength(1);
+                const fullSource = extractTranslationTextFromNodes(
+                    fullOwner[0]!.nodes ?? [owner], core.shouldStayOriginal);
+                const hoverSource = extractTranslationTextFromNodes(
+                    resolved!.nodes ?? [resolved!.element], core.shouldStayOriginal);
+                expect(fullSource).toBe('A paragraph inside a cell must be translated only once.');
+                expect(hoverSource).toBe(fullSource);
+                expect(resolved!.nodes).toBeUndefined();
+            }
+        }
+        // 含独立段落的单元格由段落持有；外层 TD 不能再生成重复译文。
+        expect(candidates.some(candidate => candidate.element.id === 'rich-table-paragraph-cell')).toBe(false);
+        expect(sourceText).toContain('this practical guide');
+        expect(sourceText.match(/A paragraph inside a cell must be translated only once\./g)).toHaveLength(1);
+        expect(sourceText).not.toMatch(/KEEP_SOURCE_CODE|KEEP_BLOCK_CODE|Reply to|private reply|protected heading|display name|navigation|matching slot|near-miss/);
+        for (const id of ['comment-author', 'rich-pre', 'rich-button', 'rich-draft', 'rich-no-translate',
+            'outside-button', 'outside-heading', 'unscoped-slot', 'near-miss-body']) {
+            expect(core.resolve(document.getElementById(id)!.firstChild), id).toBeNull();
+        }
+        const cell = document.getElementById('rich-table-cell')!;
+        const link = document.getElementById('rich-link')!;
+        // 命中 inline code 可解析到包围正文，但代码本身不能进入翻译槽或被改写。
+        expect(core.resolve(protectedCodeText)?.element).toBe(cell);
+        const snapshot = createTranslationSourceSnapshot(cell as unknown as HTMLElement, core.shouldStayOriginal);
+        expect(snapshot.slots.map(slot => slot.source).join(' ')).not.toContain('KEEP_SOURCE_CODE');
+        const output = applyTranslationsToSnapshot(snapshot, snapshot.slots.map(() => '已翻译的阅读内容'));
+        expect(output).toContain('href="/r/example/wiki/"');
+        expect(output).toContain(originalCodeHTML);
+        expect(document.getElementById('rich-code')).toBe(protectedCode);
+        expect(protectedCode.firstChild).toBe(protectedCodeText);
+        expect(protectedCode.outerHTML).toBe(originalCodeHTML);
+        expect(link.getAttribute('href')).toBe('/r/example/wiki/');
+        expect(document.getElementById('rich-link')).toBe(link);
+        expect(document.body.innerHTML).toBe(before);
+    });
+
+    it.each([
+        ['slot', 'slot="comment"'],
+        ['rtjson', 'id="t1_nested-comment-rtjson-content"'],
+    ])('Reddit %s 评论表格、列表和引用中的独立段落保留全文与悬浮边界', (_name, marker) => {
+        const {document, core} = page(`<main><shreddit-comment><div ${marker}>
+            <table><thead><tr><th id="nested-th"><p id="head-one">A first descriptive table heading.</p><p id="head-two">A second descriptive table heading.</p></th></tr></thead>
+            <tbody><tr><td id="nested-td"><p id="body-one">The first paragraph has <a id="nested-link" href="/guide">a useful link</a>.</p>
+                <p id="body-two">The second paragraph keeps <code id="nested-code">PROTECTED_CODE</code> separately.</p>
+                <ul><li id="nested-li"><p id="list-one">The first list paragraph is independently readable.</p><p id="list-two">The second list paragraph is independently readable.</p></li></ul>
+                <blockquote id="nested-quote"><p id="quote-one">The first quoted paragraph remains readable.</p><p id="quote-two">The second quoted paragraph remains readable.</p></blockquote>
+                <div contenteditable="true"><p id="nested-editor">A private draft should remain protected.</p></div>
+            </td></tr><tr><td id="plain-cell">A plain cell remains an independent readable candidate.</td></tr>
+            <tr><td id="single-cell"><p id="single-paragraph">A single paragraph remains an independent readable candidate.</p></td></tr></tbody></table>
+        </div></shreddit-comment></main>`, 'https://www.reddit.com/r/example/comments/123/topic/');
+        const original = document.body.innerHTML;
+        const expected = ['head-one', 'head-two', 'body-one', 'body-two', 'list-one', 'list-two',
+            'quote-one', 'quote-two', 'plain-cell', 'single-paragraph'];
+        const candidates = core.discover(document);
+        expect(candidates.map(candidate => candidate.element.id).sort()).toEqual([...expected].sort());
+        for (const id of expected) {
+            const element = document.getElementById(id)!;
+            const resolved = core.resolve(element.firstChild);
+            expect(resolved?.element, id).toBe(element);
+            expect(candidates.filter(candidate => candidate.element === element), id).toHaveLength(1);
+        }
+        expect(core.resolve(document.getElementById('nested-editor')!.firstChild)).toBeNull();
+        expect(extractTranslationTextFromNodes(candidates.flatMap(candidate => candidate.nodes ?? [candidate.element]),
+            core.shouldStayOriginal)).not.toContain('PROTECTED_CODE');
+        expect(document.getElementById('nested-link')!.getAttribute('href')).toBe('/guide');
+        expect(document.body.innerHTML).toBe(original);
+    });
+
+    it.each(['slot="comment"', 'id="t1_mixed-comment-rtjson-content"'])(
+        'Reddit %s 表格单元格在子块前后的正文均可被全文和悬浮独立翻译', (marker) => {
+            const {document, core} = page(`<main><shreddit-comment><div ${marker}><table><tr><td id="mixed-cell">A readable introduction with <a id="mixed-link" href="/guide">an original link</a> and <code id="mixed-code">DO_NOT_SEND</code>.
+                <p id="mixed-child">The first independently readable paragraph.</p>
+                <p id="mixed-child-two">The second independently readable paragraph.</p>
+                A readable closing explanation with <strong>important details</strong>.</td></tr></table></div></shreddit-comment></main>`,
+            'https://www.reddit.com/r/example/comments/123/topic/');
+            const before = document.body.innerHTML;
+            const cell = document.getElementById('mixed-cell')!;
+            const intro = cell.firstChild!;
+            const tail = [...cell.childNodes].find(node => node.textContent?.includes('A readable closing explanation'))!;
+            const candidates = core.discover(document);
+            const runs = candidates.filter(candidate => candidate.element === cell && candidate.nodes);
+            expect(runs).toHaveLength(2);
+            const runSources = runs.map(candidate => extractTranslationTextFromNodes(candidate.nodes!, core.shouldStayOriginal));
+            expect(runSources[0]).toContain('A readable introduction with');
+            expect(runSources[0]).toContain('an original link');
+            expect(runSources[0]).not.toContain('DO_NOT_SEND');
+            expect(runSources[1]).toContain('A readable closing explanation');
+            expect(runSources[1]).toContain('important details');
+            expect(core.resolve(intro)?.nodes).toEqual(runs[0]!.nodes);
+            expect(core.resolve(tail)?.nodes).toEqual(runs[1]!.nodes);
+            for (const id of ['mixed-child', 'mixed-child-two']) {
+                const child = document.getElementById(id)!;
+                expect(candidates.filter(candidate => candidate.element === child)).toHaveLength(1);
+                expect(core.resolve(child.firstChild)?.element).toBe(child);
+            }
+            expect(document.getElementById('mixed-link')!.getAttribute('href')).toBe('/guide');
+            expect(document.getElementById('mixed-code')!.textContent).toBe('DO_NOT_SEND');
+            expect(document.body.innerHTML).toBe(before);
+        },
+    );
+
+    it.each([
+        ['slot="comment"', 'td'], ['slot="comment"', 'th'],
+        ['slot="comment"', 'li'], ['slot="comment"', 'blockquote'],
+        ['id="t1_nested-comment-rtjson-content"', 'td'], ['id="t1_nested-comment-rtjson-content"', 'th'],
+        ['id="t1_nested-comment-rtjson-content"', 'li'], ['id="t1_nested-comment-rtjson-content"', 'blockquote'],
+    ])('Reddit %s 的 %s 内容同时含 DIV、段落与行内文字时不遗漏正文', (marker, tag) => {
+        const opening = tag === 'td' || tag === 'th' ? '<table><tbody><tr>' : tag === 'li' ? '<ul>' : '';
+        const closing = tag === 'td' || tag === 'th' ? '</tr></tbody></table>' : tag === 'li' ? '</ul>' : '';
+        const {document, core} = page(`<main><shreddit-comment><div ${marker}>
+            ${opening}<${tag} id="container">An opening explanation with <a id="source-link" href="/guide">a practical guide</a>.
+                <div id="outer">The outer introduction provides useful background.
+                    <div id="inner">The nested explanation keeps <code id="protected-code">DO_NOT_TRANSLATE</code> safe.</div>
+                    <p id="inner-paragraph">A paragraph inside the outer block remains separate.</p>
+                    The outer conclusion remains readable.
+                    <button id="protected-button"><div>Do not translate this action.</div></button>
+                    <div contenteditable="true" id="protected-editor"><p>Do not translate this draft.</p></div>
+                </div>
+                <p id="peer">The peer paragraph remains independently readable.</p>
+                A final explanation follows the paragraph.</${tag}>${closing}
+        </div><div id="outside-container"><div id="outside-body">Comment metadata should remain unchanged.</div></div></shreddit-comment>
+        <div slot="comment"><div id="unscoped-body">An unrelated page section remains unchanged.</div></div></main>`,
+        'https://www.reddit.com/r/example/comments/123/topic/');
+        const before = document.body.innerHTML;
+        const candidates = core.discover(document);
+        const sources = candidates.map(candidate => extractTranslationTextFromNodes(candidate.nodes ?? [candidate.element], core.shouldStayOriginal));
+        const required = [
+            'An opening explanation with a practical guide .',
+            'The outer introduction provides useful background.',
+            'The nested explanation keeps  safe.',
+            'A paragraph inside the outer block remains separate.',
+            'The outer conclusion remains readable.',
+            'The peer paragraph remains independently readable.',
+            'A final explanation follows the paragraph.',
+        ];
+        expect(candidates).toHaveLength(required.length);
+        for (const text of required) expect(sources.filter(source => source.replace(/\s+/gu, ' ').trim() === text.replace(/\s+/gu, ' ').trim()), text).toHaveLength(1);
+        expect(sources.join(' ')).not.toMatch(/DO_NOT_TRANSLATE|Do not translate this action|Do not translate this draft/);
+        for (const id of ['outer', 'inner', 'inner-paragraph', 'peer']) {
+            const element = document.getElementById(id)!;
+            const node = [...element.childNodes].find(child => child.nodeType === 3 && child.textContent?.trim())!;
+            const hover = core.resolve(node);
+            expect(hover, id).not.toBeNull();
+            const hoverSource = extractTranslationTextFromNodes(hover!.nodes ?? [hover!.element], core.shouldStayOriginal).replace(/\s+/gu, ' ').trim();
+            expect(required.map(text => text.replace(/\s+/gu, ' ').trim()), id).toContain(hoverSource);
+            expect(sources.filter(source => source.replace(/\s+/gu, ' ').trim() === hoverSource), id).toHaveLength(1);
+        }
+        expect(core.resolve(document.querySelector('#protected-button div')!.firstChild)).toBeNull();
+        expect(core.resolve(document.querySelector('#protected-editor p')!.firstChild)).toBeNull();
+        expect(core.resolve(document.getElementById('outside-body')!.firstChild)).toBeNull();
+        expect(core.resolve(document.getElementById('unscoped-body')!.firstChild)).toBeNull();
+        expect(document.querySelector('#source-link')!.getAttribute('href')).toBe('/guide');
+        expect(document.body.innerHTML).toBe(before);
+    });
+
+    it.each(['slot="comment"', 'id="t1_dynamic-comment-rtjson-content"'])(
+        'Reddit %s 的单个 DIV 及动态替换 DIV 重新发现与悬浮一致', (marker) => {
+            const {document, core} = page(`<main><shreddit-comment><div ${marker}><table><tbody><tr><td id="dynamic-container">
+                <div id="initial-div">The initial independent explanation remains complete.</div>
+            </td></tr></tbody></table></div></shreddit-comment></main>`, 'https://www.reddit.com/r/example/comments/123/topic/');
+            const container = document.getElementById('dynamic-container')!;
+            const initial = document.getElementById('initial-div')!;
+            let candidates = core.discover(document);
+            expect(candidates).toHaveLength(1);
+            expect(candidates[0]!.element).toBe(initial);
+            expect(extractTranslationTextFromNodes(candidates[0]!.nodes ?? [initial], core.shouldStayOriginal))
+                .toBe('The initial independent explanation remains complete.');
+            expect(core.resolve(initial.firstChild)?.element).toBe(initial);
+            initial.remove();
+            container.insertAdjacentHTML('beforeend', '<div id="replacement-div">The replacement independent explanation remains complete.</div>'
+                + '<p id="replacement-paragraph">The additional paragraph remains separate.</p>');
+            const replacement = document.getElementById('replacement-div')!;
+            const paragraph = document.getElementById('replacement-paragraph')!;
+            candidates = core.discover(document);
+            expect(candidates.map(candidate => candidate.element.id).sort()).toEqual(['replacement-div', 'replacement-paragraph']);
+            expect(core.resolve(initial.firstChild)).toBeNull();
+            expect(core.resolve(replacement.firstChild)?.element).toBe(replacement);
+            expect(core.resolve(paragraph.firstChild)?.element).toBe(paragraph);
+            replacement.remove();
+            expect(core.discover(document).map(candidate => candidate.element.id)).toEqual(['replacement-paragraph']);
+            expect(core.resolve(replacement.firstChild)).toBeNull();
+        },
+    );
+
+    it('Reddit 普通评论富文本在正文标记变化和动态新增后重新验证候选', () => {
+        const {document, core} = page('<main><shreddit-comment><div id="t1_dynamic-comment-rtjson-content">'
+            + '<h3 id="dynamic-heading">A dynamically loaded section remains readable.</h3></div></shreddit-comment></main>',
+        'https://www.reddit.com/r/example/comments/123/topic/');
+        const body = document.getElementById('t1_dynamic-comment-rtjson-content')!;
+        const heading = document.getElementById('dynamic-heading')!;
+        expect(core.discover(document).map(candidate => candidate.element.id)).toEqual(['dynamic-heading']);
+        expect(core.resolve(heading.firstChild)?.element).toBe(heading);
+        body.removeAttribute('id');
+        expect(core.discover(document)).toEqual([]);
+        expect(core.resolve(heading.firstChild)).toBeNull();
+        body.setAttribute('slot', 'comment');
+        body.insertAdjacentHTML('beforeend', '<table><tr><td id="dynamic-cell">Another readable comparison loaded later.</td></tr></table>');
+        const cell = document.getElementById('dynamic-cell')!;
+        expect(core.discover(body).map(candidate => candidate.element.id)).toEqual(['dynamic-heading', 'dynamic-cell']);
+        expect(core.resolve(cell.firstChild)?.element).toBe(cell);
+        body.remove();
+        expect(core.discover(document)).toEqual([]);
+    });
+
+    it.each(['/search/?q=language&type=posts', '/r/languagelearning/search/?q=reading&type=comments'])(
+        'Reddit 搜索 %s 在 focus 范围发现 SDUI 标题和评论，保护元数据与操作', (pathname) => {
+            const fixture = readFileSync(new URL('./fixtures/translation-pages/reddit-search.html', import.meta.url), 'utf8');
+            const {document} = parseHTML(fixture);
+            const core = createTranslationCore({url: new URL(pathname, 'https://www.reddit.com')});
+            const expected = ['search-title', 'search-comment', 'comment-first', 'comment-second', 'comment-list'];
+            const before = document.body.innerHTML;
+            const candidates = core.discover(document);
+            expect(candidates.map(candidate => candidate.element.id)).toEqual(expected);
+            for (const id of expected) {
+                const owner = document.getElementById(id)!;
+                expect(core.resolve(owner.firstChild)).toMatchObject({element: owner, adapterId: 'reddit'});
+            }
+            expect(core.resolve(document.querySelector('#search-title mark')!.firstChild)?.element.id).toBe('search-title');
+            expect(core.resolve(document.querySelector('#search-comment mark')!.firstChild)?.element.id).toBe('search-comment');
+            for (const selector of ['nav a', 'button', 'input', '#post-metadata a', '#author', 'faceplate-timeago',
+                '#search-heading', '#result-label', '#sidebar p']) {
+                for (const element of document.querySelectorAll(selector)) {
+                    expect(core.resolve(element.firstChild ?? element), selector).toBeNull();
+                }
+            }
+            const sources = candidates.map(candidate => extractTranslationText(candidate.element, core.shouldStayOriginal));
+            expect(sources.join('\n')).not.toMatch(/KEEP_ORIGINAL_CODE|Upvote|Share|Reply|Show more|u\/example|r\/languagelearning|hours ago/);
+            expect(document.body.innerHTML).toBe(before);
+
+            const late = document.createElement('article');
+            late.setAttribute('data-testid', 'sdui-post-unit');
+            late.innerHTML = '<a href="/r/example/comments/late/"><span id="late-title" data-testid="post-title-text">A newly loaded search result about daily reading</span></a><button>Share</button>';
+            document.querySelector('main')!.append(late);
+            expect(core.discover(late).map(candidate => candidate.element.id)).toEqual(['late-title']);
+            const title = late.querySelector('#late-title')!;
+            title.removeAttribute('data-testid');
+            expect(core.resolve(title.firstChild)).toBeNull();
+            title.setAttribute('data-testid', 'post-title-text');
+            expect(core.resolve(title.firstChild)?.element).toBe(title);
+            late.remove();
+            expect(core.discover(document).map(candidate => candidate.element.id)).toEqual(expected);
+        },
+    );
+
+    it.each(['/user/example/', '/user/example/comments/', '/u/example/'])(
+        'Reddit 用户主页 %s 发现父帖标题、分块评论与裸正文，保留普通帖子边界', (pathname) => {
+            const fixture = readFileSync(new URL('./fixtures/translation-pages/reddit-profile.html', import.meta.url), 'utf8');
+            const {document} = parseHTML(fixture);
+            const core = createTranslationCore({url: new URL(pathname, 'https://www.reddit.com')});
+            const expected = ['profile-title', 'profile-comment', 'profile-title-second', 'profile-comment-second',
+                'profile-comment-third', 'profile-comment-list', 'profile-comment-quote', 'profile-comment-heading',
+                'profile-title-bare', 't1_bare-post-rtjson-content', 'ordinary-title', 'ordinary-body', 'ordinary-comment'];
+            const before = document.body.innerHTML;
+            const candidates = core.discover(document);
+            expect(candidates.map(candidate => candidate.element.id)).toEqual(expected);
+            for (const id of expected) {
+                const owner = document.getElementById(id)!;
+                expect(core.resolve(owner.firstChild)).toMatchObject({element: owner, adapterId: 'reddit'});
+            }
+            for (const [selector, id] of [
+                ['#profile-title-emphasis', 'profile-title'], ['#profile-source-link', 'profile-comment-second'],
+                ['#profile-comment-emphasis', 'profile-comment-third'], ['#profile-bare-emphasis', 't1_bare-post-rtjson-content'],
+                ['#profile-bare-link', 't1_bare-post-rtjson-content'],
+            ]) {
+                expect(core.resolve(document.querySelector(selector!)!.firstChild)?.element.id, selector).toBe(id);
+            }
+            for (const selector of ['#profile-navigation a', 'button', '.metadata a', 'faceplate-timeago',
+                '#profile-heading', '#profile-sidebar h2', '#profile-sidebar p']) {
+                for (const element of document.querySelectorAll(selector)) {
+                    expect(core.resolve(element.firstChild ?? element), selector).toBeNull();
+                }
+            }
+            const sources = candidates.map(candidate => extractTranslationTextFromNodes(
+                candidate.nodes ?? [candidate.element], core.shouldStayOriginal));
+            expect(sources.join('\n')).not.toMatch(/KEEP_ORIGINAL_CODE|Reddit Home|Share|Reply|Show more|u\/example|r\/languagelearning|hours ago|About this user/);
+            expect(sources.filter(source => source.includes('Compare the original meaning'))).toHaveLength(1);
+            expect(sources.filter(source => source.includes('Start with familiar topics'))).toHaveLength(1);
+            expect(document.body.innerHTML).toBe(before);
+        },
+    );
+
+    it('Reddit 用户主页动态评论拆分直接文本与嵌套段落，替换和移除后不复用旧候选', () => {
+        const {document, core} = page('<main></main>', 'https://www.reddit.com/user/example/comments/');
+        const card = document.createElement('shreddit-profile-comment');
+        card.innerHTML = '<h2 class="inline-block m-0"><a class="rpl" id="late-profile-title" href="/r/example/comments/late/">A recently loaded parent discussion</a></h2>'
+            + '<div class="md" id="t1_late-post-rtjson-content"><span id="late-profile-intro">A direct introduction before the paragraph.</span>'
+            + '<p id="late-profile-paragraph">A nested paragraph remains an independent translation.</p>'
+            + '<span id="late-profile-after">A direct conclusion after the paragraph.</span></div><button>Reply</button>';
+        document.querySelector('main')!.append(card);
+        const sources = core.discover(card).map(candidate => extractTranslationTextFromNodes(
+            candidate.nodes ?? [candidate.element], core.shouldStayOriginal));
+        expect(sources).toHaveLength(4);
+        expect(sources).toEqual(expect.arrayContaining(['A recently loaded parent discussion', 'A direct introduction before the paragraph.',
+            'A nested paragraph remains an independent translation.', 'A direct conclusion after the paragraph.']));
+        expect(core.resolve(card.querySelector('#late-profile-intro')!.firstChild)?.nodes?.length).toBeGreaterThan(0);
+        expect(core.resolve(card.querySelector('#late-profile-paragraph')!.firstChild)?.element.id).toBe('late-profile-paragraph');
+        expect(core.resolve(card.querySelector('#late-profile-after')!.firstChild)?.nodes?.length).toBeGreaterThan(0);
+        const body = card.querySelector('[id$="-post-rtjson-content"]')!;
+        body.removeAttribute('id');
+        expect(core.resolve(body.querySelector('p')!.firstChild)).toBeNull();
+        body.setAttribute('id', '-post-rtjson-content');
+        body.innerHTML = '<p id="replacement-profile-comment">The host replaced the previous comment body.</p>';
+        expect(core.discover(card).map(candidate => candidate.element.id)).toEqual(['late-profile-title', 'replacement-profile-comment']);
+        card.remove();
+        expect(core.discover(document)).toEqual([]);
+    });
+
     it.each(['content', 'all'] as const)('Reddit %s 范围不叠加外部译文，也不吞掉未翻译的相邻正文', (scope) => {
         const {document} = page(`<main><shreddit-post>
             <h1 slot="title" id="translated-title">A model with strong potential
@@ -2053,6 +3119,71 @@ describe('translation candidate core', () => {
         expect(core.resolveAtPoint(document, 10, 20)).toBeNull();
     });
 
+    it.each(['content', 'all'] as const)('protects GitHub repository breadcrumb and author identities in %s scope', scope => {
+        // Public /Niko1221/Strata/pulls DOM observed on 2026-11-13; hashed classes are deliberately omitted.
+        const {document} = page(`
+            <header><nav data-component="Breadcrumbs" aria-label="Breadcrumbs"><ol>
+                <li><a id="owner" data-component="Breadcrumbs.Item" href="/Niko1221"><span>Niko1221</span></a></li>
+                <li><a id="repository" data-component="Breadcrumbs.Item" href="/Niko1221/Strata"><span>Strata</span></a></li>
+            </ol></nav><nav><a id="code" href="/Niko1221/Strata">Code</a><a id="pulls" href="/Niko1221/Strata/pulls">Pull requests</a></nav></header>
+            <main><h3><a id="title" data-testid="listitem-title-link" href="/Niko1221/Strata/pull/1">Improve the translation of repository discussions</a></h3>
+                <ul data-listview-component="items-list"><li id="identities"><a id="pr-author" data-testid="author-filter-link" href="/Niko1221/Strata/pulls?author=FixtureAuthor"><span>Fixture Author</span></a>
+                    <a id="profile-user" data-hovercard-type="user" href="/FixtureUser">Fixture User</a>
+                    <a id="profile-org" data-hovercard-type="organization" href="/FixtureOrg">Fixture Organization</a>
+                    <a id="profile-repo" data-hovercard-type="repository" href="/FixtureOrg/FixtureRepo">Fixture Repository</a>
+                    <a id="missing-href" data-hovercard-type="user">A readable example without a user destination</a></li></ul>
+                <article class="markdown-body"><p id="prose">A readable explanation links to <a id="reading-link" href="/Niko1221">the project author</a>.</p>
+                <p><a id="body-profile" data-hovercard-type="user" href="/Niko1221">An ordinary reading link inside the discussion</a></p>
+                <header><nav data-component="Breadcrumbs"><a id="example" data-component="Breadcrumbs.Item" href="/example">A breadcrumb example inside a discussion remains readable</a></nav></header></article>
+            </main>
+        `, 'https://github.com/Niko1221/Strata/pulls');
+        const core = createTranslationCore({url: new URL('https://github.com/Niko1221/Strata/pulls'), scope});
+        const before = new TranslationCandidateCore({url: core.url, scope,
+            adapters: core.adapters.filter(adapter => adapter.id !== 'github-repository-identity')});
+        expect(before.shouldStayOriginal(document.getElementById('owner')!)).toBe(false);
+        const header = document.querySelector<HTMLElement>('header')!;
+        const original = header.outerHTML;
+        const checkIdentity = (id: string) => {
+            const element = document.getElementById(id)!;
+            for (const target of [element, ...element.querySelectorAll('*')]) {
+                expect(core.shouldStayOriginal(target), id).toBe(true);
+                expect(core.shouldOmitFromTranslation(target), id).toBe(true);
+                expect(core.shouldIgnoreMutation(target), id).toBe(true);
+                expect(core.resolve(target.firstChild), id).toBeNull();
+            }
+            expect(core.discover(element), id).toEqual([]);
+        };
+        checkIdentity('owner');
+        checkIdentity('repository');
+        checkIdentity('pr-author');
+        const identities = document.querySelector<HTMLElement>('#identities')!;
+        const identitySnapshot = createTranslationSourceSnapshot(identities, core.shouldStayOriginal, undefined, undefined, core.shouldOmitFromTranslation);
+        expect(identitySnapshot.slots.map(slot => slot.source).join(' ')).not.toContain('Fixture Author');
+        for (const id of ['code', 'pulls', 'reading-link', 'profile-user', 'profile-org', 'profile-repo', 'body-profile', 'missing-href', 'example']) {
+            expect(core.shouldStayOriginal(document.getElementById(id)!), id).toBe(false);
+        }
+        for (const id of ['title', 'prose']) {
+            const element = document.getElementById(id)!;
+            expect(core.discover(document).some(candidate => candidate.element.contains(element)), id).toBe(true);
+            expect(core.resolve(element.firstChild)?.element.contains(element), id).toBe(true);
+        }
+        for (let pass = 0; pass < 2; pass += 1) {
+            const snapshot = createTranslationSourceSnapshot(header, core.shouldStayOriginal, undefined, undefined, core.shouldOmitFromTranslation);
+            const source = snapshot.slots.map(slot => slot.source).join(' ');
+            expect(source).not.toContain('Niko1221');
+            expect(source).not.toContain('Strata');
+            applyTranslationsToSnapshot(snapshot, snapshot.slots.map(() => '导航译文'));
+            expect(header.outerHTML).toBe(original);
+        }
+        header.querySelector('ol')!.insertAdjacentHTML('beforeend', '<li><a id="new-owner" data-component="Breadcrumbs.Item" href="/NewOwner"><span>New Owner</span></a></li>');
+        checkIdentity('new-owner');
+        document.querySelector('#repository span')!.textContent = 'AnotherRepository';
+        checkIdentity('repository');
+        expect(document.getElementById('repository')!.getAttribute('href')).toBe('/Niko1221/Strata');
+        const elsewhere = createTranslationCore({url: new URL('https://example.com/article'), scope});
+        expect(elsewhere.shouldStayOriginal(document.getElementById('owner')!)).toBe(false);
+    });
+
     it('translates GitHub PR titles instead of pruning repository-content', () => {
         const {document, core} = page(`
             <main id="repo-content-pjax-container" class="repository-content">
@@ -2070,24 +3201,30 @@ describe('translation candidate core', () => {
         expect(core.resolve(title)?.element).toBe(title);
     });
 
-    it('保护 GitHub 仓库列表的任意技术标签和受控元数据，正文相同词仍可翻译', () => {
+    it.each([
+        ['legacy', 'ReposListItem-module__TopicsList__fixture', 'ReposListItem-module__LabelsContainer__fixture', ''],
+        ['current-small', 'TopicsList__XBoKUv SmallScreenOnly__KktHod', 'LabelsContainer__Bi_rOW', 'data-listview-component="items-list"'],
+        ['current-large', 'TopicsList__XBoKUv HideOnSmallScreen__zMyWHa', 'LabelsContainer__Bi_rOW', 'data-listview-component="items-list"'],
+    ])('保护 GitHub %s 仓库列表的任意技术标签和受控元数据，正文相同词仍可翻译', (_variant, topicsClass, metadataClass, listAttributes) => {
         const {document, core} = page(`
-            <main><ul><li id="repository">
+            <main><ul ${listAttributes}><li id="repository">
                 <div data-listview-item-title-container="true"><h3><a href="/example/compiler">Compiler</a></h3>
                     <span id="visibility" data-listview-item-visibility-label="true">Public</span></div>
                 <div id="description" class="repos-list-description">Java and Python support the new QuasarLang2027 compiler. Public APIs remain useful.</div>
-                <div id="topics" class="ReposListItem-module__TopicsList__fixture">
+                <div id="topics" class="${topicsClass}">
                     <a href="/search?q=topic%3Ajava"><span>Java</span></a>
                     <a href="/search?q=topic%3Apython"><span>Python</span></a>
                     <a href="/topics/quasarlang2027"><span>QuasarLang2027</span></a>
                 </div>
-                <div id="metadata" class="ReposListItem-module__LabelsContainer__fixture">
+                <div id="metadata" class="${metadataClass}">
                     <div class="ReposListItem-module__LanguageLabelContainer__fixture"><span class="ReposListItem-module__PrimaryLanguageName__fixture">Go</span></div>
                     <span>Apache License 2.0</span><a href="/example/compiler/forks">14k forks</a>
                 </div>
             </li></ul>
             <article class="markdown-body"><p id="prose">Learn <a href="/topics/java">Java</a> and <a href="/topics/python">Python</a> through public examples.</p></article>
             <div id="generic-topic-class" class="TopicsList">Java and Python are discussed here.</div>
+            <section><div class="TopicsList__XBoKUv"><p id="outside-topic-prose">Technical topics remain readable outside the repository list.</p></div>
+                <div class="LabelsContainer__Bi_rOW"><p id="outside-label-prose">Labels are explained in ordinary prose outside the repository list.</p></div></section>
             </main>
         `, 'https://github.com/orgs/example/repositories');
         const protectedRegions = ['visibility', 'topics', 'metadata'].map((id) => document.getElementById(id)!);
@@ -2113,6 +3250,12 @@ describe('translation candidate core', () => {
         expect(createTranslationSourceSnapshot(prose, core.shouldStayOriginal).slots.map(({source}) => source))
             .toEqual(['Learn', 'Java', 'and', 'Python', 'through public examples.']);
         expect(candidates.some(({element}) => element.id === 'generic-topic-class')).toBe(true);
+        for (const id of ['outside-topic-prose', 'outside-label-prose']) {
+            const prose = document.getElementById(id)!;
+            expect(core.shouldStayOriginal(prose)).toBe(false);
+            expect(core.shouldIgnoreMutation(prose)).toBe(false);
+            expect(candidates.some(({element}) => element === prose)).toBe(true);
+        }
         const translatedHTML = applyTranslationsToSnapshot(snapshot, snapshot.slots.map(() => '正文译文'));
         for (const region of protectedRegions) {
             expect(snapshot.clone.querySelector(`#${region.id}`)).toBeNull();
@@ -2156,6 +3299,107 @@ describe('translation candidate core', () => {
         metadata.querySelector('relative-time')!.textContent = '2 months ago';
         expect(core.discover(metadata)).toEqual([]);
         expect(metadata.outerHTML).toBe(before.replace('last month</relative-time>', '2 months ago</relative-time>'));
+    });
+
+    it('protects the native GitHub PR-list heading while retaining PR and Markdown titles and non-list pages', () => {
+        const {document, core} = page(`<main><react-app><div data-target="react-app.reactRoot"><meta name="react-app-name" content="pull-requests">
+            <header data-component="PageLayout.Header"><h1 id="list-heading" data-testid="header-title">All pull requests</h1></header>
+            <a id="pr-title" data-testid="listitem-title-link" href="/owner/repo/pull/1">Fix the translated paragraph layout</a>
+            <article class="markdown-body"><header data-component="PageLayout.Header"><h1 id="readme-title" data-testid="header-title">An article heading</h1></header><p id="body">A complete source paragraph.</p></article>
+            </div></react-app></main>`, 'https://github.com/owner/repo/pulls');
+        const heading = document.getElementById('list-heading')!, before = heading.outerHTML;
+        expect(core.shouldStayOriginal(heading)).toBe(true); expect(core.shouldIgnoreMutation(heading)).toBe(true);
+        expect(core.resolve(heading.firstChild)).toBeNull();
+        expect(core.discover(document).map(item => item.element.id)).toEqual(['pr-title', 'readme-title', 'body']);
+        expect(createTranslationSourceSnapshot(document.querySelector('main')!, core.shouldStayOriginal).slots.map(slot => slot.source).join(' ')).not.toContain('All pull requests');
+        expect(heading.outerHTML).toBe(before);
+        document.querySelector('meta')!.setAttribute('content', 'pull-request');
+        expect(core.shouldStayOriginal(heading)).toBe(false); expect(core.shouldIgnoreMutation(heading)).toBe(false);
+        expect(core.resolve(heading.firstChild)?.element).toBe(heading);
+    });
+
+    it('protects current GitHub PR list author and timestamp metadata without hiding nearby prose', () => {
+        const {document, core} = page(`
+            <main>
+                <ul data-listview-component="items-list">
+                    <li id="row"><div data-listview-item-title-container="true"><h3>
+                        <a id="current-title" data-testid="listitem-title-link" href="/FluentRead/FluentRead/pull/100"><span id="inside-title" data-testid="timestamp-container">A descriptive pull request title</span></a>
+                    </h3></div><div class="container__W45oI6 description__mZjLFE">
+                        <span id="metadata" data-testid="timestamp-container"><span aria-hidden="true">·</span>
+                            <a id="current-author" data-testid="author-filter-link" href="/FluentRead/FluentRead/pulls?author=ExampleUser">ExampleUser</a>
+                            <span> opened </span><relative-time id="current-time" datetime="2026-10-27T00:30:26Z">Oct 27, 2026</relative-time>
+                        </span><span id="association" data-testid="comment-author-association">Member</span>
+                    </div></li>
+                    <li><span id="timestamp-includes-title" data-testid="timestamp-container"><a id="wrapped-title" data-testid="listitem-title-link" href="/owner/repo/pull/4">A readable nested title</a></span></li>
+                    <li id="no-title"><span id="near-no-title" data-testid="timestamp-container"><a data-testid="author-filter-link">Readable author note</a><relative-time>yesterday</relative-time></span></li>
+                    <li><a data-testid="listitem-title-link" href="/owner/repo/pull/1">Another descriptive title</a><span id="near-no-author" data-testid="timestamp-container">Readable explanation<relative-time>yesterday</relative-time></span></li>
+                    <li><a data-testid="listitem-title-link" href="/owner/repo/pull/2">A third descriptive title</a><span id="temporarily-no-time" data-testid="timestamp-container"><a data-testid="author-filter-link">A readable author paragraph</a></span></li>
+                </ul>
+                <p id="ordinary" data-testid="timestamp-container">Ordinary prose remains readable and independently translatable.</p>
+                <article class="markdown-body"><ul data-listview-component="items-list"><li><a data-testid="listitem-title-link" href="/owner/repo/pull/3">A fourth descriptive title</a><span id="markdown-near" data-testid="timestamp-container"><a data-testid="author-filter-link">Readable markdown mention</a><relative-time>yesterday</relative-time></span></li></ul></article>
+            </main>
+        `, 'https://github.com/FluentRead/FluentRead/pulls');
+        const title = document.querySelector<HTMLElement>('#current-title')!;
+        const row = document.querySelector<HTMLElement>('#row')!;
+        const metadata = document.querySelector<HTMLElement>('#metadata')!;
+        const author = document.querySelector<HTMLElement>('#current-author')!;
+        const time = document.querySelector<HTMLElement>('#current-time')!;
+        const association = document.querySelector<HTMLElement>('#association')!;
+        const originalHTML = metadata.outerHTML, originalNodes = [...metadata.childNodes], originalHref = author.getAttribute('href');
+        const candidates = core.discover(document);
+        expect(candidates.some(({element}) => element === title)).toBe(true);
+        expect(core.resolve(title.querySelector('span')!.firstChild)).toMatchObject({element: title, adapterId: 'github'});
+        expect(candidates.some(({element}) => element.id === 'ordinary')).toBe(true);
+        const wrappedTitle = document.getElementById('wrapped-title')!;
+        expect(candidates.some(({element}) => element === wrappedTitle)).toBe(true);
+        expect(core.resolve(wrappedTitle.firstChild)).toMatchObject({element: wrappedTitle, adapterId: 'github'});
+        expect(core.shouldStayOriginal(association)).toBe(false);
+        for (const element of [metadata, ...metadata.querySelectorAll('*')]) {
+            expect(core.shouldStayOriginal(element)).toBe(true);
+            expect(core.shouldOmitFromTranslation(element)).toBe(true);
+            expect(core.shouldIgnoreMutation(element)).toBe(true);
+            expect(core.resolve(element.firstChild)).toBeNull();
+        }
+        expect(candidates.some(({element}) => element === metadata || metadata.contains(element))).toBe(false);
+        expect(createTranslationSourceSnapshot(row, core.shouldStayOriginal).slots.map(({source}) => source).join(' ')).not.toContain('ExampleUser');
+        for (const id of ['near-no-title', 'ordinary', 'markdown-near', 'inside-title', 'timestamp-includes-title']) {
+            const near = document.getElementById(id)!;
+            expect(core.shouldStayOriginal(near), id).toBe(false);
+            expect(core.shouldOmitFromTranslation(near), id).toBe(false);
+        }
+        const temporarilyNoAuthor = document.getElementById('near-no-author')!;
+        expect(core.shouldStayOriginal(temporarilyNoAuthor)).toBe(true);
+        expect(core.shouldIgnoreMutation(temporarilyNoAuthor)).toBe(true);
+        expect(core.discover(temporarilyNoAuthor)).toEqual([]);
+        const followingAuthor = author.nextSibling;
+        author.remove();
+        expect(core.shouldStayOriginal(metadata)).toBe(true);
+        expect(core.shouldIgnoreMutation(metadata)).toBe(true);
+        expect(core.discover(metadata)).toEqual([]);
+        metadata.insertBefore(author, followingAuthor);
+        const temporarilyNoTime = document.getElementById('temporarily-no-time')!;
+        expect(core.shouldStayOriginal(temporarilyNoTime)).toBe(true);
+        expect(core.shouldIgnoreMutation(temporarilyNoTime)).toBe(true);
+        expect(core.discover(temporarilyNoTime)).toEqual([]);
+        const followingTime = time.nextSibling;
+        time.remove();
+        expect(core.shouldStayOriginal(metadata)).toBe(true);
+        expect(core.shouldIgnoreMutation(metadata)).toBe(true);
+        expect(core.discover(metadata)).toEqual([]);
+        metadata.insertBefore(time, followingTime);
+        time.textContent = 'Oct 28, 2026';
+        author.textContent = 'AnotherUser';
+        expect(core.discover(metadata)).toEqual([]);
+        expect(core.shouldIgnoreMutation(time)).toBe(true);
+        expect(author.getAttribute('href')).toBe(originalHref);
+        expect([...metadata.childNodes]).toEqual(originalNodes);
+        expect(metadata.outerHTML).toBe(originalHTML.replace('ExampleUser</a>', 'AnotherUser</a>').replace('Oct 27, 2026</relative-time>', 'Oct 28, 2026</relative-time>'));
+        const clone = metadata.cloneNode(true) as HTMLElement;
+        clone.id = 'dynamic-metadata';
+        row.append(clone);
+        expect(core.shouldStayOriginal(clone)).toBe(true);
+        expect(core.shouldIgnoreMutation(clone)).toBe(true);
+        expect(core.discover(clone)).toEqual([]);
     });
 
     it('keeps GitHub issue-list labels and metadata original while translating titles', () => {
@@ -2212,9 +3456,11 @@ describe('translation candidate core', () => {
     });
 
     it.each([
-        ['10084', 'kikyoulg', 'on Dec 6, 2024'],
-        ['9414', 'Preston2jager', 'on Jan 24, 2024'],
-    ])('owns the current GitHub issue #%s anchor in full and hover translation while preserving metadata', (number, author, date) => {
+        ['10084', 'kikyoulg', 'on Dec 6, 2024', 'Description-module__container__fixture'],
+        ['9414', 'Preston2jager', 'on Jan 24, 2024', 'Description-module__container__fixture'],
+        ['10084', 'kikyoulg', 'on Dec 6, 2024', 'container__W45oI6'],
+        ['9414', 'Preston2jager', 'on Jan 24, 2024', 'container__W45oI6'],
+    ])('owns GitHub issue #%s anchor with %s/%s metadata in %s across full and hover translation', (number, author, date, metadataClass) => {
         const {document, core} = page(`
             <main><div data-testid="issues-list-surface"><ul><li id="modern-row">
                 <div class="Title-module__container__fixture" data-listview-item-title-container="true">
@@ -2227,7 +3473,7 @@ describe('translation candidate core', () => {
                     </button></span>
                 </div>
                 <div class="MainContent-module__container__fixture"><div class="MainContent-module__inner__fixture">
-                    <div id="modern-metadata" class="Description-module__container__fixture">
+                    <div id="modern-metadata" class="${metadataClass}">
                         <span id="modern-repo">Eugeny/tabby#${number}</span><span> · <button type="button" data-testid="author-filter-link"
                             class="IssueListItem-module__authorLink__fixture"><span class="prc-VisuallyHidden-VisuallyHidden-Q0qSB">Filter by author </span>${author}</button>
                             <span id="modern-opened">opened</span> <relative-time data-testid="issue-activity-timestamp">${date}</relative-time>
@@ -2307,6 +3553,23 @@ describe('translation candidate core', () => {
         const prose = document.getElementById('description-prose')!;
         expect(core.shouldStayOriginal(description)).toBe(false);
         expect(core.shouldIgnoreMutation(description)).toBe(false);
+        expect(core.discover(document).some(({element}) => element === prose)).toBe(true);
+        expect(core.resolve(prose.firstChild)?.element).toBe(prose);
+    });
+
+    it.each([
+        ['missing-author', 'https://github.com/Eugeny/tabby/issues', 'data-testid="issues-list-surface"', '', '<relative-time data-testid="issue-activity-timestamp">yesterday</relative-time>'],
+        ['missing-timestamp', 'https://github.com/Eugeny/tabby/issues', 'data-testid="issues-list-surface"', '<button data-testid="author-filter-link">Fixture Author</button>', ''],
+        ['outside-surface', 'https://github.com/Eugeny/tabby/issues', '', '<button data-testid="author-filter-link">Fixture Author</button>', '<relative-time data-testid="issue-activity-timestamp">yesterday</relative-time>'],
+        ['other-host', 'https://example.test/issues', 'data-testid="issues-list-surface"', '<button data-testid="author-filter-link">Fixture Author</button>', '<relative-time data-testid="issue-activity-timestamp">yesterday</relative-time>'],
+    ])('keeps current metadata-container lookalike prose readable at %s', (_variant, url, surfaceAttributes, author, timestamp) => {
+        const {document, core} = page(`<main><div ${surfaceAttributes}><div id="lookalike" class="container__W45oI6">
+            <p id="lookalike-prose">The author opened a readable description with ordinary metadata words.</p>
+            <span>${author}${timestamp}</span></div></div></main>`, url);
+        const container = document.getElementById('lookalike')!;
+        const prose = document.getElementById('lookalike-prose')!;
+        expect(core.shouldStayOriginal(container)).toBe(false);
+        expect(core.shouldIgnoreMutation(container)).toBe(false);
         expect(core.discover(document).some(({element}) => element === prose)).toBe(true);
         expect(core.resolve(prose.firstChild)?.element).toBe(prose);
     });
@@ -2814,6 +4077,26 @@ describe('translation candidate core', () => {
         }
     });
 
+    it('最短字符阈值以空白归一后的 UTF-16 长度计算，同时保留标识符和时间过滤', () => {
+        try {
+            setMinimumTranslationTextLength(6);
+            expect(isMeaningfulTranslationText('  Go   now  ')).toBe(true);
+            expect(isMeaningfulTranslationText('  Go  ')).toBe(false);
+            expect(isMeaningfulTranslationText('12:30 UTC')).toBe(false);
+            expect(isMeaningfulTranslationText('https://example.test')).toBe(false);
+            setMinimumTranslationTextLength(2);
+            expect(isMeaningfulTranslationText('你好')).toBe(true);
+            expect(isMeaningfulTranslationText('𝒜')).toBe(false);
+            expect(isMeaningfulTranslationText('𝒜𝒞')).toBe(true);
+            setMinimumTranslationTextLength(1);
+            expect(isMeaningfulTranslationText('')).toBe(false);
+            expect(isMeaningfulTranslationText('a')).toBe(false);
+            expect(isMeaningfulTranslationText('Go')).toBe(true);
+        } finally {
+            setMinimumTranslationTextLength(2);
+        }
+    });
+
     it('长正文的可读性判断不收集与正文长度相同的字母结果数组', () => {
         const match = String.prototype.match;
         let largestLetterArray = 0;
@@ -3030,6 +4313,45 @@ describe('translation candidate core', () => {
         Object.defineProperty(document, 'caretPositionFromPoint', {configurable: true, value: () => ({offsetNode: article.firstChild})});
         expect(core.resolveAtPoint(document, 10, 20)?.element).toBe(article);
         expect(core.discover(document.body).some(candidate => candidate.element === editor)).toBe(false);
+    });
+
+    it('reads each hover hit stack once and observes changed content on the next call', () => {
+        const {document, core} = page('<div id="host"></div><p id="next">Updated ordinary reading text.</p>');
+        const host = document.querySelector('#host')!;
+        const shadow = host.attachShadow({mode: 'open'});
+        shadow.innerHTML = '<p id="target">Original shadow reading text.</p>';
+        const target = shadow.querySelector('#target')!;
+        const next = document.querySelector('#next')!;
+        const documentHit = vi.fn(() => [host, document.body]);
+        const shadowHit = vi.fn(() => [target]);
+        Object.defineProperty(document, 'elementsFromPoint', {configurable: true, value: documentHit});
+        Object.defineProperty(shadow, 'elementsFromPoint', {configurable: true, value: shadowHit});
+        expect(core.resolveAtPoint(document, 10, 20)?.element).toBe(target);
+        expect(documentHit).toHaveBeenCalledTimes(1);
+        expect(shadowHit).toHaveBeenCalledTimes(1);
+
+        documentHit.mockImplementation(() => [next, document.body]);
+        host.remove();
+        expect(core.resolveAtPoint(document, 10, 20)?.element).toBe(next);
+        expect(documentHit).toHaveBeenCalledTimes(2);
+        expect(shadowHit).toHaveBeenCalledTimes(1);
+
+        next.setAttribute('contenteditable', 'true');
+        expect(core.resolveAtPoint(document, 10, 20)).toBeNull();
+        expect(documentHit).toHaveBeenCalledTimes(3);
+    });
+
+    it('discovers an aliased shadow tree once without duplicating translation owners', () => {
+        const {document, core} = page('<div id="host"></div><div id="alias"></div>');
+        const shadow = document.querySelector('#host')!.attachShadow({mode: 'open'});
+        shadow.innerHTML = '<p id="target">Readable shadow content.</p>';
+        Object.defineProperty(document.querySelector('#alias')!, 'shadowRoot', {value: shadow});
+        const target = shadow.querySelector('#target')!;
+        const before = shadow.innerHTML;
+        const steps = [...core.discoverSteps(document)];
+        expect(steps.filter(step => step.element === target && step.phase === 'enter')).toHaveLength(1);
+        expect(steps.filter(step => step.candidate?.element === target)).toHaveLength(1);
+        expect(shadow.innerHTML).toBe(before);
     });
 
     it('keeps shadow editors opaque while preserving visible button input labels', () => {
@@ -3388,6 +4710,9 @@ describe('translation candidate core', () => {
 
     it('guards extreme text ancestry and layout edge cases without provider work', () => {
         const {document, core} = page('<main><div id="root"></div></main>');
+        const shallow = document.createElement('p'); shallow.textContent = 'A readable source paragraph survives absent discovery roots.'; document.body.append(shallow);
+        const sparseRoots = new Array<Node>(2); sparseRoots[1] = shallow;
+        expect(hasMeaningfulTranslationTextInNodes(sparseRoots)).toBe(true);
         const root = document.querySelector('#root')!;
         let parent = root;
         for (let index = 0; index < maxComposedAncestorDepth + 2; index += 1) {
@@ -3509,6 +4834,49 @@ describe('translation candidate core', () => {
 });
 
 describe('X 动态正文候选形态回归', () => {
+    it('excludes engagement counts while keeping post text and adjacent prose readable', () => {
+        const {document, core} = page(`
+            <main><article id="post">
+                <div id="body" data-testid="tweetText">The Moon shines above our planet.</div>
+                <p id="nearby">The neighboring explanation remains readable.</p>
+                <div id="engagement">
+                    <div data-engagement-action="reply"><a href="/compose/post"><span>318</span></a></div>
+                    <div data-engagement-action="retweet"><button><span>1万</span></button></div>
+                    <div data-engagement-action="like"><button><span>2.2万</span></button></div>
+                    <div><div><div data-engagement-action="bookmark"><button><span>430</span></button></div></div></div>
+                </div>
+                <div id="other"><div data-engagement-action="reply">A readable reply explanation.</div></div>
+            </article></main>
+        `, 'https://x.com/NASA/status/1571977394151383042');
+        const body = document.getElementById('body')!;
+        const nearby = document.getElementById('nearby')!;
+        const engagement = document.getElementById('engagement')!;
+        const reply = engagement.querySelector('[data-engagement-action="reply"] span')!;
+        const candidates = core.discover(document);
+        expect(candidates.some(candidate => candidate.element === body)).toBe(true);
+        expect(candidates.some(candidate => candidate.element === nearby)).toBe(true);
+        expect(candidates.some(candidate => candidate.element === engagement || engagement.contains(candidate.element))).toBe(false);
+        expect(core.resolve(reply.firstChild)).toBeNull();
+        expect(core.resolve(body.firstChild)?.element).toBe(body);
+        expect(core.resolve(nearby.firstChild)?.element).toBe(nearby);
+        expect(core.shouldStayOriginal(engagement)).toBe(true);
+        expect(core.shouldStayOriginal(document.getElementById('other')!)).toBe(false);
+        expect(core.resolve(document.querySelector('#other [data-engagement-action="reply"]')!.firstChild)).not.toBeNull();
+        const articleSource = extractTranslationText(document.getElementById('post')!, core.shouldStayOriginal);
+        expect(articleSource).toContain('The Moon shines above our planet.');
+        expect(articleSource).toContain('The neighboring explanation remains readable.');
+        expect(articleSource).not.toMatch(/318|1万|2\.2万|430/u);
+
+        const replyAction = engagement.querySelector('[data-engagement-action="reply"]')!;
+        const nextSibling = replyAction.nextSibling;
+        replyAction.remove();
+        expect(core.shouldStayOriginal(engagement)).toBe(false);
+        expect(core.discover(document).some(candidate => candidate.element === engagement || engagement.contains(candidate.element))).toBe(true);
+        engagement.insertBefore(replyAction, nextSibling);
+        expect(core.shouldStayOriginal(engagement)).toBe(true);
+        expect(core.discover(document).some(candidate => candidate.element === engagement || engagement.contains(candidate.element))).toBe(false);
+    });
+
     it('含 emoji 与链接的 tweetText 仍由 X 适配器作为原子 owner，不 materialize synthetic run', () => {
         const {document, core} = page(`
             <article data-testid="tweet">
@@ -3691,6 +5059,168 @@ describe('explicit source line breaks', () => {
         expect(core.discover(document)).toEqual([]);
         expect(core.resolve(paragraph)).toBeNull();
     });
+
+    it('splits explicit splitOnBr targets on inline containers such as td > font', () => {
+        const {document} = parseHTML(`<html><body><table><tbody><tr><td id="cell">
+            <img src="title.gif" alt="Title"><br><br>
+            <font id="essay" size="2" face="verdana">
+                First paragraph with <a id="link" href="/note">a reference link</a>.<br><br>
+                <b>Second paragraph</b> keeps inline formatting.<br><br>
+                <code>skip()</code><br><br>
+                Third paragraph concludes the essay.
+            </font>
+        </td></tr></tbody></table></body></html>`);
+        const core = new TranslationCandidateCore({url: new URL('https://inline-lines.test'), adapters: [
+            createDeclarativeAdapter({id: 'inline-lines', hosts: ['inline-lines.test'], targets: [
+                {selector: 'td > font:has(> br)', match: 'closest', reason: 'inline-source-lines', atomic: true, splitOnBr: true},
+            ]}),
+        ]});
+        const font = document.getElementById('essay')!;
+        const candidates = core.discover(document);
+        expect(candidates).toHaveLength(3);
+        expect(candidates.every(candidate => candidate.element === font && candidate.sourceLine === true && candidate.adapterId === 'inline-lines')).toBe(true);
+        expect(candidates.map(candidate => extractTranslationTextFromNodes(candidate.nodes!))).toEqual([
+            'First paragraph with a reference link .',
+            'Second paragraph keeps inline formatting.',
+            'Third paragraph concludes the essay.',
+        ]);
+        expect(core.resolve(document.getElementById('link')!.firstChild)?.nodes).toEqual(candidates[0]!.nodes);
+        expect(core.resolve(font.querySelector('b')!.firstChild)?.nodes).toEqual(candidates[1]!.nodes);
+        expect(core.resolve(font.querySelector('br'))).toBeNull();
+        expect(core.resolve(font.querySelector('code')!.firstChild)).toBeNull();
+    });
+});
+
+describe('generic legacy double-br paragraph splitting', () => {
+    it('splits inline font/span wrappers and block containers with three or more double-br paragraphs without duplicating ancestors', () => {
+        const {document} = parseHTML(`<html><body>
+            <table><tbody><tr><td id="cell">
+                <img src="hero.gif" alt=""><br><br>
+                <font id="essay" size="2">
+                    Opening paragraph line one<br>line two stays together.
+                    <br><!-- spacer --><br>
+                    Second paragraph with <a id="inline-link" href="/ref">short link</a> and <b>bold</b>.
+                    <br>
+                    <br>
+                    Third paragraph ends cleanly.
+                </font>
+            </td></tr></tbody></table>
+            <div id="div-wrapper"><span id="span-essay">
+                Alpha paragraph text.<br><br>
+                Beta paragraph with <a id="div-link" href="/beta">beta</a>.<br><br>
+                Gamma paragraph text.
+            </span></div>
+            <div id="direct-block">
+                Block paragraph one.<br><br>
+                Block paragraph two.<br><br>
+                Block paragraph three.
+            </div>
+        </body></html>`);
+        const core = new TranslationCandidateCore({url: new URL('https://legacy-generic.test/essay.html')});
+        const font = document.getElementById('essay')!;
+        const span = document.getElementById('span-essay')!;
+        const directBlock = document.getElementById('direct-block')!;
+        const candidates = core.discover(document);
+
+        const fontRuns = candidates.filter(candidate => candidate.element === font);
+        expect(fontRuns).toHaveLength(3);
+        expect(fontRuns.every(candidate => candidate.sourceLine === true && candidate.kind === 'content')).toBe(true);
+        expect(fontRuns.map(candidate => extractTranslationTextFromNodes(candidate.nodes!))).toEqual([
+            'Opening paragraph line one line two stays together.',
+            'Second paragraph with short link and bold .',
+            'Third paragraph ends cleanly.',
+        ]);
+        expect(candidates.some(candidate => candidate.element.id === 'cell')).toBe(false);
+
+        const spanRuns = candidates.filter(candidate => candidate.element === span);
+        expect(spanRuns).toHaveLength(3);
+        expect(candidates.some(candidate => candidate.element.id === 'div-wrapper' || candidate.element.id === 'div-link')).toBe(false);
+
+        const blockRuns = candidates.filter(candidate => candidate.element === directBlock);
+        expect(blockRuns).toHaveLength(3);
+
+        // 悬浮与全文共享相同分段；命中 <br> 或外层单元格不会回退吞并整篇正文。
+        expect(core.resolve(document.getElementById('inline-link')!.firstChild)?.nodes).toEqual(fontRuns[1]!.nodes);
+        expect(core.resolve(document.getElementById('div-link')!.firstChild)?.nodes).toEqual(spanRuns[1]!.nodes);
+        expect(core.resolve(font.querySelectorAll('br')[1])).toBeNull();
+        expect(core.resolve(document.getElementById('cell')!.querySelector('img'))).toBeNull();
+        expect(core.resolve(directBlock.querySelector('br'))).toBeNull();
+    });
+
+    it('keeps short two-paragraph double-br blocks, non-wrapper inline tags, over-budget nodes, and focus sites intact', () => {
+        const {document} = parseHTML(`<html><body>
+            <div id="two-para">First paragraph.<br><br>Second paragraph.</div>
+            <div id="leading-trailing"><br><br>Only one real paragraph.<br><br></div>
+            <div id="single-br">Line one.<br>Line two.<br>Line three.<br>Line four.</div>
+            <p><em id="non-wrapper">First.<br><br>Second.<br><br>Third.</em></p>
+            <button id="btn"><font id="btn-font">First.<br><br>Second.<br><br>Third.</font></button>
+            <nav id="nav-block"><font id="nav-font">First nav.<br><br>Second nav.<br><br>Third nav.</font></nav>
+            <nav id="nav-direct">Direct nav one.<br><br>Direct nav two.<br><br>Direct nav three.</nav>
+            <font id="mixed-descendant">
+                First paragraph.<br><br>
+                Second paragraph.<br><br>
+                <blockquote id="nested-quote">Quoted block paragraph.</blockquote>
+                Third paragraph.
+            </font>
+        </body></html>`);
+        const overBudget = parseHTML(`<html><body><div id="over-budget">${'Sentence.<br><br>'.repeat(700)}</div></body></html>`)
+            .document.getElementById('over-budget')!;
+        expect(collectDoubleBrParagraphBarriers(document.getElementById('two-para')!)).toBeNull();
+        expect(collectDoubleBrParagraphBarriers(document.getElementById('leading-trailing')!)).toBeNull();
+        expect(collectDoubleBrParagraphBarriers(document.getElementById('single-br')!)).toBeNull();
+        expect(collectDoubleBrParagraphBarriers(document.getElementById('non-wrapper')!)).toBeNull();
+        expect(collectDoubleBrParagraphBarriers(overBudget)).toBeNull();
+
+        const core = new TranslationCandidateCore({url: new URL('https://legacy-bounds.test/')});
+        const discovered = core.discover(document);
+        expect(discovered.filter(candidate => candidate.element.id === 'two-para')).toHaveLength(1);
+        expect(discovered.find(candidate => candidate.element.id === 'two-para')?.nodes).toBeUndefined();
+        expect(core.resolve(document.getElementById('btn-font')!.firstChild)?.element.id).toBe('btn');
+        expect(discovered.some(candidate => candidate.element.id === 'nav-font' || candidate.element.id === 'nav-direct')).toBe(false);
+
+        const mixedFont = document.getElementById('mixed-descendant')!;
+        expect(discovered.filter(candidate => candidate.element === mixedFont)).toHaveLength(3);
+        expect(discovered.some(candidate => candidate.element.id === 'nested-quote')).toBe(true);
+
+        // 全部节点范围下，结构区域内的双 br 分段保留 control 语义，正文区域仍按 content 渲染。
+        const allCore = new TranslationCandidateCore({url: new URL('https://legacy-bounds.test/'), scope: 'all'});
+        const allCandidates = allCore.discover(document);
+        expect(allCandidates.filter(candidate => candidate.element.id === 'nav-font').every(candidate => candidate.kind === 'control')).toBe(true);
+        expect(allCandidates.filter(candidate => candidate.element.id === 'nav-direct').every(candidate => candidate.kind === 'control')).toBe(true);
+        expect(allCandidates.filter(candidate => candidate.element === mixedFont).every(candidate => candidate.kind === 'content')).toBe(true);
+
+        // targets-only（focus）站点不触发通用双 br 回退。
+        const focusCore = new TranslationCandidateCore({
+            url: new URL('https://focus-only.test/'),
+            adapters: [createDeclarativeAdapter({
+                id: 'focus-only',
+                hosts: ['focus-only.test'],
+                genericCandidatePolicy: 'targets-only',
+                targets: [{selector: '#nested-quote', reason: 'quote'}],
+            })],
+        });
+        expect(focusCore.discover(document).map(candidate => candidate.element.id)).toEqual(['nested-quote']);
+        expect(focusCore.resolve(mixedFont.firstChild)).toBeNull();
+    });
+
+    it('preserves double-br paragraph detection while partially materialized for single-paragraph retry', () => {
+        const {document} = parseHTML(`<html><body><td><font id="essay">
+            <span class="fluent-read-source-line" data-fr-translation-segment="true">First paragraph.<span class="fluent-read-bilingual-content" data-fr-translation-owned="true">第一段。</span></span>
+            <br><br>
+            Second paragraph awaiting retry.
+            <br><br>
+            <span class="fluent-read-source-line" data-fr-translation-segment="true">Third paragraph.<span class="fluent-read-bilingual-content" data-fr-translation-owned="true">第三段。</span></span>
+        </font></td></body></html>`);
+        const core = new TranslationCandidateCore({url: new URL('https://retry-generic.test/')});
+        const font = document.getElementById('essay')!;
+        const candidates = core.discover(document);
+        expect(candidates).toHaveLength(1);
+        expect(candidates[0]!.element).toBe(font);
+        expect(candidates[0]!.sourceLine).toBe(true);
+        expect(extractTranslationTextFromNodes(candidates[0]!.nodes!)).toBe('Second paragraph awaiting retry.');
+        const retryText = Array.from(font.childNodes).find(node => node.nodeType === 3 && node.nodeValue?.includes('awaiting retry'))!;
+        expect(core.resolve(retryText)?.nodes).toEqual(candidates[0]!.nodes);
+    });
 });
 
 describe('悬浮视觉文本块的边界条件', () => {
@@ -3826,6 +5356,38 @@ describe('整块译文的纯文本渲染', () => {
         sparse[1] = '';
         sparse[2] = '';
         expect(render(html, sparse)).toBe('Read <a href="/g"></a>');
+        const sparseTail = ['整段。', undefined as unknown as string, ''];
+        expect(render(html, sparseTail)).toBe('整段。');
+    });
+
+    it('仅译文整块槽分配优先落到中性槽、去除空槽空白，非整块与全强调段回退安全', () => {
+        const build = (html: string, translations: string[]) => {
+            const {document} = parseHTML(`<html><body>${html}</body></html>`);
+            const owner = document.body.firstElementChild as HTMLElement;
+            const parts = collectLiveTranslationTextSlots(owner);
+            return buildSingleTranslationSlots(owner, parts, translations).map(slot => slot.text);
+        };
+
+        // Issue #1521 复现结构：首个中性槽承载完整译文，斜体与后续空槽不产生多余空格。
+        expect(build('<p>The word <em>time</em> appears 13 times (:D) in this article.</p>', [
+            '“时间”这个词在这篇文章中出现了 13 次 (:D)。', '', '',
+        ])).toEqual(['“时间”这个词在这篇文章中出现了 13 次 (:D)。', '', '']);
+
+        // 首槽位于加粗或链接内时，整段译文自动落到首个非强调中性槽（包括中性 span 包裹）。
+        expect(build('<p><strong>Note:</strong> The word <em>time</em> appears.</p>', [
+            '注意：“时间”这个词出现了。', '', '', '',
+        ])).toEqual(['', '注意：“时间”这个词出现了。', '', '']);
+        expect(build('<p><em>Note:</em> <span>The word</span></p>', [
+            '注意：这个词', '',
+        ])).toEqual(['', '注意：这个词']);
+
+        // 全部槽都在强调标签内时回退首槽并保留首尾边界空白。
+        expect(build('<p> <em>First</em> <strong>second</strong> </p>', ['第一第二', '']))
+            .toEqual(['第一第二', '']);
+
+        // 非整块（逐槽或缺失译文）沿用各自前后缀和原文回退。
+        expect(build('<p>Read <a href="/g">the guide</a> now.</p>', ['阅读', '指南']))
+            .toEqual(['阅读 ', '指南', ' now.']);
     });
 
     it('单槽候选不触发整块降级', () => {
@@ -3863,9 +5425,12 @@ describe('整块请求的整段原文重建', () => {
         expect(source('<p><br>one <b>two</b><br></p>')).toBe('one two');
     });
 
-    it('宿主保留换行时文本内的换行也作为断行保留', () => {
+    it('宿主保留换行时文本内的换行也作为断行保留，手动折行的长段落自动合并', () => {
         expect(source('<p>one\n<a href="/x">two</a> three\nfour</p>', true)).toBe('one\ntwo three\nfour');
         expect(source('<p>one\n<a href="/x">two</a> three\nfour</p>', false)).toBe('one two three four');
+        expect(source(
+            '<p>The opaque rect that we report to the compositor is derived from the<br><a href="/x">opaque rectangle</a> of the render node, shrunk to whole surface pixels.</p>',
+        )).toBe('The opaque rect that we report to the compositor is derived from the opaque rectangle of the render node, shrunk to whole surface pixels.');
     });
 
     it('只有 [1] 这类脚注标记的上下标可以并入整段', () => {
@@ -3901,5 +5466,36 @@ describe('整块请求的整段原文重建', () => {
 
     it('被快照省略的隐藏文字与图标不阻止整块请求', () => {
         expect(source('<p>Open <span hidden>secret</span> the <b>door</b></p>')).toBe('Open the door');
+    });
+});
+
+
+describe('候选扫描的失效 DOM 边界', () => {
+    it('跳过入口枚举中已经失效的 collection 条目', () => {
+        const {core} = page('<p>Readable paragraph.</p>');
+        const root = {nodeType: 11, children: {length: 1, item: () => null}} as unknown as Node;
+        expect([...core.discoverSteps(root)]).toEqual([]);
+    });
+
+    it('开放根发现跳过宿主 walker 返回的非元素节点', () => {
+        const {document} = page('<article-card></article-card>');
+        const host = document.querySelector('article-card')!;
+        const shadow = host.attachShadow({mode: 'open'});
+        Object.defineProperty(document, 'createTreeWalker', {value: () => {
+            const nodes = [document.createTextNode('Unexpected walker text'), host];
+            return {nextNode: () => nodes.shift() ?? null};
+        }});
+        expect(getOpenShadowRoots(document)).toEqual([shadow]);
+    });
+
+    it('普通 tooltip 类缺少 tooltip-inner 子元素时不按 tooltip 跳过，且自定义排除回调生效', () => {
+        const {document} = page('<div class="tooltip" id="plain-tip"><span>Not tooltip inner</span></div><p id="excluded">Skip me</p>');
+        const plainTip = document.getElementById('plain-tip')!;
+        expect(isTranslationTooltip(plainTip)).toBe(false);
+        const excluded = document.getElementById('excluded')!;
+        expect(evaluateElementHardGuard(excluded, {isExcludedElement: (el) => el === excluded})).toEqual({
+            prune: true,
+            reason: 'excluded-tag',
+        });
     });
 });

@@ -1,104 +1,71 @@
-# Settings
+# Settings overview
 
-Open full settings from the gear in the extension menu. Search for a setting when you can’t find it, such as language, shortcuts, or menu layout. Changes normally save automatically.
+Use the extension popup for quick tab actions and Settings for global preferences.
 
-<GuideVisual kind="settings" en />
+Click **Settings** in the top-right corner of the popup to open Settings. You can search any control from the top left, and most changes save automatically.
 
-## Start with these
+<LiveDemo kind="settings-live" en />
 
-| Setting | When to change it |
+## Popup vs. Settings
+
+| Surface | How to open | Core role |
+| --- | --- | --- |
+| **Extension popup** | Click the toolbar icon | Switch languages and providers, run full-page (<kbd>Alt</kbd> + <kbd>T</kbd>) or section translation, toggle bilingual mode and **Aa** readable font, set site rules, and open quick cards |
+| **Settings** | Click **Settings** in the popup | Manage global options across four groups: keys and local models, appearance, shortcuts, site rules, glossaries, learning center, statistics, and backups |
+
+The popup header provides **Sidebar translation**, **Sponsor**, and **Settings**. Below the main card, a default 2×2 grid covers Hover translation, Selection translation, Image translation, and Document translation.
+
+## Settings structure
+
+| Group | Sections | Common uses |
+| --- | --- | --- |
+| **Basics** | General settings · Translation services · Appearance | Master switch, default language and routing, command palette, presets, credentials, styles, and 16 skins |
+| **Translation & Interaction** | Web translation · Floating Button & Menu · Selection translation · Input & Writing · Image & Manga · Video Subtitles | Page/hover/section behavior, reading assistance, floating ball and context menu, selection AI, writing, images, and captions |
+| **Rules & Tools** | Website rules · Glossaries · Translation center · Learning center · Translation statistics | Per-domain rules and content selectors, glossaries, parallel comparison, vocabulary and history, and usage stats |
+| **System and data** | Advanced & Privacy · Backup and restore · About FluentRead | Translation privacy, rate limits and Smart Tiered Routing, cache, Edge AI Resource Hub, backups, and 6-hour snapshots |
+
+## Quick lookup
+
+| Goal | Where to go |
 | --- | --- |
-| Target language | You want to read another language |
-| Translation service | The free service is busy, or you have a preferred provider |
-| Translation style and colors | You want the original and translation easier to tell apart, or translation colors that suit the page |
-| Hover and selection triggers | You want quicker access or fewer accidental popups |
-| Automatic translation and site rules | Some sites should always translate; others should stay as they are |
+| Change default language, master switch, or presets | **Settings → Basics → General settings** |
+| Assign different services across 9 features | **Settings → Basics → General settings → Translation service selection** or [Translation services](/en/config/translation-engines) |
+| Pick translation styles, skins, fonts, or popup layout | **Settings → Basics → Appearance** (see [Appearance & reading assistance](/en/config/appearance)) |
+| Customize shortcuts, reading aids, or skipped languages | **Settings → Translation & Interaction → Web translation** (see [Shortcuts](/en/guide/custom-hotkey)) |
+| Set per-domain auto-translate, disable, or content rules | **Settings → Rules & Tools → Website rules** (see [Site rules & reading area](/en/config/site-adaptation)) |
+| Redact or block sensitive text before sending | **Settings → System and data → Advanced & Privacy** (see [Translation privacy](/en/config/privacy-protection)) |
+| Check WebGPU/SIMD hardware and local models | **Settings → System and data → Advanced & Privacy → Edge AI Resource Hub** |
+| Export backups, inspect snapshots, or set up sync | **Settings → System and data → Backup and restore** (see [Backup & sync](/en/config/backup-sync)) |
 
-To remove internal markers from model output, enter a JavaScript regular expression under **Advanced → Translation output filter**. Leave it empty to keep translations unchanged; an invalid expression leaves the output intact.
+## Core global options
 
-<figure class="doc-figure"><a href="/screenshots/ui/en-US/settings-general.webp" target="_blank" rel="noopener"><img class="doc-screenshot" src="/screenshots/ui/en-US/settings-general.webp" width="2560" height="1600" alt="FluentRead settings for language, theme, service, and bilingual display" loading="lazy" /></a><figcaption>Start with your reading habits, then adjust the extras.</figcaption></figure>
+- **Start extension (Master switch):** Located at the top of **Basics → General settings**. Turning it off pauses translation and the writing assistant while keeping completed translations ready to view or export.
+- **Command Palette & Scenario Presets:** Manage the Global Command Palette (default <kbd>Alt</kbd> + <kbd>K</kbd> / <kbd>Option</kbd> + <kbd>K</kbd>) and 5 presets (Academic papers, Technical docs, Social feeds, Manga, Language learning with videos) under **Basics → General settings**.
+- **Editing a service keeps your default:** Clicking a service in **Basics → Translation services** only opens its form. Click **Set as default service** after testing, or route per feature in **Translation service selection**.
+- **Languages & tags to skip:** Exclude specific languages (Simplified and Traditional Chinese separately) and HTML tags under **Translation & Interaction → Web translation**. This skips full-page, hover, and title translation without affecting selection, documents, images, or captions.
+- **Skins, fonts & layout:** **Basics → Appearance** offers 16 popup skins and 10 built-in font stacks. You can reorder or hide popup cards without turning off features, and set sidebar scope (`tab` or `window`).
+- **Resource Hub & statistics:** Open **Advanced & Privacy → Edge AI Resource Hub** to check hardware and manage offline models. Open **Rules & Tools → Translation statistics** for [Translation statistics](/en/guide/translation-stats) and [AI model usage](/en/guide/model-usage).
 
-<details class="guide-details">
-<summary>Languages to skip</summary>
+## Request limits {#request-limits}
 
-## Languages to skip
+If an engine hits rate limits or long pages time out, tune concurrency, rate caps, retries, and timeout under **Settings → System and data → Advanced & Privacy → Requests & retries**:
 
-Open **Translation settings → Languages to skip** and select one or more languages. Click a selected language again to remove it. Simplified and Traditional Chinese are separate choices: select Traditional Chinese to keep that text unchanged instead of converting it to Simplified Chinese.
+| Setting | Default | Notes |
+| --- | --- | --- |
+| **Concurrent requests** | `10` | Global concurrency cap; extra requests queue cleanly |
+| **Max requests per second** | `10` | Set to `0` for unlimited |
+| **Max requests per minute** | `250` | Set to `0` for unlimited |
+| **AI request timeout** | `120 s` | Tunable `10–600 s` for slower reasoning models |
 
-Common languages appear first. Expand “More languages” for the full list; selected languages stay visible when collapsed. “Clear selection” restores the default with no additional exclusions. Changes save automatically and apply to the next translation session. Restore an active full-page translation before starting again.
+- **Per-service & per-model limits:** Override caps for a specific service or model under **Basics → Translation services**, and return to **Follow global settings** anytime.
+- **Smart Tiered Routing:** Also lives under **Advanced & Privacy → Requests & retries**. It routes simple and complex webpage segments across fast/deep tiers or thinking budgets to balance speed, cost, and quality.
 
-The setting applies to automatic and manual full-page translation, hover translation and page titles. It checks individual text rather than excluding an entire multilingual page. Other languages remain translatable; short or uncertain text may still be translated. Selection, input, document, image and subtitle translation keep their existing behavior.
-
-</details>
-
-<details class="guide-details">
-<summary>Appearance and menu layout</summary>
-
-## Appearance and menu layout
-
-The first section of **Interface style** is [Translation style](/en/guide/features#translation-style): pick how bilingual translations look, customize text and independent background colors and exact font size, or enter CSS declarations and preview and save your own style. Then choose a light or dark theme and an interface style. In menu layout, drag sections or shortcut cards in the preview, hide unused entries, and add them back later. The list also offers ordering controls.
-
-The menu shows the default translation service and its configured model. Select the service summary to inspect and change assignments for individual features. Configuration reminders keep a direct settings action.
-
-Hiding an entry only changes the menu. Turn off the corresponding feature in its own settings if you want to disable it.
-
-</details>
-
-<details class="guide-details">
-<summary>Different tools, different services</summary>
-
-## Different tools, different services
-
-Webpages, documents, subtitles, and the reading card can use different services. If a result is unexpected, check the service and model for that particular feature. See [Translation services](/en/config/translation-engines).
-
-</details>
-
-## Sites and shortcuts
-
-- [Website reading area](/en/config/site-adaptation): missing content, automatic translation, and exclusions.
-- [Shortcuts & triggers](/en/guide/custom-hotkey): page, hover, selection, and area controls.
-- [Glossaries](/en/guide/glossary): preferred terms for AI translation.
-
-<details class="guide-details">
-<summary>Backups, cache, and usage</summary>
-
-## Backups, cache, and usage
-
-Before changing browsers or uninstalling, save the configuration and learning data you want through backup and restore. Backups may contain credentials and saved text.
-
-Translation cache settings let you view and clear recent results. Clearing that cache does not delete learning collections. See [Translation statistics](/en/guide/translation-stats) for request size, duration, and service performance, and [AI usage](/en/guide/model-usage) for token use.
-
-</details>
-
-## Reading aids
-
-Enable bilingual sentence highlighting under **Translation → Reading aids**, then adjust its appearance under **Interface style → Translation style**. See [appearance and reading aids](/en/config/appearance).
-
-<details class="guide-details">
-<summary>Request limits</summary>
-
-## Request limits
-
-If a provider reports too many requests, or your API has a quota, adjust concurrency and request rates under **Advanced settings → Request limits**.
-
-| Limit | Default |
-| --- | --- |
-| Concurrent translation requests | 10 |
-| Requests per second | 10 |
-| Requests per minute | 250 |
-
-Set a per-second or per-minute limit to **0** to remove that limit. Requests wait in a queue when a limit is reached. Existing custom values are preserved.
-
-- **Per model**: in **Translation services**, open **Request limits**, set **Apply to** to **Current model**, switch **Limits** to **Custom**, then fill in the three values below.
-- **Per service**: when models share one provider quota, switch **Apply to** to **Entire service** and set the service-wide limit. A model's own limit also remains subject to the service-wide limit; unconfigured models inherit the service limit.
-- **Restore inheritance**: switch **Limits** back to **Use global settings** or **Use service settings**. Previously entered values stay available for later use.
-
-Retry count and intervals are configured globally in advanced settings.
-
-</details>
-
-## Related guides
-
-- [Providers and connections](/en/config/translation-engines)
-- [Appearance and reading aids](/en/config/appearance)
-- [Backup and sync](/en/config/backup-sync)
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/config/translation-engines">Translation services →</a>
+    <a href="/en/config/appearance">Appearance & reading assistance →</a>
+    <a href="/en/config/backup-sync">Backup & sync →</a>
+    <a href="/en/config/github-gist-sync">GitHub Gist cloud sync →</a>
+  </div>
+</div>

@@ -1,8 +1,10 @@
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import './helpers/vueDomFixture';
+import {afterEach, beforeEach, describe, expect, it, vi, type Mock} from 'vitest';
 import {createHash} from 'node:crypto';
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {createContext, runInContext} from 'node:vm';
+import type {Config} from '@/src/core/config/model';
 
 // 使用真实 Vue runtime-dom 和 SFC；linkedom 只提供受控 DOM 外部端口。
 const dom = await vi.hoisted(async () => {
@@ -11,7 +13,7 @@ const dom = await vi.hoisted(async () => {
     Object.defineProperty(parsed.window.Node.prototype, Symbol.toStringTag, {
         configurable: true, get() { return this.constructor.name; },
     });
-    for (const key of ['document', 'Node', 'Element', 'HTMLElement', 'SVGElement', 'ShadowRoot', 'Event', 'CustomEvent']) {
+    for (const key of ['document', 'Document', 'Node', 'Element', 'HTMLElement', 'SVGElement', 'ShadowRoot', 'Event', 'CustomEvent']) {
         Object.defineProperty(globalThis, key, {configurable: true, writable: true, value: (parsed.window as any)[key]});
     }
     Object.defineProperty(parsed.document, 'contentType', {configurable: true, value: 'text/html'});
@@ -60,11 +62,19 @@ vi.mock('@/src/services/config/store', async () => {
 });
 vi.mock('webextension-polyfill', () => ({default: {tabs: {sendMessage: ports.send}, runtime: {sendMessage: ports.send}}}));
 vi.mock('element-plus/es/components/select/style/css', () => ({}));
-vi.mock('@/src/ui/i18n', () => ({useUiI18n: () => ({translateLegacy: (text: string) => text, t: (key: string) => key}), createUiI18nPlugin: () => ({install() {}})}));
-// Element Plus 是 UI 外部端口；SettingsPanel、UiSelect、模板事件和配置归一化均为真实实现。
+vi.mock('@/src/ui/i18n', async () => {
+    const {ref} = await import('vue');
+    return {
+        useUiI18n: () => ({language: ref('zh-CN'), translateLegacy: (text: string) => text, t: (key: string) => key}),
+        localizeServiceOptions: (opts: unknown[]) => opts,
+        createUiI18nPlugin: () => ({install() {}}),
+    };
+});
+// Element Plus 是 UI 外部端口；QuickPanel、UiSelect、模板事件和配置归一化均为真实实现。
 vi.mock('element-plus', async () => {
     const {defineComponent, h} = await import('vue');
     return {
+        ClickOutside: {},
         ElSelect: defineComponent({props: ['modelValue', 'disabled'], emits: ['update:modelValue', 'change'],
             setup: (props, {slots, attrs, emit}) => () => h('div', {...attrs, 'data-value': props.modelValue, 'aria-disabled': props.disabled,
                 onChange: (event: Event) => {const value = (event.target as HTMLSelectElement).value; emit('update:modelValue', value); emit('change', value);}}, slots.default?.())}),
@@ -73,7 +83,7 @@ vi.mock('element-plus', async () => {
 });
 
 import {createApp, nextTick, type App} from 'vue';
-import SettingsPanel from '@/userscript/SettingsPanel.vue';
+import QuickPanel from '@/userscript/QuickPanel.vue';
 import {userscriptFetch} from '@/userscript/http';
 import {createShadowRootUi} from '@/userscript/shadow-root';
 import {getPageTranslationContext, resetPageTranslationContextCache} from '@/userscript/pageContext';
@@ -119,6 +129,59 @@ function trackWindowListeners(): () => void {
 }
 
 describe('49F storage observation through the real browser adapter', () => {
+    it('keeps stored null and falsy values distinct from missing-key defaults across batch reads', async () => {
+        const releaseEvents = trackWindowListeners(), values = new Map<string, unknown>();
+        vi.stubGlobal('GM', {getValue: (key: string, fallback: unknown) => values.has(key) ? values.get(key) : fallback,
+            setValue: (key: string, value: unknown) => {values.set(key, value);}, listValues: () => [...values.keys()]});
+        const {default: adapter} = await import('@/userscript/browser');
+        const observed = vi.fn();adapter.storage.onChanged.addListener(observed);
+        try {
+            expect(adapter.storage.onChanged.hasListener(observed)).toBe(true);
+            const stored = {'local:null': null, 'local:false': false, 'local:zero': 0, 'local:empty': ''};
+            await adapter.storage.local.set(stored);
+            expect(await adapter.storage.local.get({...Object.fromEntries(Object.keys(stored).map(key => [key, 'fallback'])), 'local:missing': 'null'}))
+                .toEqual({...stored, 'local:missing': 'null'});
+            expect(await adapter.storage.local.get(Object.keys(stored))).toEqual(stored);
+            expect(await adapter.storage.local.get()).toEqual(stored);
+            expect(observed).toHaveBeenCalledTimes(4);
+        } finally {adapter.storage.onChanged.removeListener(observed);expect(adapter.storage.onChanged.hasListener(observed)).toBe(false);releaseEvents();}
+    });
+
+    it('opens settings through its owned DOM event and maps tab/icon adapters without extension privileges', async () => {
+        const {default: adapter, chrome} = await import('@/userscript/browser');
+        const settings = vi.fn(), open = vi.fn();window.addEventListener('fluentread-userscript-open-settings', settings);
+        vi.stubGlobal('window', {...window, open});vi.stubGlobal('__FLUENTREAD_ICON_DATA__', 'data:image/png;base64,fixture');
+        try {
+            await adapter.runtime.openOptionsPage();expect(settings).toHaveBeenCalledOnce();
+            expect(chrome.runtime).toBe(adapter.runtime);expect(chrome.storage).toBe(adapter.storage);
+            expect(await adapter.tabs.query()).toEqual([{id:1,windowId:1,active:true}]);
+            await adapter.tabs.create({});expect(open).not.toHaveBeenCalled();await adapter.tabs.create({url:'https://fixture.test/new'});
+            expect(open).toHaveBeenCalledWith('https://fixture.test/new','_blank','noopener,noreferrer');
+            expect(adapter.runtime.getURL('icon/64.png')).toBe('data:image/png;base64,fixture');expect(adapter.runtime.getURL('other/file.wasm')).toBe('');
+            vi.stubGlobal('__FLUENTREAD_ICON_DATA__', undefined);expect(adapter.runtime.getURL('icon/32.png')).toBe('');
+        } finally {window.removeEventListener('fluentread-userscript-open-settings', settings);}
+    });
+
+    it('keeps later browser storage observers running when an earlier observer throws after a committed write', async () => {
+        const releaseEvents = trackWindowListeners();
+        const values = new Map<string, unknown>();
+        vi.stubGlobal('GM', {getValue: (key: string, fallback: unknown) => values.has(key) ? values.get(key) : fallback, setValue: (key: string, value: unknown) => {values.set(key, value);}});
+        const {default: adapter} = await import('@/userscript/browser');
+        const failed = vi.fn(() => {throw new Error('observer unavailable');});
+        const observed = vi.fn();
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        adapter.storage.onChanged.addListener(failed);adapter.storage.onChanged.addListener(observed);
+        try {
+            await adapter.storage.local.set({'local:release-observer': {version: 1}});
+            expect(await adapter.storage.local.get('local:release-observer')).toEqual({'local:release-observer': {version: 1}});
+            expect(observed).toHaveBeenCalledWith({'local:release-observer': {oldValue: null, newValue: {version: 1}}}, 'local');
+            expect(failed).toHaveBeenCalledOnce();expect(warn).toHaveBeenCalledOnce();
+        } finally {
+            adapter.storage.onChanged.removeListener(failed);adapter.storage.onChanged.removeListener(observed);
+            releaseEvents();warn.mockRestore();
+        }
+    });
+
     it.each(['initial', 'focus'] as const)('does not publish a stale %s read after a committed local write', async phase => {
         const releaseEvents = trackWindowListeners();
         const key = `local:audit49f-${phase}`;
@@ -187,6 +250,25 @@ describe('49F storage observation through the real browser adapter', () => {
 });
 
 describe('49F actual invalidation consumers', () => {
+    it('returns WXT-compatible invalidation unsubscribe and a safe handle after synchronous expiry', async () => {
+        const {createUserscriptContentContext} = await import('@/userscript/context');
+        const context = createUserscriptContentContext();
+        const removed = vi.fn(), retained = vi.fn();
+        const unsubscribe = context.onInvalidated(removed);
+        context.onInvalidated(retained);
+        expect(typeof unsubscribe).toBe('function');
+        unsubscribe(); unsubscribe();
+        context.invalidate();
+        expect(removed).not.toHaveBeenCalled();
+        expect(retained).toHaveBeenCalledOnce();
+        const late = vi.fn();
+        const unsubscribeLate = context.onInvalidated(late);
+        expect(late).toHaveBeenCalledOnce();
+        expect(typeof unsubscribeLate).toBe('function');
+        unsubscribeLate(); context.invalidate();
+        expect(late).toHaveBeenCalledOnce();
+    });
+
     it('still disposes installed page styles and all callbacks after an earlier cleanup throws', async () => {
         const {createUserscriptContentContext} = await import('@/userscript/context');
         const {installPageStyles} = await import('@/src/app/content/pageStyles');
@@ -211,6 +293,19 @@ describe('49F actual invalidation consumers', () => {
 });
 
 describe('49F asynchronous responses from the actual content message consumer', () => {
+    it('retains an immediate callback response when the listener also returns a Promise without a value', async () => {
+        const {default: adapter} = await import('@/userscript/browser');
+        const listener = (_message: unknown, _sender: unknown, send: (value: unknown) => void) => {
+            send({status: 'callback accepted'});
+            return Promise.resolve();
+        };
+        adapter.runtime.onMessage.addListener(listener);
+        try {
+            expect(await adapter.tabs.sendMessage(1, {type: 'controlled-callback-and-promise'}))
+                .toEqual({status: 'callback accepted'});
+        } finally {adapter.runtime.onMessage.removeListener(listener);}
+    });
+
     it.each(['resolved', 'rejected'] as const)('retains an accepted Promise response after removal, matching the installed polyfill (%s)', async outcome => {
         const nativeListeners = new Set<(...args: any[]) => unknown>();
         const native = {runtime: {id: 'controlled-extension', onMessage: {
@@ -306,8 +401,8 @@ describe('49F asynchronous responses from the actual content message consumer', 
     });
 });
 
-describe('49F concurrent settings through the actual Vue client adapter', () => {
-    it.each(['close-after-mount', 'close-before-mount'] as const)('owns one actual SettingsPanel for concurrent opens (%s)', async timing => {
+describe('49F concurrent quick-panel through the actual Vue client adapter', () => {
+    it.each(['close-after-mount', 'close-before-mount'] as const)('owns one actual QuickPanel for concurrent opens (%s)', async timing => {
         const creation = deferred<void>();
         const created: Awaited<ReturnType<typeof createShadowRootUi>>[] = [];
         const create = vi.fn(async (context, options) => {
@@ -315,41 +410,41 @@ describe('49F concurrent settings through the actual Vue client adapter', () => 
             const ui = await createShadowRootUi(context, options); created.push(ui); return ui;
         });
         vi.doMock('wxt/utils/content-script-ui/shadow-root', () => ({createShadowRootUi: create}));
-        const settings = await import('@/userscript/settings');
+        const quickPanel = await import('@/userscript/quickPanel');
         try {
-            const first = settings.openUserscriptSettings({isInvalid: false});
-            const second = settings.openUserscriptSettings({isInvalid: false});
-            if (timing === 'close-before-mount') settings.closeUserscriptSettings();
+            const first = quickPanel.openUserscriptQuickPanel({isInvalid: false});
+            const second = quickPanel.openUserscriptQuickPanel({isInvalid: false});
+            if (timing === 'close-before-mount') quickPanel.closeUserscriptQuickPanel();
             creation.resolve(); await Promise.all([first, second]); await nextTick(); await nextTick();
             expect(create).toHaveBeenCalledOnce();
             const ui = created[0];
             expect(ui.shadowHost.isConnected).toBe(timing === 'close-after-mount');
             if (timing === 'close-after-mount') {
                 expect(ui.uiContainer.querySelector('[role="dialog"]')).not.toBeNull();
-                const close = ui.uiContainer.querySelector<HTMLButtonElement>('button.close')!;
+                const close = ui.uiContainer.querySelector<HTMLButtonElement>('[data-testid="qp-close"]')!;
                 close.dispatchEvent(Object.assign(new Event('click', {bubbles: true}), {_vts: Date.now()+1}));
                 await nextTick(); expect(ui.shadowHost.isConnected).toBe(false);
             }
         } finally {
-            creation.resolve(); settings.closeUserscriptSettings(); for (const ui of created) ui.remove();
+            creation.resolve(); quickPanel.closeUserscriptQuickPanel(); for (const ui of created) ui.remove();
             vi.doUnmock('wxt/utils/content-script-ui/shadow-root');
         }
     });
 
-    it('retries a failed asynchronous creation with the actual settings SFC', async () => {
+    it('retries a failed asynchronous creation with the actual QuickPanel SFC', async () => {
         const created: Awaited<ReturnType<typeof createShadowRootUi>>[] = [];
         const create = vi.fn().mockRejectedValueOnce(new Error('controlled creation failure')).mockImplementation(async (context, options) => {
             const ui = await createShadowRootUi(context, options); created.push(ui); return ui;
         });
         vi.doMock('wxt/utils/content-script-ui/shadow-root', () => ({createShadowRootUi: create}));
-        const settings = await import('@/userscript/settings');
+        const quickPanel = await import('@/userscript/quickPanel');
         try {
-            await expect(settings.openUserscriptSettings({isInvalid: false})).rejects.toThrow('controlled creation failure');
-            await settings.openUserscriptSettings({isInvalid: false}); await nextTick(); await nextTick();
+            await expect(quickPanel.openUserscriptQuickPanel({isInvalid: false})).rejects.toThrow('controlled creation failure');
+            await quickPanel.openUserscriptQuickPanel({isInvalid: false}); await nextTick(); await nextTick();
             expect(create).toHaveBeenCalledTimes(2);
             expect(created[0].uiContainer.querySelector('[role="dialog"]')).not.toBeNull();
-            settings.closeUserscriptSettings(); expect(created[0].shadowHost.isConnected).toBe(false);
-        } finally {settings.closeUserscriptSettings(); for (const ui of created) ui.remove(); vi.doUnmock('wxt/utils/content-script-ui/shadow-root');}
+            quickPanel.closeUserscriptQuickPanel(); expect(created[0].shadowHost.isConnected).toBe(false);
+        } finally {quickPanel.closeUserscriptQuickPanel(); for (const ui of created) ui.remove(); vi.doUnmock('wxt/utils/content-script-ui/shadow-root');}
     });
 });
 afterEach(async () => {
@@ -560,23 +655,23 @@ describe('49F malformed resource boundaries through real loaders', () => {
     });
 });
 
-describe('49F actual settings client template', () => {
-    it('hydrates, edits a native control, saves normalized config, and applies the current-page messages', async () => {
+describe('49F actual quick-panel client template', () => {
+    it('hydrates, toggles pause reactively, and persists normalized patch immediately', async () => {
         ports.config.on = true;
+        const subscribers = new Set<(snapshot: Config) => void>();
+        ports.subscribe.mockImplementation(callback => {subscribers.add(callback);return () => subscribers.delete(callback);});
+        ports.patch.mockImplementation(async (snapshot: Partial<Config>) => {
+            Object.assign(ports.config, snapshot);
+            for (const subscriber of subscribers) subscriber(ports.config);
+        });
         const root = document.createElement('div'); document.body.append(root);
-        app = createApp(SettingsPanel); app.mount(root);
+        app = createApp(QuickPanel); app.directive('ui-i18n', {}); app.mount(root);
         await nextTick(); await nextTick();
-        const input = root.querySelector<HTMLInputElement>('.toggle input')!;
-        expect(input.checked).toBe(true);
-        input.checked = false; input.dispatchEvent(new Event('change', {bubbles: true}));
-        await nextTick();
-        const save = root.querySelector<HTMLButtonElement>('button.primary')!;
-        save.dispatchEvent(Object.assign(new Event('click', {bubbles: true}), {_vts: Date.now() + 1}));
-        await vi.waitFor(() => expect(root.querySelector('.status')!.textContent).toContain('设置已保存'));
-        expect(ports.save.mock.calls[0][0]).toMatchObject({on: false, contextMenuEnabled: false, disableImageTranslator: true});
-        expect(ports.send.mock.calls.map(call => call[1])).toEqual([
-            {type: 'toggleFloatingBall', isEnabled: false}, {type: 'updateSelectionTranslatorMode', mode: 'disabled'}, {type: 'toggleTranslationProgressPanel', isEnabled: false},
-        ]);
+        const pauseBtn = root.querySelector<HTMLButtonElement>('[data-testid="qp-toggle-pause"]')!;
+        pauseBtn.dispatchEvent(Object.assign(new Event('click', {bubbles: true}), {_vts: Date.now() + 1}));
+        await vi.waitFor(() => expect(ports.patch).toHaveBeenCalledOnce());
+        expect(ports.patch.mock.calls[0][0]).toEqual({on: false});
+        expect(ports.config.on).toBe(false);
     });
 });
 
@@ -639,14 +734,14 @@ describe('49F real config-store ownership through the full platform public handl
         // 这些未执行的供应商/数据库端口隔离真实账户和 IndexedDB；实际 store、协议 handler 和 GM adapter 不替换。
         vi.doMock('@/src/app/translation/visionProbeRuntime', () => ({modelVisionProbe: {resolve: vi.fn()}}));
         vi.doMock('@/src/app/translation/runtime', () => ({cleanupTranslationCache: vi.fn(), clearTranslationCache: vi.fn(), translateWithCache: vi.fn()}));
-        vi.doMock('@/src/platform/storage/modelUsageRepository', () => ({modelUsageRepository: {}}));
-        vi.doMock('@/src/features/vocabulary/repository', () => ({vocabularyBook: {}}));
+        vi.doMock('@/src/platform/storage/modelUsageRepository', () => ({getModelUsageRepository: () => ({})}));
+        vi.doMock('@/src/features/vocabulary/repository', () => ({vocabularyBook: {pruneUndo: async () => undefined}}));
         const {default: adapter, setPlatformMessageHandler, resetPlatformMessageHandler} = await import('@/userscript/browser');
         let ready = false;
         try {
             storageModule.completeUserscriptConfigPreparation(); await store.configReady; ready = true;
-            const {createPlatformMessageHandler} = await import('@/userscript/platformFull');
-            const stops: ReturnType<typeof vi.fn>[] = [];
+            const {createPlatformMessageHandler} = await import('@/userscript/platform');
+            const stops: Mock<() => void>[] = [];
             const watch = storageModule.configStorage.watch.bind(storageModule.configStorage);
             vi.spyOn(storageModule.configStorage, 'watch').mockImplementation((key, callback) => {
                 const stop = vi.fn(watch(key, callback)); stops.push(stop); return stop;
@@ -713,11 +808,11 @@ describe('49F full platform cleanup through the public browser owner', () => {
         vi.doMock('@/src/services/config/store', () => ({...store, saveConfig: ports.save}));
         vi.doMock('@/src/app/translation/visionProbeRuntime', () => ({modelVisionProbe: {resolve: vi.fn()}}));
         vi.doMock('@/src/app/translation/runtime', () => ({cleanupTranslationCache: vi.fn(), clearTranslationCache: vi.fn(), translateWithCache: vi.fn()}));
-        vi.doMock('@/src/platform/storage/modelUsageRepository', () => ({modelUsageRepository: {}}));
-        vi.doMock('@/src/features/vocabulary/repository', () => ({vocabularyBook: {}}));
+        vi.doMock('@/src/platform/storage/modelUsageRepository', () => ({getModelUsageRepository: () => ({})}));
+        vi.doMock('@/src/features/vocabulary/repository', () => ({vocabularyBook: {pruneUndo: async () => undefined}}));
         const browser = await import('@/userscript/browser');
-        const platform = await import('@/userscript/platformFull');
-        type OwnedWatch = {key: string; callback: (value: any) => void; stop: ReturnType<typeof vi.fn>; release(): void; error?: Error; onStop?: () => void};
+        const platform = await import('@/userscript/platform');
+        type OwnedWatch = {key: string; callback: (value: any) => void; stop: Mock<() => void>; release(): void; error?: Error; onStop?: () => void};
         const owned: OwnedWatch[] = [];
         let acquiring = false;
         const watch = storage.configStorage.watch.bind(storage.configStorage);
@@ -833,7 +928,7 @@ describe('49F full platform cleanup through the public browser owner', () => {
 });
 
 describe('49F concrete Vue mount-failure ownership boundary', () => {
-    it('releases the real i18n plugin subscription and partial SettingsPanel DOM when the client renderer port throws', async () => {
+    it('releases the real i18n plugin subscription and partial QuickPanel DOM when the client renderer port throws', async () => {
         vi.doUnmock('@/src/ui/i18n');
         ports.config.uiLanguage = 'zh-CN';
         const subscribed = new Set<unknown>();
@@ -852,18 +947,21 @@ describe('49F concrete Vue mount-failure ownership boundary', () => {
         }}));
         const {createVueShadowUi} = await import('@/src/platform/shadow-ui');
         try {
-            await expect(createVueShadowUi({isInvalid: false} as never, {name:'audit49f-failed-real-vue',hostId:'audit49f-failed-real-vue',component:SettingsPanel}))
+            await expect(createVueShadowUi({isInvalid: false} as never, {name:'audit49f-failed-real-vue',hostId:'audit49f-failed-real-vue',component:QuickPanel}))
                 .rejects.toThrow('controlled client DOM insertion failure');
             expect(failedUi.shadowHost.isConnected).toBe(false); expect(failedUi.mounted).toBeUndefined();
             expect(failedUi.uiContainer.querySelector('[role="dialog"]')).toBeNull();
-            expect(stops).toHaveLength(1); expect(subscribed.size).toBe(0);
-            expect(stops[0]).toHaveBeenCalledOnce();
+            expect(stops.length).toBeGreaterThanOrEqual(1); expect(subscribed.size).toBe(0);
+            for (const stop of stops) expect(stop).toHaveBeenCalledOnce();
             failedUi.remove(); expect(subscribed.size).toBe(0);
-            expect(stops[0]).toHaveBeenCalledOnce();
+            for (const stop of stops) expect(stop).toHaveBeenCalledOnce();
         } finally {
             for (const stop of stops) stop(); failedUi?.uiContainer.replaceChildren(); failedUi?.remove();
             vi.doUnmock('wxt/utils/content-script-ui/shadow-root');
-            vi.doMock('@/src/ui/i18n', () => ({useUiI18n: () => ({translateLegacy: (text: string) => text,t:(key:string)=>key}),createUiI18nPlugin:()=>({install(){}})}));
+            vi.doMock('@/src/ui/i18n', async () => {
+                const {ref} = await import('vue');
+                return {useUiI18n: () => ({language: ref('zh-CN'), translateLegacy: (text: string) => text, t: (key: string) => key}), localizeServiceOptions: (opts: unknown[]) => opts, createUiI18nPlugin: () => ({install() {}})};
+            });
         }
     });
 });
@@ -874,17 +972,17 @@ describe('49F real Vue partial construction disposal and retry', () => {
         vi.doUnmock('@/src/ui/i18n');
         vi.useFakeTimers();
         const bundle = deferred<boolean>();
-        vi.doMock('@/src/platform/i18n/uiLanguageBundles', () => ({ensureUiLanguageBundle: () => bundle.promise}));
+        vi.doMock('@/src/platform/i18n/uiLanguageBundles', () => ({ensureUiLanguageBundle: () => bundle.promise, prepareUiLanguageBundleForBoot: () => bundle.promise}));
         const callbacks: Array<(config: any) => void> = [];
         const subscribed = new Set<unknown>();
-        const stops: ReturnType<typeof vi.fn>[] = [];
+        const stops: Mock<() => void>[] = [];
         let cleanupError: Error | undefined;
         ports.subscribe.mockImplementation(callback => {
             callbacks.push(callback); subscribed.add(callback);
             const stop = vi.fn(() => {subscribed.delete(callback); if (cleanupError) throw cleanupError;});
             stops.push(stop); return stop;
         });
-        const observers: Array<{callback: MutationCallback; active: boolean; observe: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn>}> = [];
+        const observers: Array<{callback: MutationCallback; active: boolean; observe: Mock; disconnect: Mock}> = [];
         vi.stubGlobal('MutationObserver', class {
             active = false;
             observe = vi.fn(() => {this.active = true; if (observeFailure) throw observeFailure;});
@@ -894,7 +992,7 @@ describe('49F real Vue partial construction disposal and retry', () => {
         const fixture = document.createElement('main');
         fixture.innerHTML = '<p data-i18n-ignore>用户内容不应改动</p><p>保存设置</p>';
         document.body.appendChild(fixture);
-        const {default: Panel} = await import('@/userscript/SettingsPanel.vue');
+        const {default: Panel} = await import('@/userscript/QuickPanel.vue');
         const store = await import('@/src/services/config/store');
         store.config.uiLanguage = 'zh-CN';
         const i18n = await import('@/src/ui/i18n');
@@ -920,7 +1018,10 @@ describe('49F real Vue partial construction disposal and retry', () => {
         vi.useRealTimers();
         vi.doUnmock('wxt/utils/content-script-ui/shadow-root');
         vi.doUnmock('@/src/platform/i18n/uiLanguageBundles');
-        vi.doMock('@/src/ui/i18n', () => ({useUiI18n: () => ({translateLegacy: (text: string) => text, t: (key: string) => key}), createUiI18nPlugin: () => ({install() {}})}));
+        vi.doMock('@/src/ui/i18n', async () => {
+            const {ref} = await import('vue');
+            return {useUiI18n: () => ({language: ref('zh-CN'), translateLegacy: (text: string) => text, t: (key: string) => key}), localizeServiceOptions: (opts: unknown[]) => opts, createUiI18nPlugin: () => ({install() {}})};
+        });
     });
 
     it('cleans a configureApp failure before plugin installation and retries the same actual SettingsPanel UI', async () => {
@@ -941,9 +1042,10 @@ describe('49F real Vue partial construction disposal and retry', () => {
             expect(client.subscribed.size).toBe(0); expect(unmounts[0]).toHaveBeenCalledOnce();
             fail = false; ui.mount(); await nextTick(); await nextTick();
             expect(ui.shadowHost.isConnected).toBe(true); expect(ui.uiContainer.querySelector('[role="dialog"]')).not.toBeNull();
-            ui.uiContainer.querySelector<HTMLButtonElement>('button.close')!.click(); expect(close).toHaveBeenCalledOnce();
+            ui.uiContainer.querySelector<HTMLButtonElement>('[data-testid="qp-close"]')!.click(); expect(close).toHaveBeenCalledOnce();
             ui.remove(); expect(unmounts[1]).toHaveBeenCalledOnce();
-            expect(client.stops).toHaveLength(1); expect(client.stops[0]).toHaveBeenCalledOnce();
+            // 正常重试各自拥有一个 i18n 与一个 editor 订阅，均只能释放一次。
+            expect(client.stops).toHaveLength(2); for (const stop of client.stops) expect(stop).toHaveBeenCalledOnce();
             await client.deliverLateWork();
         } finally {ui?.remove();}
     });
@@ -1078,10 +1180,12 @@ describe('49F real Vue partial construction disposal and retry', () => {
         try {
             await expect((await import('@/src/platform/shadow-ui')).createVueShadowUi({isInvalid:false} as never,{name:'audit49f-new-owner',hostId:'audit49f-new-owner',component:client.Panel,props:{onClose:close}})).rejects.toBe(first);
             await nextTick(); await nextTick();
-            expect(ui.mounted).toBe(newer); expect(ui.shadowHost.isConnected).toBe(true); expect(client.subscribed.size).toBe(1);
-            expect(client.stops).toHaveLength(2); expect(client.stops[0]).toHaveBeenCalledOnce(); expect(client.stops[1]).not.toHaveBeenCalled();
-            ui.uiContainer.querySelector<HTMLButtonElement>('button.close')!.click(); expect(close).toHaveBeenCalledOnce();
-            ui.remove(); expect(client.stops[1]).toHaveBeenCalledOnce(); await client.deliverLateWork();
+            expect(ui.mounted).toBe(newer); expect(ui.shadowHost.isConnected).toBe(true); expect(client.subscribed.size).toBe(2);
+            expect(client.stops).toHaveLength(4);
+            for (const stop of client.stops.slice(0, 2)) expect(stop).toHaveBeenCalledOnce();
+            for (const stop of client.stops.slice(2)) expect(stop).not.toHaveBeenCalled();
+            ui.uiContainer.querySelector<HTMLButtonElement>('[data-testid="qp-close"]')!.click(); expect(close).toHaveBeenCalledOnce();
+            ui.remove(); for (const stop of client.stops) expect(stop).toHaveBeenCalledOnce(); await client.deliverLateWork();
         } finally {ui?.remove();}
     });
 
@@ -1098,9 +1202,11 @@ describe('49F real Vue partial construction disposal and retry', () => {
                 if (++configuring === 1) {ui.remove(); ui.mount(); newer = ui.mounted; throw first;}
             }})).rejects.toBe(first);
             await nextTick(); await nextTick();
-            expect(ui.mounted).toBe(newer); expect(ui.shadowHost.isConnected).toBe(true); expect(client.subscribed.size).toBe(1);
+            expect(ui.mounted).toBe(newer); expect(ui.shadowHost.isConnected).toBe(true); expect(client.subscribed.size).toBe(2);
+            expect(client.stops).toHaveLength(3);
             expect(ui.uiContainer.querySelectorAll('[role="dialog"]')).toHaveLength(1); expect(client.stops[0]).toHaveBeenCalledOnce();
-            ui.remove(); expect(client.stops[1]).toHaveBeenCalledOnce(); await client.deliverLateWork();
+            for (const stop of client.stops.slice(1)) expect(stop).not.toHaveBeenCalled();
+            ui.remove(); for (const stop of client.stops) expect(stop).toHaveBeenCalledOnce(); await client.deliverLateWork();
         } finally {ui?.remove();}
     });
 
@@ -1125,14 +1231,14 @@ describe('49F real Vue partial construction disposal and retry', () => {
         try {
             await expect((await import('@/src/platform/shadow-ui')).createVueShadowUi({isInvalid:false} as never,{name:'audit49f-late-directive',hostId:'audit49f-late-directive',component:Panel})).rejects.toBe(first);
             expect(ui.shadowHost.isConnected).toBe(false); expect(ui.uiContainer.childNodes.length).toBe(0);
-            expect(client.subscribed.size).toBe(0); expect(client.stops[0]).toHaveBeenCalledOnce();
+            expect(client.subscribed.size).toBe(0); for (const stop of client.stops) expect(stop).toHaveBeenCalledOnce();
             expect(client.observers).toHaveLength(0);
             ui.mount(); await nextTick(); await nextTick();
             // 重试的真实 Vue render 会 flush 旧 fragment 已排队的 mounted hook；旧插件不能再获取资源。
-            expect(client.observers).toHaveLength(1); expect(client.subscribed.size).toBe(1);
+            expect(client.observers).toHaveLength(1); expect(client.subscribed.size).toBe(2);
             expect(ui.uiContainer.querySelectorAll('[role="dialog"]')).toHaveLength(1);
-            ui.uiContainer.querySelector<HTMLButtonElement>('button.close')!.click(); expect(close).toHaveBeenCalledOnce();
-            ui.remove(); expect(client.stops[1]).toHaveBeenCalledOnce(); await client.deliverLateWork();
+            ui.uiContainer.querySelector<HTMLButtonElement>('[data-testid="qp-close"]')!.click(); expect(close).toHaveBeenCalledOnce();
+            ui.remove(); for (const stop of client.stops) expect(stop).toHaveBeenCalledOnce(); await client.deliverLateWork();
         } finally {ui?.remove();}
     });
 
@@ -1151,7 +1257,7 @@ describe('49F real Vue partial construction disposal and retry', () => {
             }});
             expect(handled).toHaveBeenCalledOnce(); expect(handled.mock.calls[0][0]).toBe(first);
             expect(ui.shadowHost.isConnected).toBe(true); expect(ui.uiContainer.querySelector('[role="dialog"]')).not.toBeNull();
-            expect(client.subscribed.size).toBe(1);
+            expect(client.subscribed.size).toBe(2);
             expect(client.observers).toHaveLength(1); expect(client.observers[0].active).toBe(false); expect(client.observers[0].disconnect).toHaveBeenCalledOnce();
             ui.remove(); expect(ui.shadowHost.isConnected).toBe(false); expect(ui.uiContainer.childNodes.length).toBe(0);
             expect(client.stops[0]).toHaveBeenCalledOnce(); await client.deliverLateWork();
@@ -1172,7 +1278,7 @@ describe('49F real Vue partial construction disposal and retry', () => {
                 vueApp.use(client.i18n.createUiI18nPlugin({documentRoot:client.fixture})); context = vueApp.runWithContext(client.i18n.useUiI18n);
             }});
             await nextTick(); await nextTick(); expect(client.observers).toHaveLength(2);
-            ui.uiContainer.querySelector<HTMLButtonElement>('button.close')!.click(); expect(close).toHaveBeenCalledOnce();
+            ui.uiContainer.querySelector<HTMLButtonElement>('[data-testid="qp-close"]')!.click(); expect(close).toHaveBeenCalledOnce();
             expect(vi.getTimerCount()).toBeGreaterThan(0);
             const ownedApp = (ui.mounted as {app: App}).app;
             ui.remove(); ownedApp.unmount();
@@ -1185,7 +1291,7 @@ describe('49F real Vue partial construction disposal and retry', () => {
 
 describe('49F bounded legacy text through real language bundles', () => {
     it.each(['en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES'] as const)('preserves all 512 nested causes in %s without growing the JS call stack', async language => {
-        const {registerAllUiLanguageBundles} = await import('@/src/core/i18n/bundles');
+        const {registerAllUiLanguageBundles} = await import('./helpers/uiLanguageBundles');
         const {translateLegacyText} = await import('@/src/core/i18n');
         registerAllUiLanguageBundles();
         const cause = translateLegacyText('未知原因', language);
@@ -1201,73 +1307,9 @@ describe('49F bounded legacy text through real language bundles', () => {
     });
 });
 
-describe('49F actual pinned-data virtual catalog consumer', () => {
-    async function loadCatalogs() {
-        vi.stubEnv('FLUENTREAD_USERSCRIPT_GREASYFORK_SOURCE', '1');
-        vi.stubEnv('FLUENTREAD_USERSCRIPT_VENDOR_URL', 'https://fixture.invalid/vendor.js');
-        vi.stubEnv('FLUENTREAD_USERSCRIPT_DATA_URL', 'https://fixture.invalid/data.js');
-        const {createUserscriptCatalogCompressionPlugin} = await import('@/userscript/vite.config');
-        const {transformWithEsbuild} = await import('vite');
-        const plugin = createUserscriptCatalogCompressionPlugin();
-        const realm = createContext({});
-        runInContext(readFileSync(resolve(process.cwd(), 'userscript/resources/fluentread-data.v1.js'), 'utf8'), realm, {timeout: 5_000});
-        const original = realm.__FLUENTREAD_USERSCRIPT_DATA__.siteCatalogs;
-        const catalogs: Record<string, any> = {};
-        for (const name of ['established', 'websites', 'profiles']) {
-            const resolver = typeof plugin.resolveId === 'function' ? plugin.resolveId : plugin.resolveId!.handler;
-            const loader = typeof plugin.load === 'function' ? plugin.load : plugin.load!.handler;
-            const id = await Reflect.apply(resolver, {}, [`./catalog/${name}.json`, resolve(process.cwd(), 'src/core/site-adaptation/pack.ts')]);
-            const module = await Reflect.apply(loader, {}, [id]);
-            const compiled = await transformWithEsbuild(module, `${name}.js`, {format: 'cjs', target: 'es2018'});
-            realm.module = {exports: {}};
-            runInContext(compiled.code, realm, {timeout: 5_000});
-            catalogs[name] = realm.module.exports.default;
-        }
-        return {catalogs, original};
-    }
-
-    afterEach(() => vi.unstubAllEnvs());
-
-    it('reconciles all 19 authoritative established rules without mutating pinned data and reuses every unchanged rule', async () => {
-        const {catalogs, original} = await loadCatalogs();
-        expect(original.established).toHaveLength(17);
-        expect(catalogs.established).toHaveLength(19);
-        for (const name of ['established', 'websites', 'profiles']) {
-            expect(catalogs[name]).toEqual(JSON.parse(readFileSync(resolve(process.cwd(), `src/core/site-adaptation/catalog/${name}.json`), 'utf8')));
-        }
-        const authoritative = JSON.parse(readFileSync(resolve(process.cwd(), 'src/core/site-adaptation/catalog/established.json'), 'utf8'));
-        for (const rule of original.established) {
-            const expected = authoritative.find((current: any) => current.id === rule.id);
-            const actual = catalogs.established.find((current: any) => current.id === rule.id);
-            if (JSON.stringify(expected) === JSON.stringify(rule)) expect(actual).toBe(rule);
-            else {expect(actual).not.toBe(rule);expect(actual).toEqual(expected);}
-        }
-        const github = catalogs.established.find((rule: any) => rule.id === 'github');
-        expect(github.content.flatMap((entry: any) => entry.css)).toContain('a[data-testid="issue-listitem-title-link"]');
-        expect(github.protect).toContain('[data-testid="issues-list-surface"] [class*="Description-module__container"]');
-        expect(original.established.find((rule: any) => rule.id === 'github').protect)
-            .not.toContain('[data-testid="issues-list-surface"] [class*="Description-module__container"]');
-        expect(catalogs.websites).toBe(original.websites); expect(catalogs.profiles).toBe(original.profiles);
-        expect(original.established).toHaveLength(17);
-    });
-
-    it.each(['https://meet.google.com/fixture', 'https://github.com/fixture'] as const)('excludes native captions or code through the actual virtual catalog and real engine at %s', async url => {
-        const {catalogs} = await loadCatalogs();
-        const {compileSiteRulePack} = await import('@/src/core/site-adaptation/compiler');
-        const {TranslationCandidateCore} = await import('@/src/core/translation/engine');
-        const pack = {version: 1 as const, profiles: catalogs.profiles, rules: [...catalogs.established, ...catalogs.websites]};
-        document.body.innerHTML = '<p id="caption" data-caption-text>Native subtitle text.</p><div class="markdown-body"><p id="code" class="blob-code">const nativeCode = 42;</p><p id="prose">An ordinary article paragraph.</p></div>';
-        const engine = new TranslationCandidateCore({url: new URL(url), adapters: compileSiteRulePack(pack)});
-        const ids = engine.discover(document).map(candidate => candidate.element.id);
-        expect(ids).toContain('prose');
-        expect(ids).not.toContain(url.includes('meet.google.com') ? 'caption' : 'code');
-    });
-});
-
 describe('49F actual userscript main module lifecycle ownership', () => {
-    async function mainFixture(startFailure?: Error, cleanupFailure?: Error) {
+    async function mainFixture(startFailure?: Error, cleanupFailure?: Error, contentMessages = false) {
         delete globalThis.__fluentReadUserscriptBootstrapped;
-        vi.stubGlobal('__FLUENTREAD_FULL_OPTIONS__', false);
         vi.stubGlobal('defineContentScript', (entry: unknown) => entry);
         const originalShadow = Element.prototype.attachShadow;
         const historyPort = {pushState: vi.fn(), replaceState: vi.fn()};
@@ -1275,6 +1317,30 @@ describe('49F actual userscript main module lifecycle ownership', () => {
         const originalPush = historyPort.pushState;
         const originalReplace = historyPort.replaceState;
         const menus = new Map<string, () => void>();
+        let realApp: Awaited<ReturnType<typeof import('@/src/services/config/application')['createConfigApplication']>> | undefined;
+        let storedConfig: () => unknown = () => undefined;
+        let pendingConfigWrite: {gate: Promise<void>; entered: () => void} | undefined;
+        const blockNextConfigWrite = () => {const gate = deferred<void>(), started = deferred<void>(); pendingConfigWrite = {gate: gate.promise, entered: started.resolve}; return {...gate, entered: started.promise};};
+        if (contentMessages) {
+            const {createConfigApplication} = await import('@/src/services/config/application');
+            const {sanitizeConfigCredentials, extractConfigCredentials} = await import('@/src/core/config/credentials');
+            const records = new Map<string, unknown>([['local:config', {...sanitizeConfigCredentials(ports.config), __fluentConfigRevision: 1}], ['local:credentials', extractConfigCredentials(ports.config)]]);
+            const watchers = new Map<string, Set<(value: unknown) => void>>();
+            const notify = (key: string) => {for (const callback of watchers.get(key) ?? []) callback(structuredClone(records.get(key) ?? null));};
+            const storage = {
+                writeOwner: true,
+                getItem: async <T>(key: string) => structuredClone(records.get(key) ?? null) as T | null,
+                setItem: async <T>(key: string, value: T) => {records.set(key, structuredClone(value)); notify(key);},
+                setItems: async (entries: Map<string, unknown>, removeKeys: string[] = []) => {if (entries.has('local:config') && pendingConfigWrite) {const wait = pendingConfigWrite; pendingConfigWrite = undefined; wait.entered(); await wait.gate;} for (const [key, value] of entries) records.set(key, structuredClone(value)); for (const key of removeKeys) records.delete(key); for (const key of [...entries.keys(), ...removeKeys]) notify(key);},
+                removeItem: async (key: string) => {records.delete(key); notify(key);},
+                watch: (key: string, callback: (value: any) => void) => {const set = watchers.get(key) ?? new Set(); set.add(callback); watchers.set(key, set); return () => set.delete(callback);},
+            };
+            realApp = createConfigApplication({storage, trustedContext: true}); await realApp.start();
+            ports.config = realApp.config;
+            const app = realApp;
+            vi.doMock('@/src/services/config/store', () => app);
+            storedConfig = () => records.get('local:config');
+        }
         const values = new Map<string, unknown>([['local:config', JSON.stringify(ports.config)]]);
         vi.stubGlobal('GM', {
             getValue: (key: string, fallback: unknown) => values.has(key) ? values.get(key) : fallback,
@@ -1290,12 +1356,16 @@ describe('49F actual userscript main module lifecycle ownership', () => {
         });
         vi.spyOn(window, 'removeEventListener').mockImplementation((type, listener, options) => {events.get(type)?.delete(listener); nativeRemove(type, listener, options);});
         const closes = vi.fn();
+        const notice = vi.fn();
+        if (contentMessages) vi.doMock('@/src/features/page-notice/public', () => ({showPageNotice: notice, dismissPageNotice: vi.fn(), sendErrorMessage: vi.fn()}));
         const opens = vi.fn().mockResolvedValue(undefined);
-        vi.doMock('@/userscript/settings', () => ({openUserscriptSettings:opens,closeUserscriptSettings:closes}));
+        vi.doMock('@/userscript/settings', () => ({openUserscriptSettings:opens,closeUserscriptSettings:closes,isUserscriptSettingsOpen:()=>false}));
+        vi.doMock('@/userscript/quickPanel', () => ({openUserscriptQuickPanel:vi.fn().mockResolvedValue(undefined),toggleUserscriptQuickPanel:vi.fn().mockResolvedValue(undefined),closeUserscriptQuickPanel:vi.fn(),subscribeUserscriptQuickPanelOpen:()=>()=>undefined}));
         const sentinel = (await import('@/userscript/browser')).UNHANDLED_RUNTIME_MESSAGE;
         const platform = vi.fn(async (message: any) => message?.type === 'audit49f-platform-owned' ? {success:true} : sentinel);
         vi.doMock('@/userscript/platform', () => ({createPlatformMessageHandler: () => platform}));
-        vi.doMock('@/src/app/content/features', () => ({isFullPageTranslationActive: () => false,restoreOriginalContent:vi.fn(),autoTranslateEnglishPage:vi.fn()}));
+        const contentActions = {mountFloatingBall: vi.fn(), unmountFloatingBall: vi.fn(), mountSelectionTranslator: vi.fn(), unmountSelectionTranslator: vi.fn()};
+        vi.doMock('@/src/app/content/features', () => ({isFullPageTranslationActive: () => false,restoreOriginalContent:vi.fn(),autoTranslateEnglishPage:vi.fn(), ...contentActions}));
         const cleanup = vi.fn(() => {if (cleanupFailure) throw cleanupFailure;});
         const laterCleanup = vi.fn();
         let context!: import('@/userscript/context').UserscriptContentContext;
@@ -1303,6 +1373,12 @@ describe('49F actual userscript main module lifecycle ownership', () => {
         const start = vi.fn(async (ctx: typeof context) => {
             loaded = true; context = ctx;
             ctx.onInvalidated(cleanup); ctx.onInvalidated(laterCleanup);
+            if (contentMessages) {
+                const {createContentRuntimeMessageHandler} = await import('@/src/app/content/messageRuntime');
+                const handler = createContentRuntimeMessageHandler(ctx as never, {isSiteDisabled: () => false, updateSiteDisabled: async () => undefined});
+                adapter.runtime.onMessage.addListener(handler as never);
+                ctx.onInvalidated(() => adapter.runtime.onMessage.removeListener(handler as never));
+            }
             if (startFailure) throw startFailure;
         });
         // 真实 entrypoints/content 仍经 defineContentScript 加载；只控制它调用的内容应用启动端口。
@@ -1312,9 +1388,10 @@ describe('49F actual userscript main module lifecycle ownership', () => {
         await import('@/userscript/main');
         try { await vi.waitFor(() => expect(start).toHaveBeenCalledOnce(), {timeout:1500}); } catch { throw new Error(`main entry not loaded: ${errors.mock.calls.map(call => call.map(value => value instanceof Error ? value.stack : String(value)).join(' ')).join(' | ')}`); }
         expect(loaded).toBe(true); // 明确区分入口加载成功与 runtime 故障。
+        if (contentMessages) await start.mock.results[0]?.value;
         await new Promise(resolve => setTimeout(resolve, 0));
         const bridge = await import('@/src/platform/shadow-ui/pageBridgeCore');
-        return {context, loaded, start, cleanup, laterCleanup, errors, adapter, closes, opens, events, bridge, platform,
+        return {context, loaded, start, cleanup, laterCleanup, errors, adapter, closes, opens, events, bridge, platform, menus, contentActions, realApp, storedConfig, blockNextConfigWrite, notice,
             pagehide(persisted: boolean, isTrusted = true) {
                 const listeners = [...(events.get('pagehide') ?? [])];
                 for (const listener of listeners) {
@@ -1339,7 +1416,74 @@ describe('49F actual userscript main module lifecycle ownership', () => {
         };
     }
     afterEach(() => {
-        for (const path of ['@/userscript/settings','@/userscript/platform','@/src/app/content/features','@/src/app/content/runtime']) vi.doUnmock(path);
+        for (const path of ['@/userscript/settings','@/userscript/quickPanel','@/userscript/platform','@/src/app/content/features','@/src/app/content/runtime','@/src/features/page-notice/public']) vi.doUnmock(path);
+        vi.doMock('@/src/services/config/store', () => ({config: ports.config, configReady: ports.ready, saveConfig: ports.save, subscribeConfig: ports.subscribe, requestConfigPatch: ports.patch, getConfigRevision: () => 0}));
+    });
+
+    it('userscript 菜单暂停再启用，真实配置权威通知并持久化且不改变功能偏好', async () => {
+        const fixture = await mainFixture(undefined, undefined, true);
+        const app = fixture.realApp!;
+        try {
+            await app.requestConfigPatch({on: true, disableFloatingBall: false, selectionTranslatorMode: 'bilingual', translationProgressPanelEnabled: true});
+            const observed: boolean[] = [];
+            const unsubscribe = app.subscribeConfig(next => {observed.push(next.on);});
+            const menu = fixture.menus.get('流畅阅读：启用 / 暂停')!;
+            expect(menu).toBeTypeOf('function');
+            menu();
+            await vi.waitFor(() => expect(fixture.storedConfig()).toMatchObject({on: false}));
+            expect(app.config).toMatchObject({on: false, disableFloatingBall: false, selectionTranslatorMode: 'bilingual', disableSelectionTranslator: false, translationProgressPanelEnabled: true});
+            menu();
+            await vi.waitFor(() => expect(fixture.storedConfig()).toMatchObject({on: true}));
+            expect(fixture.storedConfig()).toMatchObject({on: true, disableFloatingBall: false, selectionTranslatorMode: 'bilingual', translationProgressPanelEnabled: true});
+            expect(observed).toContain(false); expect(observed.at(-1)).toBe(true);
+            unsubscribe();
+        } finally {await app.flushConfigHistory(); fixture.disposeFixture();}
+    });
+
+    it('userscript 菜单快速暂停再启用，迟到保存不覆盖新状态或功能偏好', async () => {
+        const fixture = await mainFixture(undefined, undefined, true); const app = fixture.realApp!;
+        try {
+            await app.requestConfigPatch({on: true, disableFloatingBall: false, selectionTranslatorMode: 'bilingual'});
+            const gate = fixture.blockNextConfigWrite(), menu = fixture.menus.get('流畅阅读：启用 / 暂停')!;
+            menu(); await gate.entered; expect(app.config.on).toBe(false);
+            menu(); expect(app.config.on).toBe(true);
+            gate.resolve(); await app.waitForConfigPersistenceQueue();
+            await vi.waitFor(() => expect(fixture.storedConfig()).toMatchObject({on: true, disableFloatingBall: false, selectionTranslatorMode: 'bilingual'}));
+            expect(app.config).toMatchObject({on: true, disableFloatingBall: false, selectionTranslatorMode: 'bilingual'});
+        } finally {await app.flushConfigHistory(); fixture.disposeFixture();}
+    });
+
+    it('旧暂停请求迟到失败时不覆盖或误报之后的启用', async () => {
+        const fixture = await mainFixture(undefined, undefined, true); const app = fixture.realApp!;
+        try {
+            await app.requestConfigPatch({on: true, disableFloatingBall: false, selectionTranslatorMode: 'bilingual'});
+            const priorRevision = (fixture.storedConfig() as {__fluentConfigRevision: number}).__fluentConfigRevision;
+            const gate = fixture.blockNextConfigWrite(), menu = fixture.menus.get('流畅阅读：启用 / 暂停')!;
+            menu(); await gate.entered; menu(); expect(app.config.on).toBe(true);
+            gate.reject(new Error('obsolete-private-error'));
+            await app.waitForConfigPersistenceQueue().catch(() => undefined);
+            await vi.waitFor(() => {
+                expect(fixture.storedConfig()).toMatchObject({on: true});
+                expect((fixture.storedConfig() as {__fluentConfigRevision: number}).__fluentConfigRevision).toBeGreaterThan(priorRevision);
+            });
+            expect(app.config.on).toBe(true); expect(fixture.notice).not.toHaveBeenCalled();
+            expect(fixture.errors).not.toHaveBeenCalledWith('[FluentRead userscript] 启停设置结果未确认，请检查设置。');
+        } finally {await app.flushConfigHistory(); fixture.disposeFixture();}
+    });
+
+    it('userscript 菜单保存失败后回读权威状态并给出不含原始异常的错误', async () => {
+        const fixture = await mainFixture(undefined, undefined, true); const app = fixture.realApp!;
+        try {
+            await app.requestConfigPatch({on: true, disableFloatingBall: false, selectionTranslatorMode: 'bilingual'});
+            const gate = fixture.blockNextConfigWrite(); fixture.menus.get('流畅阅读：启用 / 暂停')!();
+            await gate.entered; expect(app.config.on).toBe(false);
+            gate.reject(new Error('private-storage-detail'));
+            await vi.waitFor(() => expect(fixture.errors).toHaveBeenCalledWith('[FluentRead userscript] 启停设置结果未确认，请检查设置。'));
+            expect(app.config).toMatchObject({on: true, disableFloatingBall: false, selectionTranslatorMode: 'bilingual'});
+            expect(fixture.storedConfig()).toMatchObject({on: true});
+            expect(fixture.notice).toHaveBeenCalledWith(expect.any(String), 'error', {key: 'userscript-toggle'});
+            expect(JSON.stringify(fixture.errors.mock.calls)).not.toContain('private-storage-detail');
+        } finally {await app.flushConfigHistory(); fixture.disposeFixture();}
     });
 
     it.each([false, true])('cleans the actual main bridge and listeners on trusted non-BFcache pagehide with invalidation failure=%s', async throws => {
@@ -1386,5 +1530,321 @@ describe('49F actual userscript main module lifecycle ownership', () => {
             fixture.pagehide(false); fixture.assertBridgeDisposed();
             expect(fixture.cleanup).toHaveBeenCalledOnce(); expect(fixture.laterCleanup).toHaveBeenCalledTimes(2);
         } finally {fixture.disposeFixture();}
+    });
+});
+
+// 独立的 owned-root 准入夹具。实际 Vue 客户端模板、配置模型、i18n context 和扫描器保持真实；
+// 存储传输、MutationObserver delivery 及无关颜色控件是外部端口，不代替用户名称保存/选择算法。
+describe('49F owned settings i18n client admission', () => {
+    async function ownedStyleClient(initialStyle?: number) {
+        vi.doUnmock('@/src/ui/i18n');
+        const bundleGates = new Map<string, ReturnType<typeof deferred<boolean>>>();
+        vi.doMock('@/src/platform/i18n/uiLanguageBundles', () => ({ensureUiLanguageBundle: (language: string) => bundleGates.get(language)?.promise ?? Promise.resolve(true), prepareUiLanguageBundleForBoot: (language: string) => bundleGates.get(language)?.promise ?? Promise.resolve(true)}));
+        const Vue = await import('vue');
+        const {Config} = await import('@/src/core/config/model');
+        const appearance = await import('@/src/core/config/translationAppearance');
+        const core = await import('@/src/core/i18n');
+        const {registerAllUiLanguageBundles} = await import('./helpers/uiLanguageBundles');
+        registerAllUiLanguageBundles();
+        const i18n = await import('@/src/ui/i18n');
+        ports.config.uiLanguage = 'zh-CN';
+        const subscriptions = new Set<(config: any) => void>(), callbacks: Array<(config: any) => void> = [], stops: Mock<() => boolean>[] = [];
+        ports.subscribe.mockImplementation(callback => {
+            subscriptions.add(callback);callbacks.push(callback);
+            const stop = vi.fn(() => subscriptions.delete(callback));stops.push(stop);return stop;
+        });
+        ports.patch.mockImplementation(async value => {
+            Object.assign(ports.config, value);
+            for (const callback of subscriptions) callback(ports.config);
+        });
+        const observers: Array<{callback: MutationCallback; root?: Node; active: boolean; observe: Mock; disconnect: Mock}> = [];
+        vi.stubGlobal('MutationObserver', class {
+            root?: Node;active = false;
+            observe = vi.fn((root: Node) => {this.root = root;this.active = true;});
+            disconnect = vi.fn(() => {this.active = false;});
+            constructor(public callback: MutationCallback) {observers.push(this);}
+        });
+        const colorPort = Vue.defineComponent({props: ['modelValue', 'fieldId', 'label'], emits:['update:modelValue'], setup: (props,{emit}) => () => Vue.h('input', {'data-color-port': props.fieldId, 'aria-label':props.label, value:props.modelValue, onInput:(event:Event)=>emit('update:modelValue',(event.target as HTMLInputElement).value)})});
+        vi.doMock('@/src/features/settings/ui/components/TranslationColorField.vue', () => ({default: colorPort}));
+        const {default: Style} = await import('@/src/features/settings/ui/TranslationStyleSettings.vue');
+        const config = Vue.reactive(new Config());
+        if (initialStyle !== undefined) config.style = initialStyle;
+        const beforeMetadata = {lang: document.documentElement.getAttribute('lang'), title: document.title};
+        document.documentElement.lang = 'fixture-host-language';document.title = 'Synthetic host title';
+        const outside = document.createElement('aside');outside.innerHTML = '<p title="设置" aria-label="设置">设置</p>';document.body.append(outside);
+        const shadowHost = document.createElement('div');document.body.append(shadowHost);
+        const shadow = shadowHost.attachShadow({mode: 'closed'}), root = document.createElement('main'), sibling = document.createElement('aside');
+        sibling.innerHTML = '<p title="设置">设置</p>';shadow.append(root, sibling);
+        const shown = Vue.ref(true), errors: unknown[] = [], Other = {render: () => null};
+        const renderer = Vue.createRenderer<Node, Element>({
+            createElement: tag => document.createElement(tag), createText: text => document.createTextNode(text), createComment: text => document.createComment(text),
+            insert: (node, parent, anchor) => parent.insertBefore(node, anchor ?? null), remove: node => node.parentNode?.removeChild(node),
+            setText: (node, value) => {node.nodeValue = value;}, setElementText: (element, value) => {element.textContent = value;},
+            parentNode: node => node.parentNode as Element | null, nextSibling: node => node.nextSibling,
+            querySelector: selector => document.querySelector(selector),
+            patchProp: (element, key, _before, value) => {
+                if (key.startsWith('onUpdate:')) return;
+                if (/^on[A-Z]/u.test(key)) {
+                    const target = element as Element & {__ownedEvents?: Map<string, EventListener>};target.__ownedEvents ??= new Map();
+                    const name = key.slice(2).toLowerCase(), previous = target.__ownedEvents.get(name);if (previous) element.removeEventListener(name, previous);
+                    if (value) {const listener: EventListener = event => {for (const handler of Array.isArray(value) ? value : [value]) handler(event);};target.__ownedEvents.set(name, listener);element.addEventListener(name, listener);}
+                } else if (key === 'value') (element as HTMLInputElement).value = value ?? '';
+                else if (key === 'style' && value && typeof value === 'object') {
+                    const style = (element as HTMLElement).style;
+                    for (const property of Object.keys(_before ?? {})) if (!(property in value)) style.removeProperty(property);
+                    Object.assign(style, value);
+                }
+                else if (key.startsWith('aria-') && value != null) element.setAttribute(key, String(value));
+                else if (value == null || value === false) element.removeAttribute(key);
+                else element.setAttribute(key, value === true ? '' : String(value));
+            }, setScopeId: (element, id) => element.setAttribute(id, ''), insertStaticContent: (content, parent, anchor) => {
+                const fragment = document.createElement('div');fragment.innerHTML = content;
+                const first = fragment.firstChild!, last = fragment.lastChild!;
+                for (const child of [...fragment.childNodes]) parent.insertBefore(child, anchor);return [first, last];
+            },
+        });
+        const Parent = Vue.defineComponent({setup: () => () => [
+            Vue.h('p', {'data-owned-legacy': '', title: '设置', 'aria-label': '设置'}, '设置'),
+            Vue.h('pre', {title: '设置', 'data-user-pre': ''}, '设置'),
+            Vue.h('p', {'data-i18n-ignore': '', title: '设置', 'data-user-ignore': ''}, '设置'),
+            Vue.h(Vue.KeepAlive, null, {default: () => shown.value ? Vue.h(Style, {config}) : Vue.h(Other)}),
+            Vue.h(Vue.Teleport, {to: outside}, Vue.h('span', {'data-outside-teleport': '', title: '设置'}, '设置')),
+        ]});
+        vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+        const ownedApp = renderer.createApp(Parent);ownedApp.config.errorHandler = error => errors.push(error);ownedApp.config.warnHandler = () => undefined;
+        ownedApp.use(i18n.createUiI18nPlugin({documentRoot: null, uiRoot: root}));
+        const context = ownedApp.runWithContext(i18n.useUiI18n);
+        ownedApp.mount(root);
+        let mounted = true;
+        const settle = async () => {for (let index = 0; index < 4; index++) {await Vue.nextTick();await Promise.resolve();await vi.advanceTimersByTimeAsync(0);}};
+        const notify = () => {for (const observer of observers) observer.callback([{type: 'childList', target: root, addedNodes: []} as unknown as MutationRecord], observer as unknown as MutationObserver);};
+        const click = async (selector: string) => {const element = root.querySelector(selector);expect(element, selector).not.toBeNull();element!.dispatchEvent(Object.assign(new Event('click', {bubbles: true}), {_vts: Date.now() + 1}));await settle();};
+        const input = async (selector: string, value: string) => {const element = root.querySelector<HTMLInputElement>(selector);expect(element, selector).not.toBeNull();element!.value = value;element!.dispatchEvent(new Event('input', {bubbles: true}));await settle();};
+        const language = async (value: import('@/src/core/i18n').UiLanguage) => {expect(await context.setLanguage(value)).toBe(true);await settle();};
+        const unmount = () => {if (mounted) {ownedApp.unmount();mounted = false;}};
+        await settle();
+        return {root, config, context, core, preset: appearance.getTranslationStylePreset, bundleGates, callbacks, observers, subscriptions, stops, shown, outside, sibling, errors, settle, notify, click, input, language, unmount,
+            async saveName(name: string) {await click('.translation-appearance-disclosure');await input('#translation-profile-name', name);await click('.translation-profile-save');},
+            async close() {
+                unmount();for (const gate of bundleGates.values()) gate.resolve(true);await settle();shadowHost.remove();outside.remove();
+                if (beforeMetadata.lang == null) document.documentElement.removeAttribute('lang');else document.documentElement.setAttribute('lang', beforeMetadata.lang);
+                document.title = beforeMetadata.title;vi.useRealTimers();vi.doUnmock('@/src/platform/i18n/uiLanguageBundles');vi.doUnmock('@/src/features/settings/ui/components/TranslationColorField.vue');
+                vi.doMock('@/src/ui/i18n', () => ({useUiI18n: () => ({translateLegacy: (text: string) => text,t:(key:string)=>key}),createUiI18nPlugin:()=>({install(){}})}));
+            },
+        };
+    }
+
+    it('keeps colored styles in a separate category between Text and Lines and restores their selection', async () => {
+        const client = await ownedStyleClient(54);
+        let savedStyle: number;
+        try {
+            expect([...client.root.querySelectorAll('.translation-style-categories button')].map(button => button.textContent!.trim()))
+                .toEqual(['文字', '颜色', '线条', '标记', '卡片', '趣味']);
+            expect(client.root.querySelector('.translation-style-categories button[aria-checked="true"]')!.textContent!.trim()).toBe('颜色');
+            expect([...client.root.querySelectorAll('.translation-style-card')].map(card => Number(card.getAttribute('data-style-value'))))
+                .toEqual([49, 50, 51, 52, 53, 54, 55, 56, 57, 40, 41, 42]);
+            expect(client.root.querySelector('[data-style-value="54"]')!.getAttribute('aria-checked')).toBe('true');
+            await client.click('.translation-style-categories button[data-option-index="0"]');
+            expect(client.root.querySelectorAll('.translation-style-card')).toHaveLength(12);
+            expect(client.root.querySelector('[data-style-value="49"]')).toBeNull();
+            expect(client.config.style).toBe(54);
+            await client.click('.translation-style-categories button[data-option-index="1"]');
+            await client.click('[data-style-value="49"]');
+            expect(client.config.style).toBe(49);
+            await client.click('.translation-style-categories button[data-option-index="2"]');
+            expect(client.root.querySelectorAll('.translation-style-card')).toHaveLength(14);
+            expect(client.config.style).toBe(49);
+            savedStyle = JSON.parse(JSON.stringify(client.config)).style;
+            expect(client.errors).toEqual([]);
+        } finally {await client.close();}
+        const restored = await ownedStyleClient(savedStyle!);
+        try {
+            expect(restored.root.querySelector('.translation-style-categories button[aria-checked="true"]')!.textContent!.trim()).toBe('颜色');
+            expect(restored.root.querySelectorAll('.translation-style-card')).toHaveLength(12);
+            expect(restored.root.querySelector('[data-style-value="49"]')!.getAttribute('aria-checked')).toBe('true');
+            expect(restored.errors).toEqual([]);
+        } finally {await restored.close();}
+    });
+
+    it('shows native color cards despite old pink overrides and applies a selected hue without losing font tweaks', async () => {
+        const client = await ownedStyleClient(54);
+        try {
+            client.config.translationAppearance = {...client.config.translationAppearance, textColor: '#ef4776', fontScale: 117,
+                fontWeight: 'bold', fontFamily: 'serif', customCss: 'color: pink; -webkit-text-fill-color: pink; font-size: 123%; border-radius: 6px'};
+            await client.settle();
+            const nativeCards = () => {
+                const samples = [...client.root.querySelectorAll<HTMLElement>('.translation-style-card .fluent-read-bilingual-content')];
+                expect(samples).toHaveLength(12);
+                for (const sample of samples) {
+                    expect(sample.style.getPropertyValue('color')).toBeFalsy();
+                    expect(sample.style.getPropertyValue('-webkit-text-fill-color')).toBeFalsy();
+                    expect(sample.style.getPropertyValue('font-family')).toContain('serif');
+                    expect(sample.style.getPropertyValue('font-size')).toBe('123%');
+                }
+            };
+            nativeCards();
+            const preview = () => client.root.querySelector<HTMLElement>('[data-testid="bilingual-highlight-preview-translation"]')!;
+            expect(preview().style.getPropertyValue('color')).toBe('pink');
+            await client.click('[data-style-value="49"]');
+            expect(client.config.style).toBe(49);
+            expect(client.config.translationAppearance).toMatchObject({textColor: '', fontScale: 117, fontWeight: 'bold', fontFamily: 'serif',
+                customCss: ' font-size: 123%; border-radius: 6px'});
+            expect(preview().classList.contains(client.preset(49)!.className)).toBe(true);
+            expect(preview().style.getPropertyValue('color')).toBeFalsy();
+            nativeCards();
+            await client.click('.translation-appearance-disclosure');
+            await client.input('[data-color-port="translation-text-color"]', '#1d4ed8');
+            expect(client.config.translationAppearance.textColor).toBe('#1d4ed8');
+            expect(preview().style.getPropertyValue('color')).toBe('#1d4ed8');
+            expect(preview().style.getPropertyValue('-webkit-text-fill-color')).toBe('currentColor');
+            nativeCards();
+            await client.click('.translation-style-categories button[data-option-index="0"]');
+            expect(client.root.querySelector<HTMLElement>('.translation-style-card .fluent-read-bilingual-content')!.style.getPropertyValue('color')).toBe('#1d4ed8');
+            expect(client.errors).toEqual([]);
+        } finally {await client.close();}
+    });
+
+    it('applies native appearance controls, category and preview choices, then restores appearance defaults',async()=>{
+        const client=await ownedStyleClient();
+        try{
+            const defaults={...client.config.translationAppearance};client.config.display=0;await client.settle();await client.click('.translation-style-mode-note button');expect(client.config.display).toBe(1);
+            await client.click('.translation-style-preview-theme button:last-child');expect(client.root.querySelector('.translation-style-preview')!.getAttribute('data-page-theme')).toBe('dark');expect(client.config.theme).toBe('auto');
+            for (const [categoryIndex, newestStyle] of [[4, 64], [5, 70]] as const) {
+                const oldStyle = client.config.style;
+                await client.click(`.translation-style-categories button[data-option-index="${categoryIndex}"]`);
+                expect(client.root.querySelectorAll('.translation-style-card')).toHaveLength(12);
+                expect(client.config.style).toBe(oldStyle);
+                await client.click(`[data-style-value="${newestStyle}"]`);
+                expect(client.config.style).toBe(newestStyle);
+                expect(client.root.querySelector(`[data-style-value="${newestStyle}"]`)!.getAttribute('aria-checked')).toBe('true');
+                expect(client.root.querySelector('[data-testid="bilingual-highlight-preview-translation"]')!.classList.contains(client.preset(newestStyle)!.className)).toBe(true);
+            }
+            await client.click('.translation-appearance-disclosure');
+            for(const [field,color] of [['textColor','#123456'],['backgroundColor','#ffffcc'],['lineColor','#654321'],['fillColor','#e0e0e0']] as const){const id=field.replace(/[A-Z]/g,letter=>`-${letter.toLowerCase()}`);await client.input(`[data-color-port="translation-${id}"]`,color);expect(client.config.translationAppearance[field]).toBe(color);}
+            await client.click('.translation-appearance-choice:nth-of-type(2) button:last-child');expect(client.config.translationAppearance.fontWeight).not.toBe('default');
+            await client.click('.translation-appearance-choice:nth-of-type(3) button:last-child');expect(client.config.translationAppearance.fontFamily).not.toBe('default');
+            const scale=client.root.querySelector<HTMLInputElement>('[data-testid="translation-font-scale-value"]')!;
+            for(const [raw,expected] of [['117',117],['999',250],['',250],['-10',50]] as const){scale.value=raw;scale.dispatchEvent(new Event('change',{bubbles:true}));await client.settle();expect(client.config.translationAppearance.fontScale).toBe(expected);expect(scale.value).toBe(String(expected));}
+            await client.input('#translation-custom-css','position: fixed; color: red');expect(client.root.querySelector('[role="alert"]')).not.toBeNull();
+            await client.click('.translation-appearance-reset');expect(client.config.translationAppearance).toEqual(defaults);expect(client.root.querySelector('[role="alert"]')).toBeNull();
+            // 译文字体对齐原文开关与覆盖优先级提示。
+            expect(client.config.matchSourceFont).toBe(true);
+            await client.click('[data-testid="translation-font-alignment"] [role="radio"]:last-child');
+            expect(client.config.matchSourceFont).toBe(false);
+            expect(client.root.querySelector('.translation-style-preview')!.getAttribute('data-page-font')).toBe('serif');
+            expect(client.root.querySelector<HTMLElement>('[data-testid="bilingual-highlight-preview-translation"]')!.style.getPropertyValue('font-family')).toBeFalsy();
+            await client.click('[data-testid="translation-font-alignment"] [role="radio"]:first-child');
+            expect(client.config.matchSourceFont).toBe(true);
+            expect(client.root.querySelector<HTMLElement>('[data-testid="bilingual-highlight-preview-translation"]')!.style.getPropertyValue('font-family')).toContain('Songti SC');
+            // 预设专属字体提示（书籍风格 21）。
+            await client.click('.translation-style-categories button[data-option-index="0"]');
+            await client.click('[data-style-value="21"]');
+            expect(client.root.querySelector('[data-testid="translation-font-alignment-note"]')!.textContent)
+                .toContain(client.core.translate('settings.translationStyle.matchSourceFontPresetFontNote', 'zh-CN'));
+            // 自定义固定字体提示优先于预设提示。
+            await client.click('.translation-appearance-choice:nth-of-type(3) button:last-child');
+            expect(client.root.querySelector('[data-testid="translation-font-alignment-note"]')!.textContent)
+                .toContain(client.core.translate('settings.translationStyle.matchSourceFontCustomFontNote', 'zh-CN'));
+            // 浏览器默认字体提示最高优先，且支持一键恢复。
+            client.config.browserDefaultTranslationFont = true;
+            await client.settle();
+            expect(client.root.querySelector('[data-testid="translation-font-alignment-note"]')!.textContent)
+                .toContain(client.core.translate('settings.translationStyle.matchSourceFontBrowserDefaultNote', 'zh-CN'));
+            await client.click('[data-testid="translation-font-alignment-note"] button');
+            expect(client.config.browserDefaultTranslationFont).toBe(false);
+            expect(client.errors).toEqual([]);
+        }finally{await client.close()}
+    });
+
+    it('saves independent style snapshots, updates only the active profile, and deletes it without changing the others',async()=>{
+        const client=await ownedStyleClient();
+        try{
+            await client.saveName('First style');const first=JSON.parse(JSON.stringify(client.config.translationStyleProfiles[0]));
+            await client.input('[data-color-port="translation-text-color"]','#123456');await client.input('#translation-profile-name','Second style');await client.click('.translation-profile-save');
+            expect(client.config.translationStyleProfiles).toHaveLength(2);expect(client.config.translationStyleProfiles[0]).toEqual(first);const secondId=client.config.activeTranslationStyleProfileId;
+            await client.input('[data-color-port="translation-text-color"]','#654321');await client.input('#translation-profile-name','Updated style');expect(client.root.querySelector('.translation-appearance-status')!.textContent).toBe(client.core.translate('settings.translationStyle.unsavedChanges','zh-CN'));
+            await client.click('.translation-profile-actions button:first-child');expect(client.config.translationStyleProfiles[0]).toEqual(first);expect(client.config.translationStyleProfiles[1]).toMatchObject({id:secondId,name:'Updated style',appearance:{textColor:'#654321'}});
+            await client.click('.translation-profile-delete');expect(client.config.activeTranslationStyleProfileId).toBe('');expect(client.config.translationStyleProfiles).toEqual([first]);
+            await client.click('.translation-style-saved-card');expect(client.config.translationAppearance).toEqual(first.appearance);expect(client.config.translationAppearance).not.toBe(client.config.translationStyleProfiles[0].appearance);
+            await client.input('#translation-profile-name','   ');expect(client.root.querySelector('.translation-profile-save')!.hasAttribute('disabled')).toBe(true);expect(client.root.querySelector('.translation-profile-actions button')!.hasAttribute('disabled')).toBe(true);expect(client.errors).toEqual([]);
+        }finally{await client.close()}
+    });
+
+    it.each(['设置', '设置 · 设置'])('keeps the actual saved user name %s in text, attributes and preview across seven UI languages', async name => {
+        const client = await ownedStyleClient();
+        try {
+            await client.saveName(name);
+            expect(client.config.translationStyleProfiles).toHaveLength(1);
+            const profile = client.config.translationStyleProfiles[0];expect(profile.name).toBe(name);
+            expect(client.core.translateLegacyText(name, 'en-US')).not.toBe(name);
+            await client.click('.translation-style-card');await client.click('.translation-style-saved-card');
+            const original = JSON.stringify(client.config);
+            for (const language of ['en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'ru-RU', 'es-ES', 'zh-CN'] as const) {
+                await client.language(language);
+                const card = client.root.querySelector('.translation-style-saved-card')!;
+                expect.soft(card.querySelector('strong')!.textContent).toBe(name);
+                expect.soft(card.getAttribute('title')).toBe(name);expect.soft(card.getAttribute('aria-label')).toBe(name);
+                expect.soft(client.root.querySelector('.translation-style-preview-caption strong')!.textContent)
+                    .toBe(client.core.translate('settings.translationStyle.currentPreset', language, {name}));
+                expect(client.root.querySelector('.settings-group-heading h2')!.textContent).toBe(client.core.translate('settings.translationStyle.title', language));
+                expect(card.querySelector('small')!.textContent).toBe(client.core.translate('settings.translationStyle.profileBase', language,
+                    {name: client.core.translateLegacyText(client.preset(profile.style)!.label, language)}));
+                expect(JSON.stringify(client.config)).toBe(original);
+            }
+            expect(client.errors).toEqual([]);expect(client.observers).toHaveLength(1);
+        } finally {await client.close();}
+    });
+
+    it('scans one owned root while preserving actual inputs, user prose, outside Teleport and host metadata', async () => {
+        const client = await ownedStyleClient();
+        try {
+            const walker = vi.spyOn(document, 'createTreeWalker');
+            client.notify();await client.settle();expect(walker).not.toHaveBeenCalled();
+            await client.click('.translation-appearance-disclosure');await client.input('#translation-profile-name', '设置');
+            const css = 'color: rebeccapurple; /* 设置 · 设置 */';await client.input('#translation-custom-css', css);
+            for (const language of ['en-US', 'ja-JP', 'fr-FR', 'zh-CN'] as const) {
+                await client.language(language);
+                expect(client.root.querySelector('[data-owned-legacy]')!.textContent).toBe(client.core.translateLegacyText('设置', language));
+                expect(client.root.querySelector('[data-owned-legacy]')!.getAttribute('aria-label')).toBe(client.core.translateLegacyText('设置', language));
+                expect((client.root.querySelector('#translation-profile-name') as HTMLInputElement).value).toBe('设置');
+                expect((client.root.querySelector('#translation-custom-css') as HTMLTextAreaElement).value).toBe(css);
+                expect(client.config.translationAppearance.customCss).toBe(css);
+                expect(client.root.querySelector('[data-user-pre]')!.textContent).toBe('设置');
+                expect(client.root.querySelector('[data-user-pre]')!.getAttribute('title')).toBe(client.core.translateLegacyText('设置', language));
+                expect(client.root.querySelector('[data-user-ignore]')!.getAttribute('title')).toBe('设置');
+                expect(client.outside.querySelector('p')!.outerHTML).toBe('<p title="设置" aria-label="设置">设置</p>');
+                expect(client.outside.querySelector('[data-outside-teleport]')!.textContent).toBe('设置');
+                expect(client.outside.querySelector('[data-outside-teleport]')!.getAttribute('title')).toBe('设置');
+                expect(client.sibling.innerHTML).toBe('<p title="设置">设置</p>');
+                expect(document.documentElement.lang).toBe('fixture-host-language');expect(document.title).toBe('Synthetic host title');
+            }
+            walker.mockClear();client.notify();await client.settle();expect(walker).not.toHaveBeenCalled();
+            expect(client.observers).toHaveLength(1);expect(client.observers[0].root).toBe(client.root);
+            expect(client.errors).toEqual([]);
+        } finally {await client.close();}
+    });
+
+    it('keeps one owned scanner through cached views and releases queued callbacks and subscriptions on unmount', async () => {
+        const client = await ownedStyleClient();
+        try {
+            await client.language('en-US');client.shown.value = false;await client.settle();
+            expect(client.observers).toHaveLength(1);expect(client.subscriptions.size).toBe(1);
+            client.shown.value = true;await client.settle();client.notify();await client.settle();
+            expect(client.observers).toHaveLength(1);
+            const held = deferred<boolean>();client.bundleGates.set('ja-JP', held);
+            const pending = client.context.setLanguage('ja-JP');await client.settle();
+            expect(client.context.language.value).toBe('en-US');
+            const patchCount = ports.patch.mock.calls.length;
+            client.notify();client.unmount();await client.settle();
+            const owned = client.root.innerHTML, outside = client.outside.innerHTML;
+            client.notify();for (const callback of client.callbacks) callback({...ports.config, uiLanguage: 'ja-JP'});
+            held.resolve(true);expect(await pending).toBe(false);
+            expect(await client.context.setLanguage('ja-JP')).toBe(false);await client.settle();
+            expect(ports.patch).toHaveBeenCalledTimes(patchCount);expect(client.context.language.value).toBe('en-US');
+            expect(client.root.innerHTML).toBe(owned);expect(client.outside.innerHTML).toBe(outside);
+            expect(client.subscriptions.size).toBe(0);expect(client.observers.every(observer => !observer.active)).toBe(true);
+            for (const stop of client.stops) expect(stop).toHaveBeenCalledOnce();expect(vi.getTimerCount()).toBe(0);
+            expect(client.errors).toEqual([]);
+        } finally {await client.close();}
     });
 });

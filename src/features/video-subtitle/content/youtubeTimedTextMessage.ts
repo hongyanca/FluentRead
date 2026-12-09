@@ -16,6 +16,9 @@ import {
 } from './youtubeTimedTextBridgeCore';
 
 const YOUTUBE_HOST_PATTERN = /(^|\.)youtube\.com$/i;
+const YOUTUBE_NOCOOKIE_HOST_PATTERN = /(^|\.)youtube-nocookie\.com$/i;
+const YOUTUBE_EMBED_PATH_PATTERN = /^\/embed\/[\w-]{11}\/?$/u;
+const YOUTUBE_LIVE_PATH_PATTERN = /^\/live\/[\w-]{11}\/?$/u;
 
 export interface YoutubeTimedTextMessageLimits {
     maxPayloadChars: number;
@@ -35,8 +38,14 @@ export interface ValidatedYoutubeTimedTextMessage {
 }
 
 function isYoutubeVideoUrl(url: URL): boolean {
+    if (YOUTUBE_NOCOOKIE_HOST_PATTERN.test(url.hostname)) {
+        return YOUTUBE_EMBED_PATH_PATTERN.test(url.pathname);
+    }
     return YOUTUBE_HOST_PATTERN.test(url.hostname)
-        && (url.pathname === '/watch' || url.pathname.startsWith('/shorts/'));
+        && (url.pathname === '/watch'
+            || url.pathname.startsWith('/shorts/')
+            || YOUTUBE_EMBED_PATH_PATTERN.test(url.pathname)
+            || YOUTUBE_LIVE_PATH_PATTERN.test(url.pathname));
 }
 
 /**
@@ -52,7 +61,7 @@ export function validateYoutubeTimedTextMessage(
         if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
         const payload = data as Record<string, unknown>;
         if (payload.source !== 'fluent-read' || payload.type !== YOUTUBE_TIMED_TEXT_MESSAGE) return null;
-        if (typeof payload.url !== 'string' || typeof payload.responseText !== 'string') return null;
+        if (typeof payload.url !== 'string' || payload.url.length > 32_768 || typeof payload.responseText !== 'string') return null;
         if (!payload.responseText || payload.responseText.length > limits.maxPayloadChars) return null;
 
         const pageUrl = new URL(pageHref);

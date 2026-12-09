@@ -5,6 +5,7 @@
  * 模块边界：该模块只处理可序列化数据形状，不读取 IndexedDB、不保存配置、不下载文件；各领域仓库继续拥有自己的校验与合并语义。
  */
 
+import {isPlainRecord} from '@/src/shared/function/guards';
 import {
     isConfigImportValid,
     type ConfigImportCredentialMode,
@@ -18,11 +19,7 @@ import {
     VOCABULARY_BOOK_EXPORT_VERSION,
     type VocabularyBookExport,
 } from '@/src/features/vocabulary/public';
-import {
-    MODEL_USAGE_TRANSFER_FORMAT,
-    MODEL_USAGE_TRANSFER_VERSION,
-    type ModelUsageTransferDocument,
-} from '@/src/services/model-usage/types';
+import {MODEL_USAGE_TRANSFER_FORMAT, MODEL_USAGE_TRANSFER_VERSION, type ModelUsageTransferDocument} from '@/src/core/stats/modelUsageTypes';
 
 export const FLUENTREAD_DATA_BACKUP_FORMAT = 'fluentread-data-backup' as const;
 export const FLUENTREAD_DATA_BACKUP_LEGACY_VERSION = 1 as const;
@@ -53,17 +50,13 @@ export interface LocalDataImportSummary {
     modelUsageEvents: number;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
-}
-
 function isStringMapping(value: unknown): boolean {
     return isPlainRecord(value) && Object.values(value).every(item => typeof item === 'string');
 }
 
 const exactCredentialFieldValidators: Record<ConfigCredentialField, (value: unknown) => boolean> = {
+    privacyProtectionSecretTerms: value => Array.isArray(value) && value.length <= 128
+        && value.every(term => typeof term === 'string' && term.length <= 256),
     token: isStringMapping,
     apiKeys: value => isPlainRecord(value)
         && Object.values(value).every(item => Array.isArray(item) && item.every(key => typeof key === 'string')),
@@ -85,9 +78,9 @@ function hasExactCredentialSnapshot(value: unknown): boolean {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     const record = value as Record<string, unknown>;
     return CONFIG_CREDENTIAL_FIELDS.every(field => (
-        // 早期 v2 尚无这三个字段；secret/请求头缺省为空，apiKeys 从旧 token 迁移。
+        // 早期 v2 尚无后续字段；隐私词、secret/请求头缺省为空，apiKeys 从旧 token 迁移。
         // 只兼容缺失，显式提供的畸形值仍须拒绝，不能在校验前用默认值掩盖。
-        ((field === 'secret' || field === 'customHeaders' || field === 'apiKeys')
+        ((field === 'secret' || field === 'customHeaders' || field === 'apiKeys' || field === 'privacyProtectionSecretTerms')
             && !Object.prototype.hasOwnProperty.call(record, field))
         || (Object.prototype.hasOwnProperty.call(record, field)
         && exactCredentialFieldValidators[field](record[field]))

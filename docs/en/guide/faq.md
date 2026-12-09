@@ -1,145 +1,58 @@
----
-outline: false
----
+# Troubleshooting & FAQ
 
-# Troubleshooting
+Before troubleshooting, confirm the master switch under **Settings → Basics → General settings** is on and refresh your tab after installing or updating. Then check the symptom below.
 
-Check that FluentRead is on, use a normal webpage, and refresh once. Expand the symptom that matches your problem.
+## Webpage translation
 
-<details class="guide-details">
-<summary>Where are local translation models stored? Are they cleared on uninstall?</summary>
+| Symptom | Quick fix |
+| --- | --- |
+| **Clicking Translate does nothing** | Test on a normal `http(s)://` page (browser internal pages and stores are restricted); confirm target language differs from the page; run **Check connection** under **Basics → Translation services** |
+| **Only the top section translated** | FluentRead translates progressively as you scroll; if content is still missed, review [Site rules & reading area](/en/config/site-adaptation) |
+| **Selection works, full page fails** | Hover one paragraph with <kbd>Control</kbd>; if full-page calls hit rate limits, lower concurrency under [Request limits](/en/config/#request-limits) or check site rules |
+| **Language or service change didn't apply** | Click **Restore** (<kbd>Alt</kbd> + <kbd>T</kbd> / Mac <kbd>Option</kbd> + <kbd>T</kbd>) first, then translate again |
+| **Occasional mixed-language phrases** | Confirm target language, restore, and re-translate; whole-segment wrong-language replies retry automatically, while brand names stay original |
+| **Webmail message bodies** | Supports QQ Mail classic and NetEase 163/126/yeah JS6 reading panes while leaving compose editors untouched |
 
-## Where are local translation models stored? Are they cleared on uninstall?
+## Selection & sites
 
-Models downloaded through FluentRead’s Local model translation settings are stored in the extension’s local cache in the current browser. Hover over or focus the ⓘ icon inside the download button’s border for storage and removal details.
+- **Selection not firing on DeepSeek:** Confirm **Selection translation** is on, update FluentRead, refresh DeepSeek, and highlight regular response text.
+- **No AI explanation on the selection card:** Selection cards show translation and dictionary by default so they do not spend AI tokens. Enable **AI deep explanation** in [Selection translation](/en/guide/deepseek-harness), or click **Free AI explanation** to try without a key.
 
-Uninstalling the extension normally makes the browser automatically clear its storage, including downloaded models and related caches. Disabling the extension keeps this data. You can also delete a model while keeping the extension. Chrome manages its own built-in translation language packs; manually downloaded extension archives or unpacked folders must be removed separately.
+## Media & local models
 
-</details>
+- **Image translation stuck preparing:** First use downloads the ~30 MB local PaddleOCR model—confirm the prompt, or enable **Prefer Vision AI** in [Area crop translation](/en/guide/area-translation) on restricted networks.
+- **No bilingual captions on video:** Confirm native captions are on in the player. For uncaptioned videos on X, Bilibili, or standard HTML players, click **Generate AI captions** in the player menu (see [Video & meeting captions](/en/guide/video-subtitles)).
 
-<details class="guide-details">
-<summary>Page translation does nothing</summary>
+### Local model memory {#do-local-models-reload-on-every-request-or-stay-in-memory-forever}
 
-## Page translation does nothing
+- **On disk:** Saved in the browser's extension cache (delete anytime in model management). When **Cross-browser shared folder** is enabled, files live in your chosen directory and remain even after uninstalling the extension.
+- **In memory:** Loaded local translation, read-aloud, speech recognition, and OCR instances reuse active memory and **automatically unload after 1–3 minutes of idle time**. Running tasks are never interrupted, and cached disk files reload in seconds.
 
-Refresh the page after installation or an update. Check that FluentRead is enabled and the target language is correct. Browser settings and extension store pages cannot be translated; try a regular article.
+## Keys & connection
 
-Check the connection in service settings. If the free service is busy, retry later or choose another provider.
+1. **HTTP 404 returning an HTML page:** Almost always a wrong endpoint URL path rather than a bad API key.
+2. **Quota or permission errors:** Consumer chat subscriptions (such as ChatGPT Plus or Claude Pro) typically do not include API credits—check your developer billing console.
+3. **Local Ollama cannot connect:** Confirm Ollama is running, the model is pulled, and extension origins are allowed (see [Translation services](/en/config/translation-engines)).
 
-</details>
+## Layout & backups
 
-<details class="guide-details">
-<summary>Only part of the page is translated</summary>
+- **Duplicate translations or broken layout:** Restore the page, turn off built-in browser translation or other translation extensions, and try again.
+- **Conflict with Font Rendering userscript:** Update FluentRead and refresh; if it persists, turn off that script's bold-fix option temporarily.
+- **Importing older backups:** Supported directly under **System and data → Backup and restore → Backup & import**. Review the JSON preview before confirming (local full backups are unencrypted; keep them private). See [Backup & sync](/en/config/backup-sync).
 
-## Only part of the page is translated
+## Report an issue
 
-The default mode translates as you read. Scroll down, or change the full-page range to process everything at once. For missing menus or unusual layouts, see [Website reading area](/en/config/site-adaptation). Use image or area translation for text drawn in pictures.
+If the problem remains, open a [GitHub Issue](https://github.com/FluentRead/FluentRead/issues) with:
 
-</details>
+1. Your browser name and FluentRead version;
+2. A public reproduction URL and exact steps;
+3. Redacted error codes or screenshots without private text, cookies, or API keys.
 
-<details class="guide-details">
-<summary>Why does Japanese appear in a Chinese translation?</summary>
-
-## Why does Japanese appear in a Chinese translation?
-
-A provider can occasionally return a paragraph in the wrong language. When a result is clearly a full Japanese paragraph, Free Translation tries another enabled provider. A provider selected directly gets one retry. If it still returns the wrong language, FluentRead reports a failure instead of displaying or caching that result. Short Japanese names, terms, and quotations within Chinese text remain allowed.
-
-If mixed languages still appear, check the target language, restore the page, and retry. Include the selected provider, extension version, and a redacted screenshot when reporting it.
-
-</details>
-
-<details class="guide-details">
-<summary>How do I restore the original?</summary>
-
-## How do I restore the original?
-
-Open the extension menu and choose restore original. Restore before retrying with a different language, service, or display setting.
-
-</details>
-
-<details class="guide-details">
-<summary>Selection works, but whole-page translation fails</summary>
-
-## Selection works, but whole-page translation fails
-
-The page may not be recognized correctly, or too many requests may be reaching a busy service. Try one paragraph, then check page recognition and the connection.
-
-</details>
-
-<details class="guide-details">
-<summary>Can webmail messages be translated?</summary>
-
-## Can webmail messages be translated?
-
-FluentRead has a dedicated message-frame path for legacy QQ Mail and the JS6 reading pages of NetEase 163, 126, and yeah free mail. Open an individual message and try page or selection translation; refresh the mailbox if needed. Compose editors are excluded. Mailbox versions can use different layouts. If it still fails, report the mailbox domain, the page path with `sid` and other parameters removed, the browser version, and a redacted screenshot. Do not share a full message or login details.
-
-</details>
-
-<details class="guide-details">
-<summary>Why is there no AI explanation?</summary>
-
-## Why is there no AI explanation?
-
-Regular selection translation gives a translation. The [reading card](/en/guide/deepseek-harness) must be enabled separately with a configured AI service and model. Choose an action after selecting text to start it.
-
-</details>
-
-<details class="guide-details">
-<summary>Image translation is still preparing</summary>
-
-## Image translation is still preparing
-
-First use needs recognition language packs. Follow the download prompt and check that the source language matches. Use a clear image or a smaller area if recognition fails.
-
-</details>
-
-<details class="guide-details">
-<summary>No subtitles appeared</summary>
-
-## No subtitles appeared
-
-Check that video translation is enabled and the video has subtitles. X AI transcription requires a downloaded model, and some videos cannot be read. See [Video subtitles](/en/guide/video-subtitles).
-
-</details>
-
-<details class="guide-details">
-<summary>Where does my API key go?</summary>
-
-## Where does my API key go?
-
-Enter it in the corresponding service’s connection settings. Check address, key, model, and allowance. Web chat memberships may not include API use. For Ollama, confirm the local server is running and the model is downloaded. See [Translation services](/en/config/translation-engines).
-
-</details>
-
-<details class="guide-details">
-<summary>Duplicate translations or broken layout</summary>
-
-## Duplicate translations or broken layout
-
-Restore the original. Check whether another extension or the browser’s own translation is active, then try with one translator. If the issue remains, record the URL and steps.
-
-</details>
-
-<details class="guide-details">
-<summary>Why do translations disappear when Font Rendering is enabled?</summary>
-
-## Why do translations disappear when Font Rendering is enabled?
-
-Some older FluentRead versions mistake Font Rendering's bold-correction markers for rewritten translations and remove the translation after repeated repair attempts. The compatibility fix preserves these font markers while still checking actual content and structure changes. Update to a version containing the fix and reload the page. Until your store version includes it, temporarily disable bold correction in the font script.
-
-</details>
-
-<details class="guide-details">
-<summary>Can I import an older backup?</summary>
-
-## Can I import an older backup?
-
-Older configuration JSON files and full backups are supported through backup and restore in settings. Fields introduced after a backup was created receive compatible defaults, and existing API keys are migrated.
-
-If you see an invalid exact credential snapshot error, keep the original file. Some versions incorrectly required a newly introduced credential field in older backups; this compatibility issue has been fixed. If it persists after updating, report your extension version and the error message without sharing the full backup.
-
-</details>
-
-## Still need help?
-
-Open a [GitHub issue](https://github.com/FluentRead/FluentRead/issues) with browser and extension versions, a public URL, reproduction steps, and a redacted screenshot. Do not include keys, cookies, account details, or private text.
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/translation-stats">Translation statistics →</a>
+    <a href="/en/config/site-adaptation">Site rules & reading area →</a>
+    <a href="/en/config/">Settings overview →</a>
+  </div>
+</div>

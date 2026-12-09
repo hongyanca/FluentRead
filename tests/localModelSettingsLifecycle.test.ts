@@ -1,15 +1,12 @@
 /**
  * @file tests/localModelSettingsLifecycle.test.ts
  * 文件职责：从真实 mounted client template 验证本地朗读与字幕模型设置的页面归属。
- * 主要内容：覆盖 cached/hidden 监听停用、真实字节与连接/换源进度接续、后续请求来源偏好、失败重试、后台命令继续完成、迟到读写回包隔离，以及整个旧模板事件不能写入替换后的配置。
+ * 主要内容：覆盖 cached/hidden 监听停用、真实字节进度接续、自动下载与隐藏连接来源、失败重试、后台命令继续完成、迟到读写回包隔离，以及整个旧模板事件不能写入替换后的配置。
  * 模块边界：实际 SFC/setup/template、进度 watcher/display 和公共后台 handlers；只控制 DOM、存储、Offscreen 与回包传输端口，无浏览器、网络、GPU、native 或源码私有导出。
  */
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {readFileSync} from 'node:fs';
-import path from 'node:path';
-import {compileScript, parse} from 'vue/compiler-sfc';
-import ts from 'typescript';
-import type {App, Component} from 'vue';
+import type {App} from 'vue';
+import {sharedDirectoryFixture} from './helpers/sharedVideoModelDirectory';
 
 const dom = await vi.hoisted(async () => {
     const {parseHTML} = await import('linkedom');
@@ -24,27 +21,60 @@ const dom = await vi.hoisted(async () => {
     Object.defineProperty(document, 'visibilityState', {configurable: true, value: 'visible'});
     return {window, document};
 });
-const ports = vi.hoisted(() => ({send: vi.fn(), get: vi.fn(), listeners: new Set<(changes: any, area: string) => void>()}));
+const ports = vi.hoisted(() => ({send: vi.fn(), get: vi.fn(), listeners: new Set<(changes: any, area: string) => void>(),
+    renderedEvents: [] as Array<{tag: string; props: Record<string, any>}>,
+}));
 vi.mock('webextension-polyfill', () => ({default: {runtime: {sendMessage: (...args: any[]) => ports.send(...args)}, storage: {
     local: {get: (...args: any[]) => ports.get(...args)}, onChanged: {
         addListener: (listener: any) => ports.listeners.add(listener), removeListener: (listener: any) => ports.listeners.delete(listener),
     },
 }}}));
 
+// Observe the complete events emitted by the actual SFC render API, preserving
+// stale-event tests without setupState, private invokers or compiled-code copies.
+vi.mock('vue', async () => {
+    const actual = await vi.importActual<typeof import('vue')>('vue');
+    const exposed: any = {...actual};
+    for (const key of ['createVNode', 'createBlock', 'createElementVNode', 'createElementBlock'] as const) {
+        exposed[key] = (...args: any[]) => {
+            const [tag, props] = args;
+            if (props && Object.keys(props).some(name => name.startsWith('on'))) {
+                ports.renderedEvents.push({tag: typeof tag === 'string' ? tag : tag.__name || tag.name || 'component', props: {...props}});
+            }
+            return (actual[key] as any)(...args);
+        };
+    }
+    return exposed;
+});
+vi.mock('@/src/platform/browser/capabilities', () => ({browserCapabilities: {extensionDom: true}}));
+vi.mock('@/src/ui/i18n', () => ({useUiI18n: () => ({
+    t: (key: string, parameters?: unknown) => parameters ? `${key}:${JSON.stringify(parameters)}` : key,
+    translateLegacy: (text: string) => text,
+})}));
+vi.mock('@element-plus/icons-vue', async () => {
+    const {h} = await import('vue');
+    return Object.fromEntries(['Cpu', 'Delete', 'Download', 'Loading', 'Check', 'Files'].map(name => [name, {render: () => h('svg')}]));
+});
+vi.mock('element-plus', async () => {
+    const {defineComponent, h} = await import('vue');
+    return {ElTooltip: defineComponent({name: 'TooltipPort', setup: (_, {slots}) => () => h('span', slots.default?.())})};
+});
+
 import * as Vue from 'vue';
+import LocalTtsSettings from '@/src/features/settings/ui/LocalTtsSettings.vue';
+import VideoLocalModelSettings from '@/src/features/settings/ui/VideoLocalModelSettings.vue';
+import DownloadProgress from '@/src/ui/components/DownloadProgress.vue';
 import browser from 'webextension-polyfill';
 import {normalizeConfig} from '@/src/core/config/model';
 import * as ttsModel from '@/src/core/config/localTts';
-import * as selectionTts from '@/src/core/config/selectionTts';
-import * as videoPublic from '@/src/features/video-subtitle/public';
-import * as settingsActionContext from '@/src/features/settings/model/useSettingsActionContext';
+import * as videoPublic from '@/src/features/video-subtitle/domain/public';
 import {createLocalTtsBackgroundHandlers} from '@/src/features/local-tts/background/handlers';
 import {createVideoSubtitleBackgroundHandlers} from '@/src/features/video-subtitle/background/handlers';
 import {getVideoAiModelFileUrl, VIDEO_AI_Q4_MODEL_FILES, VIDEO_AI_SMALL_MODEL_FILES} from '@/src/features/video-subtitle/offscreen/modelCache';
-import {createBackgroundMessageRouter, createBackgroundRuntimeMessageListener} from '@/src/app/background/messageRouter';
+import {createBackgroundMessageRouter, createBackgroundRuntimeMessageListener} from '@/src/services/messaging/backgroundRouter';
 import {createDownloadProgressHandler} from '@/src/app/background/handlers/downloadProgress';
-import {watchDownloadProgress} from '@/src/platform/storage/downloadProgress';
 import {createDownloadProgressPublisher, downloadProgressKey, LOCAL_TTS_DOWNLOAD_ID, videoModelDownloadId} from '@/src/core/download/progress';
+import type {VideoPreparationResult} from '@/src/core/messaging/video';
 
 function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -55,64 +85,11 @@ function deferred<T>() {
 async function settle() {for (let n = 0; n < 16; n++) {await Promise.resolve(); await Vue.nextTick();}}
 type Kind = 'tts' | 'video';
 type Captured = {tag: string; props: Record<string, any>};
-const renderedEvents: Captured[] = [];
-// Capture the complete functions supplied by the actual compiler to Vue's public
-// render API. No component setupState, private method, invoker.value or copied
-// action is used; this models an already queued event from an older UI render.
-const clientVue: any = {...Vue};
-for (const key of ['createVNode', 'createBlock', 'createElementVNode', 'createElementBlock'] as const) {
-    clientVue[key] = (...args: any[]) => {
-        const [tag, props] = args;
-        if (props && Object.keys(props).some(name => name.startsWith('on'))) {
-            renderedEvents.push({tag: typeof tag === 'string' ? tag : tag.__name || tag.name || 'component', props: {...props}});
-        }
-        return (Vue[key] as any)(...args);
-    };
-}
-const Slot = Vue.defineComponent({name: 'SlotPort', inheritAttrs: false, setup: (_, {attrs, slots}) => () => Vue.h('div', attrs, [...slots.default?.() ?? [], ...slots.description?.() ?? []])});
+const renderedEvents: Captured[] = ports.renderedEvents;
 const Select = Vue.defineComponent({name: 'SelectPort', props: ['modelValue', 'disabled'], emits: ['update:modelValue'],
     setup: (props, {attrs, slots, emit}) => () => Vue.h('select', {...attrs, value: props.modelValue, disabled: props.disabled,
         onChange: (event: Event) => emit('update:modelValue', (event.target as HTMLSelectElement).value)}, slots.default?.())});
 const Option = Vue.defineComponent({props: ['value', 'label'], setup: props => () => Vue.h('option', {value: props.value}, props.label)});
-const t = (key: string, parameters?: unknown) => parameters ? `${key}:${JSON.stringify(parameters)}` : key;
-const icons = Object.fromEntries(['Cpu', 'Delete', 'Download', 'Loading', 'Check', 'Files'].map(name => [name, {render: () => Vue.h('svg')} ]));
-const components = new Map<string, Component>();
-function loadClient(relative: string): Component {
-    if (components.has(relative)) return components.get(relative)!;
-    const filename = path.resolve(process.cwd(), relative);
-    const {descriptor, errors} = parse(readFileSync(filename, 'utf8'), {filename});
-    expect(errors).toEqual([]);
-    // Compile the unchanged complete SFC as a client module, not an SSR/no-op
-    // renderer. Only its dependency transport is supplied by this test loader.
-    const script = compileScript(descriptor, {id: relative, inlineTemplate: true});
-    const code = ts.transpileModule(script.content, {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
-    const dependencies: Record<string, any> = {
-        vue: clientVue, 'webextension-polyfill': {default: browser}, '@element-plus/icons-vue': icons,
-        '@/src/core/config/localTts': ttsModel, '@/src/core/config/selectionTts': selectionTts,
-        '@/src/features/video-subtitle/public': videoPublic,
-        '../model/useSettingsActionContext': settingsActionContext,
-        '@/src/core/download/progress': {LOCAL_TTS_DOWNLOAD_ID, videoModelDownloadId},
-        '@/src/platform/browser/capabilities': {browserCapabilities: {extensionDom: true}},
-        '@/src/platform/storage/downloadProgress': {watchDownloadProgress},
-        '@/src/ui/i18n': {useUiI18n: () => ({t, translateLegacy: (text: string) => text})},
-        './components/SettingsGroup.vue': {default: Slot}, './components/SettingsItem.vue': {default: Slot},
-    };
-    if (relative.endsWith('DownloadProgress.vue')) {
-        // The progress display still runs the actual shared byte formatter.
-        dependencies['@/src/core/download/progress'] = progressModule;
-    } else if (!relative.endsWith('SegmentedControl.vue')) {
-        dependencies['@/src/ui/components/DownloadProgress.vue'] = {default: loadClient('src/ui/components/DownloadProgress.vue')};
-        dependencies['./components/SegmentedControl.vue'] = {default: loadClient('src/features/settings/ui/components/SegmentedControl.vue')};
-    }
-    const module = {exports: {} as any};
-    new Function('require', 'exports', 'module', code)((id: string) => {
-        if (!(id in dependencies)) throw new Error(`Unexpected client dependency: ${id}`);
-        return dependencies[id];
-    }, module.exports, module);
-    const component = module.exports.default;
-    components.set(relative, component);
-    return component;
-}
 import * as progressModule from '@/src/core/download/progress';
 
 function backend() {
@@ -121,7 +98,7 @@ function backend() {
     const addVideoKeys = (model: string) => {for (const file of model === 'small' ? VIDEO_AI_SMALL_MODEL_FILES : VIDEO_AI_Q4_MODEL_FILES) videoKeys.add(getVideoAiModelFileUrl(model, file));};
     vi.stubGlobal('caches', {has: async () => true, open: async () => ({keys: async () => [...videoKeys].map(url => new Request(url))})});
     const writes: unknown[] = [];
-    const jobs = new Map<string, {done: ReturnType<typeof deferred<any>>; work: Promise<any>; received: number; report: (next: progressModule.DownloadProgress) => void}>();
+    const jobs = new Map<string, {done: ReturnType<typeof deferred<any>>; work: Promise<any>; received: number; report: (next: progressModule.DownloadProgress) => void; successResponse: {success: true; model?: VideoPreparationResult['model']}}>();
     const publishTasks = new Set<Promise<unknown>>();
     const reads: Array<{kind: Kind; gate: ReturnType<typeof deferred<any>>}> = [];
     const allReadGates: Array<ReturnType<typeof deferred<any>>> = [];
@@ -143,19 +120,23 @@ function backend() {
         remove: async (key: string) => {if (key in values) {const oldValue = values[key]; delete values[key]; changed({[key]: {oldValue}});}},
     };
     const progressHandler = createDownloadProgressHandler({runtimeId: 'owned-fixture', offscreenUrl: 'chrome-extension://owned-fixture/offscreen.html', storage});
-    const start = (id: string) => {
+    const start = (id: string, successResponse: {success: true; model?: VideoPreparationResult['model']} = {success: true}) => {
         const done = deferred<any>(); let report!: (next: progressModule.DownloadProgress) => void;
         const publisher = createDownloadProgressPublisher(message => {
             const task = Promise.resolve(progressHandler.handle(message, {sender: {id: 'owned-fixture', url: 'chrome-extension://owned-fixture/offscreen.html'}}));
             publishTasks.add(task); void task.finally(() => publishTasks.delete(task));
         }, {intervalMs: 0});
         const work = publisher.track(id, async publish => {report = publish; return done.promise;});
-        jobs.set(id, {done, work, received: 0, report}); return work;
+        jobs.set(id, {done, work, received: 0, report, successResponse}); return work;
     };
     const ttsOffscreen = {prepare: vi.fn(() => start(LOCAL_TTS_DOWNLOAD_ID)), status: vi.fn(async () => ({models: [values[ttsModel.LOCAL_TTS_MODEL_STATE_KEY] || {
         model: ttsModel.LOCAL_TTS_MODEL_ID, downloaded: false, downloadSizeMb: ttsModel.LOCAL_TTS_MODEL.downloadSizeMb,
     }]})), remove: vi.fn(async () => undefined)};
-    const videoOffscreen = {send: vi.fn((message: any) => start(videoModelDownloadId(message.model)).then(response => {if (response?.success) addVideoKeys(message.model); return response;})), sendIfPresent: vi.fn(async () => ({success: true}))};
+    // 默认完成包模拟实际离屏路由的准备结果；显式受控回包仍原样传递，不修饰坏消息。
+    const videoOffscreen = {send: vi.fn((message: {model: VideoPreparationResult['model']}) => start(videoModelDownloadId(message.model), {success: true, model: message.model}).then(response => {
+        if (response?.success === true) addVideoKeys(message.model);
+        return response;
+    })), sendIfPresent: vi.fn(async (): Promise<Record<string, unknown>> => ({success: true}))};
     const listener = createBackgroundRuntimeMessageListener(createBackgroundMessageRouter<any>([
         ...createLocalTtsBackgroundHandlers({storage, offscreen: ttsOffscreen}),
         ...createVideoSubtitleBackgroundHandlers({storage, offscreen: videoOffscreen as any}),
@@ -180,8 +161,8 @@ function backend() {
         async transfer(id: string, transfer: progressModule.DownloadProgress['transfer'], loaded = 0, total = 800_000) {
             jobs.get(id)!.report({loaded, total, transfer}); await Promise.all([...publishTasks]); await settle();
         },
-        async finish(id: string, response: any = {success: true}) {const job = jobs.get(id)!; job.done.resolve(response); await job.work; await settle(); await Promise.all([...publishTasks]);},
-        async close() {for (const gate of allReadGates) gate.resolve({success: false}); for (const job of jobs.values()) job.done.resolve({success: true}); await Promise.allSettled([...jobs.values()].map(job => job.work)); await Promise.allSettled([...publishTasks]);},
+        async finish(id: string, response?: unknown) {const job = jobs.get(id)!; job.done.resolve(response === undefined ? job.successResponse : response); await job.work; await settle(); await Promise.all([...publishTasks]);},
+        async close() {for (const gate of allReadGates) gate.resolve({success: false}); for (const job of jobs.values()) job.done.resolve(job.successResponse); await Promise.allSettled([...jobs.values()].map(job => job.work)); await Promise.allSettled([...publishTasks]);},
     };
 }
 let fixture: ReturnType<typeof backend> | undefined;
@@ -217,7 +198,7 @@ async function mount(kind: Kind) {
     const state = Vue.reactive({config: normalizeConfig({videoTranslationEnabled: true, videoLocalModel: 'tiny', selectionTtsMode: 'online-first'}), active: true});
     const cached = Vue.ref(false);
     const host = dom.document.createElement('div'); dom.document.body.append(host);
-    const component = loadClient(`src/features/settings/ui/${kind === 'tts' ? 'LocalTtsSettings' : 'VideoLocalModelSettings'}.vue`);
+    const component = kind === 'tts' ? LocalTtsSettings : VideoLocalModelSettings;
     const empty = Vue.defineComponent({render: () => null});
     const app = Vue.createApp({setup: () => () => Vue.h(Vue.KeepAlive, null, {default: () => cached.value ? Vue.h(empty, {key: 'other'}) : Vue.h(component, {
         config: state.config, active: state.active, context: state.config,
@@ -231,6 +212,40 @@ afterEach(async () => {
     for (const restore of viewEventRestorers.splice(0).reverse()) restore();
     expect(ports.listeners.size).toBe(0); ports.send.mockReset(); ports.get.mockReset(); fixture = undefined;
     renderedEvents.length = 0; dom.document.body.replaceChildren(); vi.unstubAllGlobals();
+    delete (dom.window as any).showDirectoryPicker;
+});
+
+describe('shared directory controls on the mounted settings page', () => {
+    function directoryPort() {
+        const f = sharedDirectoryFixture();
+        vi.stubGlobal('window', dom.window);
+        Object.defineProperty(dom.window, 'showDirectoryPicker', {configurable: true, value: f.picker});
+        return f;
+    }
+    it('shows the unconfigured state, connects once, and disconnects without deleting shared files', async () => {
+        const f = directoryPort(), h = await mount('video');
+        const panel = () => h.host.querySelector('[data-video-ai-shared-models]')!;
+        expect(panel().textContent).toContain('未连接');
+        const choose = panel().querySelector('.video-ai-shared-model-actions button') as HTMLButtonElement;
+        choose.click(); choose.click(); await settle();
+        expect(f.picker).toHaveBeenCalledOnce(); expect(panel().textContent).toContain('已授权');
+        const disconnect = [...panel().querySelectorAll('button')].find(button => button.textContent === '断开共享') as HTMLButtonElement;
+        await vi.waitFor(() => expect(disconnect.disabled).toBe(false));
+        disconnect.click(); await settle();
+        await vi.waitFor(() => expect(panel().textContent).toContain('未连接')); expect(f.removed).toEqual([]);
+    });
+    it('ignores an obsolete rendered action and lets a new view reread an outstanding picker grant', async () => {
+        const f = directoryPort(), h = await mount('video');
+        const old = capture(event => event.props.class === 'video-model-download-button', 'onClick');
+        h.state.config = normalizeConfig({videoTranslationEnabled: true}); await settle();
+        await old(); expect(f.picker).not.toHaveBeenCalled();
+        const pending = deferred<any>(); f.picker.mockReturnValueOnce(pending.promise);
+        (h.host.querySelector('.video-ai-shared-model-actions button') as HTMLButtonElement).click(); await settle();
+        await hide(h, 'hidden'); pending.resolve(f.handle); await settle();
+        await reopen(h);
+        expect(h.host.querySelector('[data-video-ai-shared-models]')!.textContent).toContain('已授权');
+        expect(f.picker).toHaveBeenCalledOnce();
+    });
 });
 function capture(predicate: (event: Captured) => boolean, handler: string) {
     const event = renderedEvents.findLast(item => predicate(item) && typeof item.props[handler] === 'function');
@@ -322,18 +337,66 @@ it('rechecks missing Small tokenizer on return and offers the existing repair do
     expect(h.backend.videoOffscreen.send).toHaveBeenCalledOnce();
 });
 
+it('coalesces simultaneous visibilitychange and focus return events into a single refresh batch', async () => {
+    const h = await mount('video');
+    const nowSpy = vi.spyOn(Date, 'now');
+    try {
+        let now = 0;
+        nowSpy.mockImplementation(() => now);
+        const before = ports.send.mock.calls.length;
+        dom.document.dispatchEvent(new dom.window.Event('visibilitychange'));
+        dom.window.dispatchEvent(new dom.window.Event('focus'));
+        await settle();
+        const firstBatch = ports.send.mock.calls.length - before;
+        expect(firstBatch).toBe(2); // model state + cache stats (not duplicated to 4, works even at timestamp 0)
+        now += 350;
+        dom.window.dispatchEvent(new dom.window.Event('focus'));
+        await settle();
+        expect(ports.send.mock.calls.length - before).toBe(4);
+    } finally {
+        nowSpy.mockRestore();
+        h.stop();
+    }
+});
+
+describe('video model settings pure public contract', () => {
+    it('loads the existing model and cache protocol without evaluating the player runtime', async () => {
+        vi.resetModules();
+        const evaluatePlayer = vi.fn(() => { throw new Error('model settings must not initialize the player runtime'); });
+        vi.doMock('@/src/features/video-subtitle/content/runtime', evaluatePlayer);
+        try {
+            const protocol = await import('@/src/features/video-subtitle/domain/public');
+            const transcription = await import('@/src/features/video-subtitle/transcription');
+            const cache = await import('@/src/features/video-subtitle/transcriptionCache');
+            expect(protocol.VIDEO_LOCAL_TRANSCRIPTION_MODELS).toBe(transcription.VIDEO_LOCAL_TRANSCRIPTION_MODELS);
+            expect(protocol.normalizeVideoLocalTranscriptionModels).toBe(transcription.normalizeVideoLocalTranscriptionModels);
+            expect(protocol.VIDEO_AI_SUBTITLE_CACHE_STATS_MESSAGE).toBe(cache.VIDEO_AI_SUBTITLE_CACHE_STATS_MESSAGE);
+            expect(protocol.VIDEO_AI_SUBTITLE_CACHE_CLEAR_MESSAGE).toBe(cache.VIDEO_AI_SUBTITLE_CACHE_CLEAR_MESSAGE);
+            expect(Object.keys(protocol).sort()).toEqual([
+                'VIDEO_AI_SUBTITLE_CACHE_CLEAR_MESSAGE', 'VIDEO_AI_SUBTITLE_CACHE_STATS_MESSAGE',
+                'VIDEO_LOCAL_TRANSCRIPTION_MODELS', 'VIDEO_LOCAL_TRANSCRIPTION_RECOMMENDED_MODEL',
+                'VIDEO_LOCAL_TRANSCRIPTION_STATE_KEY', 'VIDEO_LOCAL_TRANSCRIPTION_STATE_MESSAGE',
+                'normalizeVideoLocalTranscriptionModels',
+            ].sort());
+            expect(evaluatePlayer).not.toHaveBeenCalled();
+        } finally {
+            vi.doUnmock('@/src/features/video-subtitle/content/runtime');
+        }
+    });
+});
+
 describe('entire captured public template event belongs to its rendered config', () => {
     it('writes ordered online voices only from the current active template event', async () => {
         const h = await mount('tts'), config = h.state.config;
         const isOnline = (event: Captured) => event.tag === 'SelectPort' && event.props['aria-label'] === '划词翻译备用音色顺序';
         const online = capture(isOnline, 'onUpdate:modelValue');
-        const voices = ['en-US-AriaNeural', 'zh-CN-XiaoxiaoNeural'];
+        const voices = ['en-US-AriaNeural', 'zh-CN-XiaoxiaoMultilingualNeural'];
         online(voices); await settle();
         expect(config.selectionTtsVoices).toEqual(voices);
 
         await hide(h, 'hidden');
         const inactiveOnline = capture(isOnline, 'onUpdate:modelValue');
-        online(['zh-CN-XiaoxiaoNeural']); await settle();
+        online(['zh-CN-XiaoxiaoMultilingualNeural']); await settle();
         expect(config.selectionTtsVoices).toEqual(voices);
         inactiveOnline([]); await settle();
         expect(config.selectionTtsVoices).toEqual(voices);
@@ -341,7 +404,7 @@ describe('entire captured public template event belongs to its rendered config',
         await reopen(h);
         online([]); await settle();
         expect(config.selectionTtsVoices).toEqual(voices);
-        inactiveOnline(['zh-CN-XiaoxiaoNeural']); await settle();
+        inactiveOnline(['zh-CN-XiaoxiaoMultilingualNeural']); await settle();
         expect(config.selectionTtsVoices).toEqual(voices);
         const currentOnline = capture(isOnline, 'onUpdate:modelValue');
         const reordered = [...voices].reverse();
@@ -354,12 +417,26 @@ describe('entire captured public template event belongs to its rendered config',
         const mode = capture(event => event.tag === 'SegmentedControl' && event.props.label === 'settings.localTts.source', 'onUpdate:modelValue');
         const local = capture(event => event.tag === 'SelectPort' && event.props['aria-label'] === 'settings.localTts.voice', 'onUpdate:modelValue');
         const online = capture(event => event.tag === 'SelectPort' && event.props['aria-label'] === '划词翻译备用音色顺序', 'onUpdate:modelValue');
-        h.state.config = normalizeConfig({selectionTtsMode: 'local-first', selectionTtsLocalVoice: 'zm_009', selectionTtsVoices: ['zh-CN-XiaoxiaoNeural']}); await settle();
+        h.state.config = normalizeConfig({selectionTtsMode: 'local-first', selectionTtsLocalVoice: 'zm_009', selectionTtsVoices: ['zh-CN-XiaoxiaoMultilingualNeural']}); await settle();
         const current = h.state.config, before = [original.selectionTtsMode, original.selectionTtsLocalVoice, [...original.selectionTtsVoices], current.selectionTtsMode, current.selectionTtsLocalVoice, [...current.selectionTtsVoices]];
         mode('local-only'); local('zf_001'); online(['en-US-AriaNeural']); await settle();
         expect([original.selectionTtsMode, original.selectionTtsLocalVoice, [...original.selectionTtsVoices], current.selectionTtsMode, current.selectionTtsLocalVoice, [...current.selectionTtsVoices]]).toEqual(before);
         const radio = [...h.host.querySelectorAll<HTMLButtonElement>('.speech-settings [role="radio"]')].find(button => button.textContent === 'settings.localTts.localOnly')!;
         expect(radio).toBeDefined(); radio.click(); await settle(); expect(current.selectionTtsMode).toBe('local-only');
+        expect(h.host.querySelector('[data-testid="speech-online-voices"]')).toBeNull();
+        const localSelect = h.host.querySelector<HTMLSelectElement>('select[aria-label="settings.localTts.voice"]')!;
+        localSelect.value = 'zf_001'; localSelect.dispatchEvent(new dom.window.Event('change', {bubbles: true})); await settle();
+        expect(current.selectionTtsLocalVoice).toBe('zf_001');
+        const onlineOnly = [...h.host.querySelectorAll<HTMLButtonElement>('.speech-settings [role="radio"]')].find(button => button.textContent === 'settings.localTts.onlineOnly')!;
+        onlineOnly.click(); await settle();
+        expect(h.host.querySelector('[data-testid="speech-local-voice"]')).toBeNull();
+        expect(h.host.querySelector('[data-testid="local-tts-model-row"]')).toBeNull();
+        expect(current.selectionTtsLocalVoice).toBe('zf_001');
+        expect(current.selectionTtsVoices).toEqual(['zh-CN-XiaoxiaoMultilingualNeural']);
+        const localFirst = [...h.host.querySelectorAll<HTMLButtonElement>('.speech-settings [role="radio"]')].find(button => button.textContent === 'settings.localTts.localFirst')!;
+        localFirst.click(); await settle();
+        expect(h.host.querySelector<HTMLSelectElement>('select[aria-label="settings.localTts.voice"]')!.value).toBe('zf_001');
+        expect(current.selectionTtsVoices).toEqual(['zh-CN-XiaoxiaoMultilingualNeural']);
     });
     it.each(['radio', 'card', 'download'] as const)('rejects the complete old video %s event before any config write or backend command', async control => {
         const h = await mount('video'), original = h.state.config;
@@ -373,6 +450,61 @@ describe('entire captured public template event belongs to its rendered config',
         const radio = h.host.querySelector<HTMLInputElement>('input[name="video-local-model"][value="base"]')!;
         radio.checked = true; radio.dispatchEvent(new dom.window.Event('change', {bubbles: true})); await settle(); expect(current.videoLocalModel).toBe('base');
     });
+});
+
+it('observes a download started by another page and rereads authoritative completion without sending a duplicate prepare', async () => {
+    const h = await mount('tts');
+    const externalCommand = browser.runtime.sendMessage({type: 'fluentReadPrepareLocalTtsModel'});
+    await settle(); await h.backend.chunk(LOCAL_TTS_DOWNLOAD_ID);
+    expect(progress(h.host, 'tts')?.getAttribute('value')).toBe('200000');
+    expect(h.host.textContent).toContain('25% · 0.2 MB / 0.8 MB');
+    expect(downloadButton(h.host, 'tts').disabled).toBe(true);
+    downloadButton(h.host, 'tts').click(); await settle();
+    expect(h.backend.ttsOffscreen.prepare).toHaveBeenCalledOnce();
+    const reads = uiReads('tts');
+    await h.backend.finish(LOCAL_TTS_DOWNLOAD_ID); await externalCommand; await settle();
+    expect(uiReads('tts')).toBeGreaterThan(reads);
+    expect(progress(h.host, 'tts')).toBeNull();
+    expect(h.host.querySelector('[data-testid="local-tts-remove"]')).not.toBeNull();
+    expect(h.host.querySelector('[role="alert"]')).toBeNull();
+});
+
+it('keeps an installed TTS model available after removal fails and lets the current control retry successfully', async () => {
+    const h = await mount('tts');
+    await h.backend.storage.set({[ttsModel.LOCAL_TTS_MODEL_STATE_KEY]: {
+        model: ttsModel.LOCAL_TTS_MODEL_ID, downloaded: true, downloadSizeMb: ttsModel.LOCAL_TTS_MODEL.downloadSizeMb,
+    }}); await settle();
+    h.backend.ttsOffscreen.remove.mockRejectedValueOnce(new Error('controlled model removal failure'));
+    h.host.querySelector<HTMLButtonElement>('[data-testid="local-tts-remove"]')!.click(); await settle();
+    expect(h.host.querySelector('[role="alert"]')!.textContent).toContain('controlled model removal failure');
+    expect(h.backend.values[ttsModel.LOCAL_TTS_MODEL_STATE_KEY].downloaded).toBe(true);
+    const retry = h.host.querySelector<HTMLButtonElement>('[data-testid="local-tts-remove"]')!;
+    expect(retry.disabled).toBe(false);
+    retry.click(); await settle();
+    expect(h.backend.ttsOffscreen.remove).toHaveBeenCalledTimes(2);
+    expect(h.backend.values[ttsModel.LOCAL_TTS_MODEL_STATE_KEY].downloaded).toBe(false);
+    expect(h.host.querySelector('[data-testid="local-tts-remove"]')).toBeNull();
+    expect(downloadButton(h.host, 'tts').disabled).toBe(false);
+    expect(h.host.querySelector('[role="alert"]')).toBeNull();
+});
+
+it('keeps compact progress accessible and clears a previous percentage when the current transfer has no total', async () => {
+    const state = Vue.reactive<{progress?: progressModule.DownloadProgress; label: string; detail: 'percent' | 'none'}>({
+        progress: {loaded: 200_000, total: 800_000}, label: '本地朗读模型下载', detail: 'percent',
+    });
+    const host = dom.document.createElement('div'); dom.document.body.append(host);
+    const app = Vue.createApp({render: () => Vue.h(DownloadProgress, state)});
+    apps.add(app); app.mount(host); await settle();
+    expect(host.querySelector('progress')!.getAttribute('aria-label')).toBe('本地朗读模型下载');
+    expect(host.querySelector('.download-progress-detail')!.textContent).toBe('25%');
+    expect(host.querySelector('[aria-live]')).toBeNull();
+    state.progress = {loaded: 200_000, total: 0}; await settle();
+    expect(host.querySelector('progress')!.hasAttribute('value')).toBe(false);
+    expect(host.querySelector('progress')!.hasAttribute('max')).toBe(false);
+    expect(host.querySelector('.download-progress-detail')!.textContent).toBe('0.2 MB');
+    state.detail = 'none'; await settle();
+    expect(host.querySelector('.download-progress-detail')).toBeNull();
+    expect(host.querySelector('progress')!.getAttribute('aria-label')).toBe('本地朗读模型下载');
 });
 
 // 回包隔离不能把重新进入的视图永久留在下载中；未发布进度的失败没有 storage 删除事件。
@@ -391,104 +523,163 @@ for (const kind of ['tts', 'video'] as const) it(`${kind} final ui-settings pend
     expect(prepare).toHaveBeenCalledTimes(2);
 });
 
-describe('video model download source feedback through the mounted public UI', () => {
-    function selectSource(h: Awaited<ReturnType<typeof mount>>, value: string) {
-        const select = h.host.querySelector<HTMLSelectElement>('[data-video-model-source]')!;
-        select.value = value; select.dispatchEvent(new dom.window.Event('change', {bubbles: true}));
-    }
+describe('automatic video model download through the mounted public UI', () => {
     function requestPreferences() {
         return ports.send.mock.calls.filter(([message]) => message.type === 'fluentReadPrepareLocalVideoModel').map(([message]) => message.preference);
     }
-    it('keeps the source choice request-only and leaves an already running download unchanged', async () => {
-        const h = await mount('video'), originalConfig = JSON.stringify(h.state.config);
-        selectSource(h, 'mirror'); await settle();
-        expect(JSON.stringify(h.state.config)).toBe(originalConfig);
+    function expectSourcesHidden(host: HTMLElement) {
+        expect(host.querySelector('[data-video-model-source]')).toBeNull();
+        expect(host.querySelector('[data-video-model-transfer]')).toBeNull();
+        expect(host.querySelector('a[href*="huggingface"], a[href*="hf-mirror"], a[href*="modelscope"]')).toBeNull();
+        expect(host.textContent).not.toMatch(/Hugging Face|HF Mirror|ModelScope|video\.downloadSource|video\.downloadConnecting|video\.downloadSwitching|video\.downloadReceiving|下载来源|模型来源/iu);
+    }
+    it('automatically prepares each model without exposing source controls or provider links', async () => {
+        const h = await mount('video');
+        expectSourcesHidden(h.host);
         downloadButton(h.host, 'video', 'small').click(); await settle();
-        expect(requestPreferences()).toEqual(['mirror']);
-        expect(h.host.querySelector('[data-video-model-transfer="small"]')!.textContent).toBe('video.downloadWaiting');
-        selectSource(h, 'official'); await settle();
-        expect(requestPreferences()).toEqual(['mirror']);
+        expect(requestPreferences()).toEqual(['auto']);
+        expect(progress(h.host, 'video', 'small')?.hasAttribute('value')).toBe(false);
+        expectSourcesHidden(h.host);
         await h.backend.finish(videoModelDownloadId('small'));
         downloadButton(h.host, 'video', 'base').click(); await settle();
-        expect(requestPreferences()).toEqual(['mirror', 'official']);
-        const links = [...h.host.querySelectorAll<HTMLAnchorElement>('.video-model-source-links a')];
-        expect(links.map(link => [link.href, link.rel, link.target])).toEqual([
-            ['https://huggingface.co/onnx-community/whisper-base', 'noopener noreferrer', '_blank'],
-            ['https://hf-mirror.com/onnx-community/whisper-base', 'noopener noreferrer', '_blank'],
-            ['https://modelscope.cn/models/onnx-community/whisper-base', 'noopener noreferrer', '_blank'],
-        ]);
+        expect(requestPreferences()).toEqual(['auto', 'auto']);
+        expectSourcesHidden(h.host);
     });
-    it('renders connecting, source fallback and receiving without inventing bytes or a speed', async () => {
+    it('keeps providers invisible while connecting, retrying another connection and receiving real bytes', async () => {
         const h = await mount('video'), id = videoModelDownloadId('small');
         downloadButton(h.host, 'video', 'small').click(); await settle();
-        const status = () => h.host.querySelector('[data-video-model-transfer="small"]')!.textContent;
-        expect(status()).toBe('video.downloadWaiting');
+        expect(progress(h.host, 'video', 'small')?.hasAttribute('value')).toBe(false);
         await h.backend.transfer(id, {source: 'modelscope', attempt: 1, attempts: 3, state: 'connecting'});
-        expect(status()).toBe('video.downloadConnecting:{"source":"ModelScope","attempt":1,"attempts":3}');
+        expectSourcesHidden(h.host);
         expect(progress(h.host, 'video', 'small')?.getAttribute('value')).toBe('0');
         await h.backend.transfer(id, {source: 'hf-mirror', attempt: 2, attempts: 3, state: 'connecting'});
-        expect(status()).toBe('video.downloadSwitching:{"source":"HF Mirror","attempt":2,"attempts":3}');
+        expectSourcesHidden(h.host);
+        expect(progress(h.host, 'video', 'small')?.getAttribute('value')).toBe('0');
         await h.backend.transfer(id, {source: 'huggingface', attempt: 3, attempts: 3, state: 'receiving'}, 200_000);
-        expect(status()).toBe('video.downloadReceiving:{"source":"Hugging Face","attempt":3,"attempts":3}');
+        expectSourcesHidden(h.host);
         expect(h.host.textContent).toContain('25% · 0.2 MB / 0.8 MB');
-        await h.backend.transfer(id, {source: 'other', attempt: 1, attempts: 1, state: 'receiving'}, 200_000);
-        expect(status()).toContain('"source":"video.downloadSourceOther"');
+        await h.backend.transfer(id, {source: 'other', attempt: 1, attempts: 1, state: 'receiving'}, 200_000, 0);
+        expectSourcesHidden(h.host);
+        expect(progress(h.host, 'video', 'small')?.hasAttribute('value')).toBe(false);
+        expect(h.host.textContent).toContain('0.2 MB');
         await h.backend.chunk(id);
-        expect(status()).toBe('video.downloadWaiting');
+        expectSourcesHidden(h.host);
+        expect(progress(h.host, 'video', 'small')?.getAttribute('value')).toBe('200000');
         await h.backend.finish(id);
-        expect(h.host.querySelector('[data-video-model-transfer="small"]')).toBeNull();
+        expect(progress(h.host, 'video', 'small')).toBeNull();
+        expectSourcesHidden(h.host);
     });
-    it('releases a failed model for retry with the newly selected source and clears its old error', async () => {
+    it('offers retry after failure with automatic download and excludes provider diagnostics from the error', async () => {
         const h = await mount('video'), id = videoModelDownloadId('small');
         downloadButton(h.host, 'video', 'small').click(); await settle();
         expect(requestPreferences()).toEqual(['auto']);
-        await h.backend.finish(id, {success: false, error: 'ALL_SOURCES_FAILED'});
+        await h.backend.finish(id, {success: false, error: 'Hugging Face / HF Mirror / ModelScope ALL_SOURCES_FAILED'});
         const button = downloadButton(h.host, 'video', 'small');
         expect(button.disabled).toBe(false); expect(button.textContent!.trim()).toBe('video.downloadRetry');
-        expect(h.host.querySelector('[role="alert"]')!.textContent).toContain('ALL_SOURCES_FAILED');
-        selectSource(h, 'official'); await settle(); button.click(); await settle();
-        expect(requestPreferences()).toEqual(['auto', 'official']);
+        expect(h.host.querySelector('[role="alert"]')!.textContent).toBe('模型下载失败，请检查网络后重试');
+        expectSourcesHidden(h.host);
+        button.click(); await settle();
+        expect(requestPreferences()).toEqual(['auto', 'auto']);
         expect(h.host.querySelector('[role="alert"]')).toBeNull();
         expect(downloadButton(h.host, 'video', 'small').disabled).toBe(true);
         await h.backend.finish(id);
-        expect(h.host.querySelector('[data-video-model-transfer="small"]')).toBeNull();
+        expect(progress(h.host, 'video', 'small')).toBeNull();
     });
-    it('rejects old source-selection events after config replacement and rejects disabled or invalid choices', async () => {
+    it('keeps downloads automatic after config replacement and disabling then enabling video translation', async () => {
         const h = await mount('video');
-        const older = capture(event => event.tag === 'select' && Object.hasOwn(event.props, 'data-video-model-source'), 'onChange');
         h.state.config = normalizeConfig({videoTranslationEnabled: true}); await settle();
-        older({target: {value: 'mirror'}}); await settle();
-        selectSource(h, 'invalid'); await settle();
         downloadButton(h.host, 'video', 'tiny').click(); await settle();
         expect(requestPreferences()).toEqual(['auto']);
         await h.backend.finish(videoModelDownloadId('tiny'));
         h.state.config.videoTranslationEnabled = false; await settle();
-        selectSource(h, 'official'); await settle();
+        const disabledButton = downloadButton(h.host, 'video', 'base');
+        expect(disabledButton.disabled).toBe(true);
+        expectSourcesHidden(h.host);
         h.state.config.videoTranslationEnabled = true; await settle();
         downloadButton(h.host, 'video', 'base').click(); await settle();
         expect(requestPreferences()).toEqual(['auto', 'auto']);
     });
-    it('does not transfer an old source status or retry error into a reactivated view', async () => {
+    it('rejects old connection progress and retry error after reactivating the view', async () => {
         const h = await mount('video'), id = videoModelDownloadId('small');
         downloadButton(h.host, 'video', 'small').click(); await settle();
         await h.backend.transfer(id, {source: 'hf-mirror', attempt: 2, attempts: 3, state: 'connecting'});
         const oldListeners = [...ports.listeners]; await hide(h, 'hidden'); await reopen(h);
-        for (const listener of oldListeners) listener({[downloadProgressKey(id)]: {newValue: {loaded: 0, total: 800_000, transfer: {source: 'huggingface', attempt: 3, attempts: 3, state: 'connecting'}}}}, 'local');
+        for (const listener of oldListeners) listener({[downloadProgressKey(id)]: {newValue: {loaded: 700_000, total: 800_000, transfer: {source: 'huggingface', attempt: 3, attempts: 3, state: 'connecting'}}}}, 'local');
         await settle();
-        expect(h.host.querySelector('[data-video-model-transfer="small"]')!.textContent).toBe('video.downloadWaiting');
+        expect(progress(h.host, 'video', 'small')?.getAttribute('value')).not.toBe('700000');
+        expect(h.host.textContent).not.toContain('87%');
+        expectSourcesHidden(h.host);
         await h.backend.finish(id, {success: false, error: 'OLD_SOURCE_FAILURE'});
         expect(h.host.querySelector('[role="alert"]')).toBeNull();
         expect(downloadButton(h.host, 'video', 'small').textContent).not.toBe('video.downloadRetry');
     });
-    it('provides all source and transfer messages in the seven locale JSON bundles', () => {
-        const keys = ['downloadSourceLabel', 'downloadSourceAuto', 'downloadSourceMirror', 'downloadSourceOfficial', 'downloadSourceHint', 'downloadSourcePages', 'downloadSourceOther', 'downloadWaiting', 'downloadConnecting', 'downloadSwitching', 'downloadReceiving', 'downloadRetry'];
-        for (const locale of ['zh-CN', 'en-US', 'ja-JP', 'ko-KR', 'fr-FR', 'es-ES', 'ru-RU']) {
-            const {messages} = JSON.parse(readFileSync(path.resolve(process.cwd(), `src/core/i18n/messages/settings-copy/${locale}.json`), 'utf8'));
-            for (const key of keys) expect(messages[`video.${key}`]?.trim()).toBeTruthy();
-            for (const key of ['downloadConnecting', 'downloadSwitching']) {
-                for (const placeholder of ['{source}', '{attempt}', '{attempts}']) expect(messages[`video.${key}`]).toContain(placeholder);
-            }
-            expect(messages['video.downloadReceiving']).toContain('{source}');
+    it('times out a hung model state read, unlocks controls, and recovers cleanly via the inline retry button', async () => {
+        vi.useFakeTimers();
+        try {
+            vi.stubGlobal('browser', browser);
+            fixture = backend(); renderedEvents.length = 0;
+            const hungRead = fixture.holdRead('video');
+            const state = Vue.reactive({config: normalizeConfig({videoTranslationEnabled: true, videoLocalModel: 'small'}), active: true});
+            const host = dom.document.createElement('div'); dom.document.body.append(host);
+            const app = Vue.createApp({setup: () => () => Vue.h(VideoLocalModelSettings, {config: state.config, active: state.active, context: state.config})});
+            app.component('el-select', Select); app.component('el-option', Option); app.config.warnHandler = () => {};
+            apps.add(app); app.mount(host);
+            await Vue.nextTick();
+            expect(downloadButton(host, 'video', 'small').disabled).toBe(true);
+            await vi.advanceTimersByTimeAsync(12_001);
+            await settle();
+            expect(host.querySelector('[role="alert"]')!.textContent).toContain('读取超时');
+            expect(downloadButton(host, 'video', 'small').disabled).toBe(false);
+            const retry = host.querySelector<HTMLButtonElement>('[data-video-model-retry-state]')!;
+            expect(retry).not.toBeNull();
+            retry.click();
+            await settle();
+            expect(host.querySelector('[role="alert"]')).toBeNull();
+            expect(host.querySelector('[data-video-model-retry-state]')).toBeNull();
+            hungRead.resolve({success: false});
+        } finally {
+            vi.useRealTimers();
         }
+    });
+    it('surfaces safe actionable local download failures and cancels an in-progress download cleanly', async () => {
+        const h = await mount('video'), id = videoModelDownloadId('small');
+        downloadButton(h.host, 'video', 'small').click(); await settle();
+        const cancel = h.host.querySelector<HTMLButtonElement>('[data-video-model-cancel="small"]')!;
+        expect(cancel).not.toBeNull();
+        cancel.click(); await settle();
+        expect(ports.send.mock.calls.some(([message]) => message.type === 'fluentReadCancelLocalVideoModelPrepare' && message.model === 'small')).toBe(true);
+        await h.backend.finish(id, {success: false, error: '模型下载已取消'});
+        expect(h.host.querySelector('[role="alert"]')!.textContent).toBe('模型下载已取消');
+        expectSourcesHidden(h.host);
+
+        downloadButton(h.host, 'video', 'small').click(); await settle();
+        await h.backend.finish(id, {success: false, error: '模型存储空间不足'});
+        expect(h.host.querySelector('[role="alert"]')!.textContent).toContain('模型存储空间不足');
+        expectSourcesHidden(h.host);
+    });
+    it('hydrates an externally started active download on mount while ignoring stale progress keys when offscreen is idle', async () => {
+        const key = downloadProgressKey(videoModelDownloadId('small'));
+        const h = await mount('video');
+        // Offscreen 未报告活动下载时，残留存储键不会让卡片误卡在“下载中”。
+        h.backend.values[key] = {loaded: 210_000_000, total: 590_000_000, updatedAt: Date.now()};
+        h.backend.videoOffscreen.sendIfPresent.mockResolvedValueOnce({success: true, downloads: []});
+        dom.window.dispatchEvent(new dom.window.Event('focus'));
+        await settle();
+        expect(h.host.querySelector('[data-video-model-progress="small"]')).toBeNull();
+        expect(h.host.querySelector('[data-video-model-cancel="small"]')).toBeNull();
+
+        // Offscreen 确认 small 正在下载（如从播放器菜单发起）时，切回设置页即显示真实进度与取消按钮。
+        h.backend.videoOffscreen.sendIfPresent.mockResolvedValueOnce({
+            success: true,
+            downloads: [{model: 'small', progress: {loaded: 210_000_000, total: 590_000_000}}],
+        });
+        dom.window.dispatchEvent(new dom.window.Event('focus'));
+        await settle();
+        const bar = h.host.querySelector('[data-video-model-progress="small"]');
+        expect(bar).not.toBeNull();
+        expect(bar!.getAttribute('data-state')).toBe('determinate');
+        expect(bar!.textContent).toContain('35%');
+        expect(h.host.querySelector('[data-video-model-cancel="small"]')).not.toBeNull();
+        h.stop();
     });
 });

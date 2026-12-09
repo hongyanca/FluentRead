@@ -8,9 +8,17 @@ const PROVIDER_ROOT = resolve(PROJECT_ROOT, 'src/providers/translation');
 
 const EXPECTED_PROVIDER_FILES = [
     'registry.ts',
+    'chatgpt-plan.ts',
+    'ai-sdk/boundedErrorResponse.ts',
+    'ai-sdk/chatCompletionRequest.ts',
     'ai-sdk/endpoints.ts',
     'ai-sdk/errors.ts',
     'ai-sdk/openai-compatible.ts',
+    'ai-sdk/openai-http.ts',
+    'ai-sdk/openai-response-text.ts',
+    'ai-sdk/openai-transport.ts',
+    'ai-sdk/transport-errors.ts',
+    'aiHttp.ts',
     'aliyun-translation.ts',
     'auth.ts',
     'azure-openai.ts',
@@ -30,19 +38,27 @@ const EXPECTED_PROVIDER_FILES = [
     'deepseek.ts',
     'doubao.ts',
     'doubao-seed-translation.ts',
+    'documentFreeBatch.ts',
+    'freeImageBatch.ts',
     'free-translation.ts',
     'free-web.ts',
     'free-chinese-web.ts',
-    'free-extra-web.ts',
     'free-official-web.ts',
+    'free-public-web.ts',
+    'free-extended-web.ts',
+    'freeTextChunks.ts',
+    'freeWebCommon.ts',
     'bilibili-free.ts',
     'gemini.ts',
     'google.ts',
+    'googleErrorBody.ts',
+    'googleImageContext.ts',
     'googleRequestGate.ts',
     'hunyuan-translation.ts',
     'local-translation.ts',
     'microsoft.ts',
     'microsoftTransport.ts',
+    'modelCatalog.ts',
     'native-batch.ts',
     'responses-api.ts',
     'tencent.ts',
@@ -72,6 +88,10 @@ function readProjectFile(path: string): string {
 
 function importedSpecifiers(path: string): string[] {
     const source = readProjectFile(`src/providers/translation/${path}`);
+    return sourceImportSpecifiers(path, source);
+}
+
+function sourceImportSpecifiers(path: string, source: string): string[] {
     const sourceFile = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     const specifiers: string[] = [];
     const visit = (node: ts.Node) => {
@@ -83,6 +103,8 @@ function importedSpecifiers(path: string): string[] {
             && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
             specifiers.push(node.arguments[0].text);
         }
+        if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)
+            && ts.isStringLiteral(node.argument.literal)) specifiers.push(node.argument.literal.text);
         ts.forEachChild(node, visit);
     };
     visit(sourceFile);
@@ -152,6 +174,32 @@ describe('translation provider architecture', () => {
         expect(violations).toEqual([]);
     });
 
+    it('provider 及其提示词、语言和端点依赖都不能隐式读取全局配置 store', () => {
+        const pending = EXPECTED_PROVIDER_FILES.map(path => `src/providers/translation/${path}`);
+        const visited = new Set<string>();
+        const violations: string[] = [];
+        while (pending.length) {
+            const path = pending.pop()!;
+            if (visited.has(path)) continue;
+            visited.add(path);
+            for (const specifier of sourceImportSpecifiers(path, readProjectFile(path))) {
+                const unresolved = specifier.startsWith('@/') ? resolve(PROJECT_ROOT, specifier.slice(2))
+                    : specifier.startsWith('.') ? resolve(PROJECT_ROOT, dirname(path), specifier) : null;
+                if (!unresolved) continue;
+                const target = [unresolved, `${unresolved}.ts`, `${unresolved}.vue`, resolve(unresolved, 'index.ts')]
+                    .find(candidate => existsSync(candidate) && statSync(candidate).isFile());
+                if (!target) continue;
+                const relativeTarget = relative(PROJECT_ROOT, target).split(sep).join('/');
+                if (relativeTarget === 'src/services/config/store.ts') {
+                    violations.push(`${path} -> ${specifier}`);
+                } else if (relativeTarget.startsWith('src/') && /\.(?:ts|vue)$/u.test(relativeTarget)) {
+                    pending.push(relativeTarget);
+                }
+            }
+        }
+        expect(violations).toEqual([]);
+    });
+
     it('WXT background 只通过 app composition root 获取 provider 能力', () => {
         const entrypoint = readProjectFile('entrypoints/background.ts');
         const composition = readProjectFile('src/app/background/messageRuntime.ts');
@@ -185,15 +233,28 @@ describe('translation provider architecture', () => {
 
         expect(violations).toEqual([]);
         const microsoftAdapter = readProjectFile('src/providers/translation/microsoft.ts');
-        expect(microsoftAdapter).toContain('translateMicrosoftTextsWithTransport(runtimeFetch, texts, fromLang, toLang, abortSignal)');
+        expect(microsoftAdapter).toContain('translateMicrosoftTextsWithTransport(runtimeFetch, texts, fromLang, toLang, abortSignal, enableNativeBatch, lease)');
         const microsoftTransportCalls = runtimeFetchCalls('microsoftTransport.ts', 'transport');
         expect(microsoftTransportCalls).toHaveLength(1);
         expect(microsoftTransportCalls.every((call) => objectLiteralHasSignal(call.arguments[1]))).toBe(true);
     });
 
-    it('AI SDK compatibility transport 通过 runtimeFetch，不绕过 userscript 网络端口', () => {
-        const source = readProjectFile('src/providers/translation/ai-sdk/openai-compatible.ts');
-        expect(source).toContain('runtimeFetch(endpoint.exactEndpoint || input, init)');
+    it('共享 OpenAI transport 通过 runtimeFetch，两个执行器都不绕过其网络端口', () => {
+        const source = readProjectFile('src/providers/translation/ai-sdk/openai-transport.ts');
+        const calls = runtimeFetchCalls('ai-sdk/openai-transport.ts');
+        expect(calls).toHaveLength(1);
+        expect(calls[0].arguments).toHaveLength(3);
+        const [target, init, policy] = calls[0].arguments;
+        expect(target.getText()).toBe('endpoint.exactEndpoint || input');
+        expect(init.getText()).toMatch(/^\{\s*\.\.\.init,\s*signal:\s*transport\.signal\s*\}$/u);
+        // The limit is a separate local transport argument, not an HTTP header.
+        // The GM boundary test additionally checks the actual transmitted headers.
+        expect(policy.getText()).toMatch(/^\{\s*errorBodyLimit:\s*OPENAI_ERROR_BODY_LIMIT\s*,?\s*\}$/u);
         expect(source).not.toMatch(/\bawait\s+fetch\(/u);
+        const sdk = readProjectFile('src/providers/translation/ai-sdk/openai-compatible.ts');
+        const http = readProjectFile('src/providers/translation/ai-sdk/openai-http.ts');
+        expect(sdk).toContain('standaloneOpenAIExecution');
+        expect(http).toContain('await call.fetch(');
+        expect(sdk + http).not.toMatch(/\b(?:await\s+fetch|globalThis\.fetch)\(/u);
     });
 });

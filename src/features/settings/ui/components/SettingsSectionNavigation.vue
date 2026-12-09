@@ -1,11 +1,11 @@
 <!--
  @file src/features/settings/ui/components/SettingsSectionNavigation.vue
  文件职责：为连续设置表单提供固定在内容区上方的分区导航，点击后在原页滚动到对应模块。
- 主要内容：从当前可见表单的分区标记按 DOM 顺序收集入口，复用分类名称并支持独立模块名称；监听懒加载、展开及尺寸变化，滚动时同步高亮，到底时激活最后一组，窄屏横向定位当前入口；点击折叠模块时展开后定位并尊重减少动态效果偏好。
+ 主要内容：从当前可见表单的分区标记按 DOM 顺序收集入口，复用分类名称并支持独立模块名称；监听懒加载、展开及尺寸变化，保留内容与顺序未变化的入口列表以避免无关控件变化触发导航重绘，仍完整测量可见性与位置；滚动时同步高亮，到底时激活最后一组，窄屏横向定位当前入口，点击折叠模块时展开后定位并尊重减少动态效果偏好。
  模块边界：只读取父级传入的内容容器和导航元数据，不改变路由、不隐藏表单、不读写配置；组件卸载或切换页面时清理观察器、事件和动画帧。
 -->
 <template>
-  <nav v-if="anchors.length > 1" ref="navigation" class="settings-page-tabs settings-section-navigation" :aria-label="t('options.categories')">
+  <nav v-if="anchors.length > 1" ref="navigation" class="settings-page-tabs settings-section-navigation settings-subnavigation" :aria-label="t('options.categories')">
     <button
       v-for="anchor in anchors"
       :key="anchor.id"
@@ -17,7 +17,8 @@
   </nav>
 </template>
 <script setup lang="ts">
-import {nextTick, onBeforeUnmount, ref, shallowRef, watch} from 'vue'
+import './settings-navigation.css'
+import {computed, nextTick, onBeforeUnmount, ref, shallowRef, watch} from 'vue'
 import type {SettingsPagePanel} from '@/src/features/settings/model/navigation'
 import {useUiI18n} from '@/src/ui/i18n'
 
@@ -28,6 +29,7 @@ const emit = defineEmits<{
   (event: 'navigate'): void
 }>()
 const {t, translateLegacy} = useUiI18n()
+const panelById = computed(() => new Map(props.panels.map(panel => [panel.id, panel])))
 const anchors = shallowRef<Anchor[]>([])
 const activeAnchor = ref('')
 const navigation = ref<HTMLElement | null>(null)
@@ -123,15 +125,19 @@ watch(() => [props.container, props.sectionId] as const, ([container]) => {
   emit('availability-change', false)
   if (!container) return
   let frame = 0
+  let scrollFrame = 0
+  let scrollPending = false
+  let lastAvailable = false
   const sizeObserver = new ResizeObserver(() => scheduleRefresh())
   const refresh = () => {
     frame = 0
     const next: Anchor[] = []
     const seen = new Set<string>()
+    const lookup = panelById.value
     for (const element of container.querySelectorAll<HTMLElement>('[data-settings-panel], [data-settings-anchor]')) {
       if (!element.getClientRects().length || !element.getBoundingClientRect().height) continue
       const id = element.dataset.settingsAnchor || element.dataset.settingsPanel || ''
-      const panel = props.panels.find(item => item.id === id)
+      const panel = lookup.get(id)
       const label = element.dataset.settingsAnchorLabel || ''
       if (seen.has(id) || (!panel && !label)) continue
       seen.add(id)
@@ -143,18 +149,39 @@ watch(() => [props.container, props.sectionId] as const, ([container]) => {
       sizeObserver.observe(container)
       for (const anchor of next) sizeObserver.observe(anchor.element)
     }
-    anchors.value = next
+    if (next.length !== anchors.value.length || next.some((item, index) => {
+      const previous = anchors.value[index]
+      return item.element !== previous.element || item.id !== previous.id || item.label !== previous.label || item.labelKey !== previous.labelKey
+    })) anchors.value = next
     if (pendingAnchor && !next.some(anchor => anchor.element === pendingAnchor?.element)) cancelPendingAnchor()
-    emit('availability-change', next.length > 1)
+    const available = next.length > 1
+    if (available !== lastAvailable) {
+      lastAvailable = available
+      emit('availability-change', available)
+    }
     revealPendingAnchor()
     updateActiveAnchor()
   }
   function scheduleRefresh(): void {
     if (!frame) frame = requestAnimationFrame(refresh)
   }
+  const onScroll = () => {
+    if (!scrollFrame) {
+      updateActiveAnchor()
+      scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = 0
+        if (scrollPending) {
+          scrollPending = false
+          updateActiveAnchor()
+        }
+      })
+    } else {
+      scrollPending = true
+    }
+  }
   const observer = new MutationObserver(scheduleRefresh)
   observer.observe(container, {subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'class', 'open', 'data-settings-anchor-label']})
-  container.addEventListener('scroll', updateActiveAnchor, {passive: true})
+  container.addEventListener('scroll', onScroll, {passive: true})
   for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
     container.addEventListener(event, cancelPendingAnchor, {capture: true, passive: true})
   }
@@ -163,8 +190,11 @@ watch(() => [props.container, props.sectionId] as const, ([container]) => {
     observer.disconnect()
     sizeObserver.disconnect()
     cancelAnimationFrame(frame)
+    cancelAnimationFrame(scrollFrame)
+    scrollFrame = 0
+    scrollPending = false
     cancelPendingAnchor()
-    container.removeEventListener('scroll', updateActiveAnchor)
+    container.removeEventListener('scroll', onScroll)
     for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
       container.removeEventListener(event, cancelPendingAnchor, true)
     }

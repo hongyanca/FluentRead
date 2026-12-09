@@ -9,8 +9,11 @@ import GuideVisual from './GuideVisual.vue'
 import BrandReader from './BrandReader.vue'
 import GuideLayout from './GuideLayout.vue'
 import BrowserInstall from './BrowserInstall.vue'
+import DocDiagram from './diagrams/DocDiagram.vue'
+import LiveDemo from './LiveDemo.vue'
 import './custom.css'
 import './homepage.css'
+import './diagrams/diagrams.css'
 
 export default {
   extends: DefaultTheme,
@@ -24,5 +27,7 @@ export default {
     app.component('GuideVisual', GuideVisual)
     app.component('BrandReader', BrandReader)
     app.component('BrowserInstall', BrowserInstall)
+    app.component('DocDiagram', DocDiagram)
+    app.component('LiveDemo', LiveDemo)
   },
 } satisfies Theme

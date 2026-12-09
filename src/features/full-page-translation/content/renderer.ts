@@ -1,16 +1,36 @@
 /**
  * @file src/features/full-page-translation/content/renderer.ts
  * 文件职责：把翻译返回的受限 HTML 或纯文本安全插入原页面，构造 FluentRead 双语与仅译文节点，为学习标记保留逐行文字片段，同时保护链接属性并触发布局截断修复。
- * 主要内容：包含复验来源连续顺序的安全候选物化与显式原文行容器、URL 协议白名单、可复制属性集合、显式迭代节点净化、本地公式可视骨架的无递归受限克隆与辅助副本排除、DocumentFragment 创建、不改写宿主 class 的双语 wrapper、跨 CJK 书写体系时前置目标字体族、可选的译文前置与长段落按句换行，以及通过 Shadow DOM 保留宿主原文的仅译文文本槽。
+ * 主要内容：渲染前通知组合根为开放 ShadowRoot 安装公共翻译样式，并登记文档、开放根与自有闭合仅译文根供当前页字体覆盖；包含复验来源连续顺序的安全候选物化、纯文本 flex/grid 的共同原译文行容器与显式原文行容器、URL 协议白名单、仅从本地骨架保留的链接颜色、保留强调与删除线语义的内联标签和可复制属性集合、显式迭代节点净化、本地公式可视骨架的无递归受限克隆与辅助副本排除、纯文本快速路径 DocumentFragment 创建、不改写宿主 class 的双语 wrapper 与批量读写分离提交、跨 CJK 书写体系时前置目标字体族、man7 译文的原文缩进对齐与自然换行、inside 列表前置译文与原生标记同排、可选的译文前置与长段落按句换行、长页新译文的保守屏外渲染隔离，以及通过 Shadow DOM 保留宿主原文的仅译文文本槽。
  * 模块边界：本文件只负责安全渲染，不发起翻译或管理请求状态；服务调用归 runtime，节点所有权归 state，配置仅用于展示选项，任意脚本、事件属性和危险链接都不得穿过净化边界。
  */
 import type {TranslationCandidate} from "@/src/core/translation/types";
+import {
+    createSynchronousDomReadCache,
+    getActiveDomReadCache,
+    getCachedComputedStyle,
+    withSynchronousDomReadCache,
+} from "@/src/core/translation/dom";
+import {getElementDisplay} from "@/src/core/translation/layout";
 import { options } from "@/src/core/config/catalog";
 import { config } from "@/src/services/config/store";
-import {ensureTranslationTruncationLayout} from "@/src/features/full-page-translation/content/layout";
+import {
+    createTranslationTruncationLayoutBatch,
+    ensureTranslationTruncationLayout,
+    refreshBilingualContainmentSnapshot,
+} from "@/src/features/full-page-translation/content/layout";
 import {applyLongParagraphLineBreaks} from "@/src/core/translation/lineBreak";
 import {resolveTranslationFontFamily} from "@/src/core/translation/font";
+import {prepareTranslationStyleRoot} from './styleRoots';
+import {prepareTranslationFontStyleRoot} from './fontStyleRoots';
 import {registerVisibleTranslationRoot} from './visibleTranslation';
+import {
+    enableBilingualRenderingContainment,
+    enableBilingualRenderingContainmentBatch,
+} from './renderingContainment';
+import {prepareManpageTranslation, alignManpageTranslation} from './manpageLayout';
+import {prepareBilingualFlowLayout} from './bilingualFlowLayout';
+import {prepareInsideListTranslation} from './insideListLayout';
 
 /**
  * 译文允许保留的内联元素。
@@ -18,7 +38,7 @@ import {registerVisibleTranslationRoot} from './visibleTranslation';
  */
 const allowedTags = new Set([
     "a", "abbr", "b", "bdi", "bdo", "br", "cite", "em", "font",
-    "code", "i", "kbd", "mark", "q", "ruby", "samp", "small", "span",
+    "code", "del", "i", "kbd", "mark", "q", "ruby", "s", "samp", "small", "span",
     "strong", "sub", "sup", "time", "u", "var", "wbr",
 ]);
 
@@ -35,13 +55,19 @@ function isSafeHref(value: string): boolean {
     }
 }
 
-function copySafeAttributes(source: Element, target: HTMLElement): void {
+function copySafeAttributes(source: Element, target: HTMLElement, sourceSkeleton: boolean): void {
     if (source.tagName.toLowerCase() === "a") {
         const href = source.getAttribute("href");
         if (href && isSafeHref(href)) target.setAttribute("href", href);
 
         const title = source.getAttribute("title");
         if (title) target.setAttribute("title", title);
+
+        // 来源快照已读取原链接的实际颜色；服务 HTML 不能自行提供样式或 class。
+        if (sourceSkeleton) {
+            const color = (source as HTMLElement).style.color;
+            if (color) target.style.color = color;
+        }
     }
 }
 
@@ -153,7 +179,7 @@ function sanitizeChildren(sourceRoot: Node, targetRoot: Node, sourceSkeleton = f
         let target = frame.target;
         if (allowedTags.has(tag)) {
             target = document.createElement(tag);
-            copySafeAttributes(source, target as HTMLElement);
+            copySafeAttributes(source, target as HTMLElement, sourceSkeleton);
             frame.target.appendChild(target);
         }
         stack.push({children: source.childNodes[Symbol.iterator](), target});
@@ -162,11 +188,15 @@ function sanitizeChildren(sourceRoot: Node, targetRoot: Node, sourceSkeleton = f
 
 /**
  * 将服务响应解析为安全的 DocumentFragment。
- * DOMParser 使用独立文档解析，随后只迁移白名单节点和安全属性。
+ * 不含 HTML 标签/实体字符与回车的纯文本直接创建 Text 节点，其余内容由 DOMParser 解析并按白名单迁移。
  */
 function createSafeTranslationFragment(text: string): DocumentFragment {
-    const parsed = new DOMParser().parseFromString(text || "", "text/html");
     const fragment = document.createDocumentFragment();
+    if (text && !text.includes('<') && !text.includes('&') && !text.includes('\r')) {
+        fragment.appendChild(document.createTextNode(text));
+        return fragment;
+    }
+    const parsed = new DOMParser().parseFromString(text || "", "text/html");
     sanitizeChildren(parsed.body, fragment);
     return fragment;
 }
@@ -176,6 +206,7 @@ function createSafeTranslationFragment(text: string): DocumentFragment {
  * 但具体节点由状态机保存，恢复时只移除这一份 wrapper。
  */
 export interface BilingualTranslationRenderOptions {
+    personalCorrectionId?: string;
     /** 全文会话启动时冻结的目标语言；普通悬浮翻译缺省仍读取当前配置。 */
     targetLanguage?: string;
     /** 全文会话启动时冻结的长段落换行开关；缺省读取当前配置。 */
@@ -188,33 +219,35 @@ export interface BilingualTranslationRenderOptions {
     style?: number;
     /** 本次请求的原文，仅用于判断译文是否需要改用目标书写体系的字体。 */
     sourceText?: string;
+    /** 显式指定是否按原文字体风格对齐译文；缺省读取当前全局配置。 */
+    matchSourceFont?: boolean;
 }
 
 /**
- * 原文与译文分属不同 CJK 书写体系时，宿主字体只覆盖部分目标字形，浏览器逐字
- * 回退会让同一段译文出现不同字重和字形（Issue #47）。此时把目标书写体系的字体
- * 前置到宿主字体栈；其余情况不写样式，网页原有排版保持不变。
+ * 为译文应用目标书写体系及原文字体风格对齐。
+ * 关闭对齐或样式自带专属字体时，仅在跨 CJK 书写体系场景下读取宿主计算样式并保护字形一致性（Issue #47）；
+ * 开启对齐时读取宿主字体栈，按衬线、无衬线、等宽、手写与圆体风格映射到目标书写体系（Issue #1442）。
  */
 function hostFontFamily(host: Element): string {
-    // 分离文档、已卸载节点或受限视图都可能拿不到计算样式；拿不到就只用目标字体族。
-    try {
-        const view = host.ownerDocument.defaultView;
-        return view ? view.getComputedStyle(host).fontFamily : "";
-    } catch {
-        return "";
-    }
+    // 分离文档、已卸载节点或受限视图都可能拿不到计算样式；拿不到就退回默认字体栈。
+    return getCachedComputedStyle(host)?.fontFamily ?? "";
 }
 
 function applyTranslationFontFamily(
     translated: HTMLElement,
     host: Element,
     sourceText: string | undefined,
+    matchSourceFont: boolean,
+    presetUsesFont = false,
 ): void {
-    if (!sourceText) return;
-    // 是否改写只取决于原文与目标书写体系；常见的拉丁原文不能为每次提交强制计算宿主样式。
-    if (!resolveTranslationFontFamily(sourceText, translated.lang)) return;
-    const fontFamily = resolveTranslationFontFamily(sourceText, translated.lang, hostFontFamily(host));
-    if (fontFamily) translated.style.fontFamily = fontFamily;
+    if (!sourceText || !sourceText.trim()) return;
+    const alignSourceFont = matchSourceFont && !presetUsesFont;
+    // 关闭对齐且非跨 CJK 书写体系时，常见的拉丁原文不强制计算宿主样式。
+    if (!alignSourceFont && !resolveTranslationFontFamily(sourceText, translated.lang, '', {matchSourceFont: false})) return;
+    const resolved = resolveTranslationFontFamily(sourceText, translated.lang, hostFontFamily(host), {
+        matchSourceFont: alignSourceFont,
+    });
+    if (resolved) translated.style.fontFamily = resolved;
 }
 
 export interface SingleTranslationSlot {
@@ -235,30 +268,44 @@ export function appendSingleTranslationSlots(
     renderOptions: BilingualTranslationRenderOptions = {},
 ): HTMLElement[] {
     if (slots.some(({node}) => !node.parentNode || !owner.contains(node))) return [];
+    const targetLang = (renderOptions.targetLanguage ?? config.to) || "";
+    const matchSourceFont = renderOptions.matchSourceFont ?? (config.matchSourceFont !== false);
+    // 阶段 1：纯只读提取各槽原父元素字体并构造离线闭合 Shadow 节点，避免插入与 getComputedStyle 交替重排。
+    const prepared = withSynchronousDomReadCache(
+        getActiveDomReadCache() ?? createSynchronousDomReadCache(),
+        () => slots.map((slot) => {
+            const parent = slot.node.parentNode!;
+            const host = owner.ownerDocument.createElement("span");
+            host.classList.add("fluent-read-single-slot");
+            host.setAttribute("data-fr-translation-owned", "true");
+            host.setAttribute("translate", "no");
+            host.setAttribute("aria-label", slot.text);
+            host.lang = targetLang;
+            host.dir = "auto";
+            const shadow = host.attachShadow({mode: "closed"});
+            if (import.meta.env.BROWSER !== 'userscript') registerVisibleTranslationRoot(host, shadow);
+            const translated = owner.ownerDocument.createElement("span");
+            if (import.meta.env.BROWSER !== 'userscript') translated.classList.add('fluent-read-single-content');
+            translated.setAttribute("data-fr-translation-owned", "true");
+            translated.setAttribute("translate", "no");
+            translated.lang = targetLang;
+            translated.dir = "auto";
+            translated.textContent = slot.text;
+            // 原文文本节点随后被移入 host 的 light DOM，字体判定优先取其原父元素，缺省退回宿主段落。
+            applyTranslationFontFamily(
+                translated,
+                parent.nodeType === 1 ? (parent as Element) : owner,
+                slot.node.nodeValue || undefined,
+                matchSourceFont,
+            );
+            shadow.appendChild(translated);
+            if (import.meta.env.BROWSER !== 'userscript') prepareTranslationFontStyleRoot(shadow);
+            return {slot, parent, host};
+        }),
+    );
+    // 阶段 2：集中执行 DOM 写入，消除同段内读写交错。
     const hosts: HTMLElement[] = [];
-    for (const slot of slots) {
-        const parent = slot.node.parentNode!;
-
-        const host = owner.ownerDocument.createElement("span");
-        host.classList.add("fluent-read-single-slot");
-        host.setAttribute("data-fr-translation-owned", "true");
-        host.setAttribute("translate", "no");
-        host.setAttribute("aria-label", slot.text);
-        host.lang = (renderOptions.targetLanguage ?? config.to) || "";
-        host.dir = "auto";
-
-        const shadow = host.attachShadow({mode: "closed"});
-        if (import.meta.env.BROWSER !== 'userscript') registerVisibleTranslationRoot(host, shadow);
-        const translated = owner.ownerDocument.createElement("span");
-        translated.setAttribute("data-fr-translation-owned", "true");
-        translated.setAttribute("translate", "no");
-        translated.lang = host.lang;
-        translated.dir = "auto";
-        translated.textContent = slot.text;
-        // 原文文本节点随后被移入 host 的 light DOM，字体判定仍以宿主段落为准。
-        applyTranslationFontFamily(translated, owner, slot.node.nodeValue || undefined);
-        shadow.appendChild(translated);
-
+    for (const {slot, parent, host} of prepared) {
         parent.insertBefore(host, slot.node);
         host.appendChild(slot.node);
         hosts.push(host);
@@ -271,6 +318,12 @@ function createBilingualTranslationContent(
     text: string,
     renderOptions: BilingualTranslationRenderOptions = {},
 ): HTMLElement {
+    prepareTranslationStyleRoot(node);
+    const root = node.getRootNode();
+    if (import.meta.env.BROWSER !== 'userscript' &&
+        (root.nodeType === 9 || (root.nodeType === 11 && 'host' in root && (root as ShadowRoot).host.shadowRoot === root))) {
+        prepareTranslationFontStyleRoot(root as Document | ShadowRoot);
+    }
     const content = node.ownerDocument.createElement("span");
     content.classList.add("fluent-read-bilingual-content");
     content.setAttribute("data-fr-translation-owned", "true");
@@ -278,11 +331,18 @@ function createBilingualTranslationContent(
     content.lang = (renderOptions.targetLanguage ?? config.to) || "";
     content.dir = "auto";
 
-    applyTranslationFontFamily(content, node, renderOptions.sourceText);
-
     const styleValue = renderOptions.style ?? config.style;
     const style = options.styles.find((item) => item.value === styleValue && !item.disabled);
     if (style?.class) content.classList.add(style.class);
+
+    if (import.meta.env.BROWSER !== 'userscript' && renderOptions.personalCorrectionId) content.setAttribute('data-fr-personal-correction', 'true');
+    applyTranslationFontFamily(
+        content,
+        node,
+        renderOptions.sourceText,
+        renderOptions.matchSourceFont ?? (config.matchSourceFont !== false),
+        style?.usesFont === true,
+    );
 
     // 本地骨架已把 provider 输出写为文本节点，直接做白名单迁移以保留公式命名空间。
     // 其他调用方传入的 HTML 仍经过 DOMParser，并使用更严格的普通内联白名单。
@@ -293,18 +353,112 @@ function createBilingualTranslationContent(
         sanitizeChildren(renderOptions.sourceSkeleton, fragment, true);
     }
     content.appendChild(fragment);
+    prepareManpageTranslation(node, content);
     // 换行只作用于本次渲染出的译文容器，原文 DOM 不受影响。
     if (renderOptions.longParagraphLineBreak ?? config.longParagraphLineBreakEnabled) {
         applyLongParagraphLineBreaks(content);
     }
-    if (style?.class === 'fluent-display-learning-mode' || style?.class === 'fluent-display-marker') {
+    if (style?.inlineText) {
         // 块容器负责换行，行内副本负责逐行标记；避免渐变覆盖整个段落底部和行尾留白。
         const markedText = node.ownerDocument.createElement('span');
         markedText.className = 'fluent-read-translation-text';
         while (content.firstChild) markedText.appendChild(content.firstChild);
         content.appendChild(markedText);
     }
+    prepareBilingualFlowLayout(node, content);
+    prepareInsideListTranslation(node, content, renderOptions.translationBeforeOriginal ?? config.translationBeforeOriginal ?? false);
     return content;
+}
+
+function insertPreparedBilingualTranslationContent(
+    node: HTMLElement,
+    content: HTMLElement,
+    renderOptions: BilingualTranslationRenderOptions = {},
+): void {
+    // clone/remount 可能复制轻 DOM wrapper 却丢失 WeakMap；只替换直属工件。
+    let child = node.firstElementChild;
+    while (child) {
+        const next = child.nextElementSibling;
+        if (child.classList.contains('fluent-read-bilingual-content') &&
+            child.getAttribute('data-fr-translation-owned') === 'true') {
+            child.remove();
+        }
+        child = next;
+    }
+    // 译文在先只改变插入位置；节点所有权、恢复和重挂载仍按同一个 wrapper 处理。
+    if (renderOptions.translationBeforeOriginal ?? config.translationBeforeOriginal) {
+        node.insertBefore(content, node.firstChild);
+    } else {
+        node.appendChild(content);
+    }
+}
+
+function insertBilingualTranslationContent(
+    node: HTMLElement,
+    text: string,
+    renderOptions: BilingualTranslationRenderOptions = {},
+): HTMLElement {
+    const content = createBilingualTranslationContent(node, text, renderOptions);
+    insertPreparedBilingualTranslationContent(node, content, renderOptions);
+    alignManpageTranslation(node, content);
+    return content;
+}
+
+export interface BilingualTranslationBatchEntry {
+    node: HTMLElement;
+    text: string;
+    renderOptions?: BilingualTranslationRenderOptions;
+}
+
+interface DeferredBilingualPostCommit {
+    readonly node: HTMLElement;
+    readonly content: HTMLElement;
+}
+
+let activeBilingualRenderBatch: DeferredBilingualPostCommit[] | null = null;
+
+/** 合并同帧或整页切换中多段双语译文的截断布局复核与屏外渲染隔离，避免逐段同步重排。 */
+export function withBilingualRenderCommitBatch<T>(callback: () => T): T {
+    if (activeBilingualRenderBatch) return callback();
+    const pending: DeferredBilingualPostCommit[] = [];
+    activeBilingualRenderBatch = pending;
+    try {
+        return callback();
+    } finally {
+        activeBilingualRenderBatch = null;
+        if (pending.length > 0) {
+            const connected = pending.filter((entry) => entry.node.isConnected && entry.content.isConnected);
+            if (connected.length > 0) {
+                const ensureTruncation = createTranslationTruncationLayoutBatch();
+                for (const entry of connected) ensureTruncation(entry.node);
+                const contained = enableBilingualRenderingContainmentBatch(connected.map((entry) => entry.content));
+                for (let index = 0; index < connected.length; index += 1) {
+                    if (contained[index]) refreshBilingualContainmentSnapshot(connected[index]!.node, connected[index]!.content);
+                }
+            }
+        }
+    }
+}
+
+/** 批量提交双语译文：先集中只读构建，再集中插入 DOM，最后统一执行截断布局复核与屏外渲染隔离。 */
+export function appendBilingualTranslationsBatch(
+    entries: readonly BilingualTranslationBatchEntry[],
+): HTMLElement[] {
+    const prepared = withSynchronousDomReadCache(
+        getActiveDomReadCache() ?? createSynchronousDomReadCache(),
+        () => entries.map((entry) => createBilingualTranslationContent(entry.node, entry.text, entry.renderOptions)),
+    );
+    for (let index = 0; index < entries.length; index += 1) {
+        const entry = entries[index]!;
+        insertPreparedBilingualTranslationContent(entry.node, prepared[index]!, entry.renderOptions);
+    }
+    for (let index = 0; index < entries.length; index += 1) {
+        alignManpageTranslation(entries[index]!.node, prepared[index]!);
+    }
+    const ensureTruncation = createTranslationTruncationLayoutBatch();
+    for (const entry of entries) ensureTruncation(entry.node);
+    enableBilingualRenderingContainmentBatch(prepared);
+    return prepared;
 }
 
 export function appendBilingualTranslation(
@@ -312,21 +466,16 @@ export function appendBilingualTranslation(
     text: string,
     renderOptions: BilingualTranslationRenderOptions = {},
 ): HTMLElement {
-    const content = createBilingualTranslationContent(node, text, renderOptions);
-    // clone/remount 可能复制轻 DOM wrapper 却丢失 WeakMap；只替换直属工件。
-    Array.from(node.children)
-        .filter((child) => child.matches(
-            '.fluent-read-bilingual-content[data-fr-translation-owned="true"]',
-        ))
-        .forEach((child) => child.remove());
-    // 译文在先只改变插入位置；节点所有权、恢复和重挂载仍按同一个 wrapper 处理。
-    if (renderOptions.translationBeforeOriginal ?? config.translationBeforeOriginal) {
-        node.insertBefore(content, node.firstChild);
-    } else {
-        node.appendChild(content);
+    const content = insertBilingualTranslationContent(node, text, renderOptions);
+    if (activeBilingualRenderBatch) {
+        activeBilingualRenderBatch.push({node, content});
+        return content;
     }
     // 先插入再测量：译文与解除 line-clamp 都可能使固定高度祖先发生新的纵向溢出。
     ensureTranslationTruncationLayout(node);
+    // 首次普通布局得到准确占位高度后才隔离自有译文；原文、公式和控件不参与。
+    // 同步完成属性写入，调用方随后保存的可信工件快照包含这些渲染属性。
+    enableBilingualRenderingContainment(content);
     return content;
 }
 
@@ -341,14 +490,30 @@ export function refreshBilingualTranslation(
     Array.from(content.attributes).forEach(({name}) => content.removeAttribute(name));
     Array.from(replacement.attributes).forEach(({name, value}) => content.setAttribute(name, value));
     content.replaceChildren(...Array.from(replacement.childNodes));
+    alignManpageTranslation(node, content);
     ensureTranslationTruncationLayout(node);
+    // 原元素可能仍持有浏览器的旧尺寸记忆。刷新后沿用普通布局，避免屏外新内容
+    // 被旧占位高度覆盖；下一次完整翻译会创建新元素并重新取得准确尺寸。
     return content;
 }
 
 
+const directTextLayoutDisplays = new Set(['flex', 'inline-flex', 'grid', 'inline-grid']);
+
+/** 纯文本在 flex/grid 中原本就是单一匿名布局项；让原译文继续共享该项，不重组多元素布局。 */
+function groupDirectLayoutText(candidate: TranslationCandidate): TranslationCandidate {
+    if (candidate.kind !== 'content' || candidate.nodes?.length || candidate.element.childNodes.length > 2048) return candidate;
+    const nodes = Array.from(candidate.element.childNodes);
+    if (!nodes.some(node => node.nodeType === 3 && node.nodeValue?.trim()) ||
+        nodes.some(node => node.nodeType !== 3 && node.nodeType !== 8) ||
+        !directTextLayoutDisplays.has(getElementDisplay(candidate.element))) return candidate;
+    return {...candidate, nodes, sourceLine: true};
+}
+
 /** 在宿主仍拥有连续有序的原文节点时物化候选；恢复由 state 解包自建容器。 */
-export function materializeCandidate(candidate: TranslationCandidate): {node: HTMLElement; synthetic: boolean} | null {
+export function materializeCandidate(candidate: TranslationCandidate, groupLayoutText = true): {node: HTMLElement; synthetic: boolean} | null {
     if (candidate.manualChunk) return {node: candidate.element, synthetic: true};
+    if (groupLayoutText) candidate = groupDirectLayoutText(candidate);
     if (!candidate.nodes?.length) return {node: candidate.element, synthetic: false};
     const first = candidate.nodes[0];
     if (!first) return null;

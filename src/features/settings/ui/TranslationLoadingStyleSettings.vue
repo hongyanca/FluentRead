@@ -1,54 +1,38 @@
 <!--
  * @file src/features/settings/ui/TranslationLoadingStyleSettings.vue
- * 文件职责：提供界面动画总开关与翻译加载样式选择，让用户在“界面风格”页面即时比较低干扰和趣味预设。
- * 主要内容：使用原生单选控件构建可访问的样式卡片，并为 15 种不同运动方案呈现轻量预览。
+ * 文件职责：用一个样式选择器控制界面动画，让用户在“界面风格”页面选择每日随机、每次随机、23 种具象预设或末尾“无”关闭动态效果。
+ * 主要内容：用单层标题和说明引出动态随机模式、23 种运行时预览及独立静态选项，原生单选控件支持关闭后直接选择任意样式恢复动画；通过 IntersectionObserver、KeepAlive 与页面可见性在离屏时原地暂停所有预览动画并停止随机轮播，避免滑动设置页时产生额外合成开销。
  * 模块边界：本组件只修改父级传入的 Config 字段，不持久化配置、不创建网页内加载指示器，也不决定运行时动画调度策略。
 -->
 <template>
   <SettingsGroup
-    :title="t('settings.interface.animationLoading.label')"
+    :title="t('settings.advanced.translationLoadingStyle')"
     :description="t('settings.interface.animationLoading.description')"
   >
-    <SettingsItem
-      :label="t('settings.advanced.animations')"
-      :description="t('settings.advanced.animationsDescription')"
-    >
-      <el-switch
-        v-model="props.config.animations"
-        class="settings-toggle"
-        :aria-label="t('settings.advanced.animationsAria')"
-      />
-    </SettingsItem>
-
-    <SettingsItem
-      :label="t('settings.advanced.translationLoadingStyle')"
-      :description="t('settings.advanced.translationLoadingStyleDescription')"
-      stacked
-      :disabled="!props.config.animations"
-    >
+    <div class="loading-style-settings">
       <div
+        ref="pickerElement"
         class="loading-style-picker"
-        :class="{ 'is-disabled': !props.config.animations }"
         role="radiogroup"
         :aria-label="t('settings.advanced.translationLoadingStyleAria')"
-        :aria-disabled="!props.config.animations"
       >
         <label
-          v-for="option in translationLoadingStyleOptions"
+          v-for="option in translationLoadingStyleChoices"
           :key="option.value"
           class="loading-style-option"
           :class="{
-            selected: props.config.translationLoadingStyle === option.value,
-            disabled: !props.config.animations,
+            selected: selectedStyle === option.value,
+            'is-none': option.value === 'none',
+            'is-random': isRandomTranslationLoadingStyle(option.value),
           }"
+          :data-loading-style-choice="option.value"
         >
           <input
-            v-model="props.config.translationLoadingStyle"
+            v-model="selectedStyle"
             class="loading-style-radio"
             type="radio"
             name="translation-loading-style"
             :value="option.value"
-            :disabled="!props.config.animations"
             :aria-label="t('settings.advanced.translationLoadingStyleOptionAria', {
               label: t(option.labelKey),
               description: t(option.descriptionKey),
@@ -61,38 +45,161 @@
           >
             <i class="loading-style-preview-line" />
             <TranslationLoadingPreview
+              v-if="option.value === 'daily-random'"
+              :loading-style="dailyPreviewStyle"
+              :animated="props.config.animations"
+              :paused="previewsPaused"
+              data-random-preview="daily-random"
+            />
+            <TranslationLoadingPreview
+              v-else-if="option.value === 'each-random'"
+              :loading-style="eachPreviewStyle"
+              :animated="props.config.animations"
+              :paused="previewsPaused"
+              data-random-preview="each-random"
+            />
+            <TranslationLoadingPreview
+              v-else-if="option.value !== 'none'"
               :loading-style="option.value"
               :animated="props.config.animations"
+              :paused="previewsPaused"
             />
           </span>
 
           <span class="loading-style-copy">
-            <strong>{{ t(option.labelKey) }}</strong>
+            <strong>
+              <span>{{ t(option.labelKey) }}</span>
+              <span v-if="option.value === 'daily-random'" class="loading-style-mode-badge">{{ t('settings.advanced.translationLoadingStyle.dailyRandom.todayBadge', { style: t(dailyPreviewOption.labelKey) }) }}</span>
+              <span v-else-if="option.value === 'each-random'" class="loading-style-mode-badge">{{ t('settings.advanced.translationLoadingStyle.eachRandom.badge') }}</span>
+              <span v-else-if="option.value === 'none'" class="loading-style-static-badge">{{ t('settings.advanced.translationLoadingStyle.none.badge') }}</span>
+            </strong>
             <small>{{ t(option.descriptionKey) }}</small>
           </span>
 
           <span class="loading-style-check" aria-hidden="true"><i /></span>
         </label>
       </div>
-    </SettingsItem>
+    </div>
   </SettingsGroup>
 </template>
 
 <script lang="ts" setup>
 import type { Config } from '@/src/core/config/model'
-import { translationLoadingStyleOptions } from '@/src/core/config/translationLoadingStyle'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
+import {
+  applyTranslationLoadingStyleChoice,
+  getTranslationLoadingStyleChoice,
+  isRandomTranslationLoadingStyle,
+  pickDailyTranslationLoadingStyle,
+  pickRandomTranslationLoadingStyle,
+  translationLoadingStyleChoices,
+  translationLoadingStyleOptions,
+  type ConcreteTranslationLoadingStyle,
+} from '@/src/core/config/translationLoadingStyle'
 import TranslationLoadingPreview from '@/src/ui/components/TranslationLoadingPreview.vue'
 import { useUiI18n } from '@/src/ui/i18n'
 import SettingsGroup from './components/SettingsGroup.vue'
-import SettingsItem from './components/SettingsItem.vue'
+
+const EACH_RANDOM_PREVIEW_INTERVAL_MS = 1800
 
 const props = defineProps<{
   config: Config
 }>()
 const { t } = useUiI18n()
+const pickerElement = shallowRef<HTMLElement | null>(null)
+const inViewport = ref(typeof IntersectionObserver !== 'function')
+const viewActive = ref(true)
+const pageHidden = ref(typeof document !== 'undefined' && document.visibilityState === 'hidden')
+const previewsPaused = computed(() => !inViewport.value || !viewActive.value || pageHidden.value)
+
+const dailyPreviewStyle = ref<ConcreteTranslationLoadingStyle>(pickDailyTranslationLoadingStyle())
+const dailyPreviewOption = computed(() => (
+  translationLoadingStyleOptions.find(option => option.value === dailyPreviewStyle.value)
+  ?? translationLoadingStyleOptions[0]
+))
+const eachPreviewStyle = ref<ConcreteTranslationLoadingStyle>(pickRandomTranslationLoadingStyle())
+
+let visibilityObserver: IntersectionObserver | null = null
+let eachPreviewTimer: ReturnType<typeof setInterval> | null = null
+
+function stopEachPreviewTimer(): void {
+  if (eachPreviewTimer !== null) {
+    clearInterval(eachPreviewTimer)
+    eachPreviewTimer = null
+  }
+}
+
+function prefersReducedMotion(): boolean {
+  try {
+    return typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches === true
+  } catch {
+    return false
+  }
+}
+
+function syncEachPreviewTimer(): void {
+  stopEachPreviewTimer()
+  if (!props.config.animations || previewsPaused.value || prefersReducedMotion()) return
+  eachPreviewTimer = setInterval(() => {
+    eachPreviewStyle.value = pickRandomTranslationLoadingStyle(Math.random, eachPreviewStyle.value)
+  }, EACH_RANDOM_PREVIEW_INTERVAL_MS)
+}
+
+function handleVisibilityChange(): void {
+  pageHidden.value = typeof document !== 'undefined' && document.visibilityState === 'hidden'
+}
+
+watch(() => [props.config.animations, previewsPaused.value] as const, syncEachPreviewTimer, { immediate: true })
+
+onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
+  if (typeof IntersectionObserver === 'function' && pickerElement.value) {
+    visibilityObserver = new IntersectionObserver(
+      (entries) => {
+        const latest = entries[entries.length - 1]
+        if (latest) inViewport.value = latest.isIntersecting
+      },
+      { rootMargin: '80px 0px', threshold: 0 },
+    )
+    visibilityObserver.observe(pickerElement.value)
+  }
+})
+
+onActivated(() => {
+  viewActive.value = true
+  dailyPreviewStyle.value = pickDailyTranslationLoadingStyle()
+})
+
+onDeactivated(() => {
+  viewActive.value = false
+  stopEachPreviewTimer()
+})
+
+onBeforeUnmount(() => {
+  viewActive.value = false
+  stopEachPreviewTimer()
+  visibilityObserver?.disconnect()
+  visibilityObserver = null
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }
+})
+
+const selectedStyle = computed({
+  get: () => getTranslationLoadingStyleChoice(props.config),
+  set: value => applyTranslationLoadingStyleChoice(props.config, value),
+})
 </script>
 
 <style scoped>
+.loading-style-settings {
+  padding: 16px 20px;
+}
+
 .loading-style-picker {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 156px), 1fr));
@@ -113,10 +220,11 @@ const { t } = useUiI18n()
   color: var(--ink);
   background: var(--surface);
   cursor: pointer;
+  contain: layout style paint;
   transition: border-color 150ms ease, background 150ms ease, box-shadow 150ms ease;
 }
 
-.loading-style-option:not(.disabled):hover {
+.loading-style-option:hover {
   border-color: rgba(239, 71, 118, .38);
   background: var(--surface-soft);
 }
@@ -127,8 +235,36 @@ const { t } = useUiI18n()
   box-shadow: 0 0 0 2px rgba(239, 71, 118, .08);
 }
 
-.loading-style-option.disabled {
-  cursor: not-allowed;
+.loading-style-option.is-random:not(.selected) {
+  border-color: color-mix(in srgb, var(--brand) 28%, var(--line));
+}
+
+.loading-style-option.is-none:not(.selected) {
+  border-style: dashed;
+  border-color: var(--muted);
+}
+
+.loading-style-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--brand-strong);
+  background: var(--brand-soft);
+  font-size: var(--fr-text-xs, 11px);
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.loading-style-static-badge {
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--muted);
+  background: var(--surface-soft);
+  font-size: 9px;
+  font-weight: 400;
 }
 
 .loading-style-radio {
@@ -160,6 +296,7 @@ const { t } = useUiI18n()
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--surface-soft);
+  contain: layout style paint;
 }
 
 .loading-style-preview-line {
@@ -181,6 +318,10 @@ const { t } = useUiI18n()
 }
 
 .loading-style-copy strong {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
   font-size: 11.5px;
   line-height: 1.35;
 }
@@ -222,8 +363,10 @@ const { t } = useUiI18n()
   opacity: 1;
 }
 
-.loading-style-picker.is-disabled .loading-style-preview-line {
-  opacity: .22;
+@media (max-width: 700px) {
+  .loading-style-settings {
+    padding: 11px 12px;
+  }
 }
 
 @media (max-width: 480px) {

@@ -1,7 +1,7 @@
 /**
  * @file src/features/video-subtitle/content/youtubeTimedTextBridgeCore.ts
  * 文件职责：实现可注入、可测试的 YouTube timedtext 网络桥核心，安全包裹页面 fetch 与 XMLHttpRequest 并发布成功字幕响应，同时支持完整恢复。
- * 主要内容：定义环境端口、状态键和生命周期事件，识别目标 URL、构造 payload，保存原始方法，处理 XHR 复用/同步失败/迟到响应，并为显式开启的站点提供有界二进制文本适配与资源回放。
+ * 主要内容：定义环境端口、状态键和生命周期事件，识别目标 URL、构造 payload，保存原始方法，处理 XHR 复用/同步失败/迟到响应，克隆正文统一限制为 8MB 和 15 秒读取预算，并为显式开启的站点提供有界二进制文本适配与资源回放；卸载后不再克隆迟到响应。
  * 模块边界：核心不直接引用全局 window、不解析字幕内容也不操作扩展 UI；页面适配器注入真实环境，video runtime 消费消息，所有猴补只属于 MAIN-world bridge 所有权。
  */
 export const YOUTUBE_TIMED_TEXT_MESSAGE = 'fluent-read-youtube-timedtext';
@@ -59,6 +59,8 @@ export interface YoutubeTimedTextBridgeEnvironment {
     readonly resourcePolicy?: {
         matches(url: string, href: string): boolean;
         payload(url: string, text: unknown, href: string): TimedTextPayload | null;
+        /** 判定两个页面地址是否仍属于同一视频/文档上下文，避免播放期参数漂移丢弃响应。 */
+        isSamePage?: (left: string, right: string) => boolean;
         /** 仅站点适配器可选择在消费方晚于网络响应时回放最近资源。 */
         replayLatest?: boolean;
         /** X 的 HLS loader 常用 arraybuffer/blob，按站点显式允许后才转成有界文本。 */
@@ -87,6 +89,8 @@ interface YoutubeBridgeLifecycleState {
     readonly dispose: () => void;
 }
 
+const MAX_CLONED_RESPONSE_BYTES = 8_000_000;
+const CLONED_RESPONSE_TIMEOUT_MS = 15_000;
 const MAX_REPLAY_RESOURCE_COUNT = 16;
 const MAX_REPLAY_RESPONSE_CHARS = 2_000_000;
 
@@ -98,10 +102,39 @@ export function getYoutubeRequestUrl(input: unknown): string {
     return typeof record.url === 'string' ? record.url : '';
 }
 
+function getYoutubePageVideoId(url: URL): string {
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+    const host = url.hostname.toLowerCase();
+    const isNoCookie = host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com');
+    const isYoutube = host === 'youtube.com' || host.endsWith('.youtube.com');
+    if (isNoCookie) return url.pathname.match(/^\/embed\/([\w-]{11})\/?$/u)?.[1] || '';
+    if (!isYoutube) return '';
+    if (url.pathname === '/watch') return url.searchParams.get('v') || '';
+    if (url.pathname.startsWith('/shorts/')) return url.pathname.match(/^\/shorts\/([^/]+)\/?$/u)?.[1] || '';
+    if (url.pathname.startsWith('/embed/')) return url.pathname.match(/^\/embed\/([\w-]{11})\/?$/u)?.[1] || '';
+    if (url.pathname.startsWith('/live/')) return url.pathname.match(/^\/live\/([\w-]{11})\/?$/u)?.[1] || '';
+    return '';
+}
+
+function defaultIsSamePage(left: string, right: string): boolean {
+    if (left === right) return true;
+    try {
+        const leftUrl = new URL(left);
+        const rightUrl = new URL(right);
+        if (leftUrl.origin !== rightUrl.origin) return false;
+        const leftId = getYoutubePageVideoId(leftUrl);
+        return Boolean(leftId && leftId === getYoutubePageVideoId(rightUrl));
+    } catch {
+        return false;
+    }
+}
+
 export function isYoutubeTimedTextUrl(value: string, baseHref: string): boolean {
     try {
         const url = new URL(value, baseHref);
-        return (url.hostname === 'youtube.com' || url.hostname.endsWith('.youtube.com'))
+        const host = url.hostname.toLowerCase();
+        return (host === 'youtube.com' || host.endsWith('.youtube.com')
+            || host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com'))
             && url.pathname.includes('/api/timedtext');
     } catch {
         return false;
@@ -162,13 +195,13 @@ export function installYoutubeTimedTextBridgeCore(
     let active = true;
     const matches = environment.resourcePolicy?.matches ?? isYoutubeTimedTextUrl;
     const payloadFor = environment.resourcePolicy?.payload ?? createYoutubeTimedTextPayload;
+    const isSamePage = environment.resourcePolicy?.isSamePage ?? defaultIsSamePage;
     const replayCache = new Map<string, {payload: TimedTextPayload; pageHref: string}>();
     let replayResponseChars = 0;
     const replayEnabled = environment.resourcePolicy?.replayLatest === true;
     const responseScope = new AbortController();
     const readResponseText = async (response: ReturnType<YoutubeFetchResponsePort['clone']>): Promise<string | null> => {
-        const limit = environment.resourcePolicy?.maxResponseBytes;
-        if (limit === undefined) return response.text();
+        const limit = environment.resourcePolicy?.maxResponseBytes ?? MAX_CLONED_RESPONSE_BYTES;
         if (Number(response.headers?.get('content-length')) > limit) {
             void response.body?.cancel().catch(() => undefined);
             return null;
@@ -179,23 +212,30 @@ export function installYoutubeTimedTextBridgeCore(
             return text.length <= limit && new TextEncoder().encode(text).length <= limit ? text : null;
         }
         const reader = response.body.getReader();
-        const cancel = () => { void reader.cancel().catch(() => undefined); };
+        let cancelled = false;
+        const cancel = () => {
+            if (cancelled) return;
+            cancelled = true;
+            void reader.cancel().catch(() => undefined);
+        };
         responseScope.signal.addEventListener('abort', cancel, {once: true});
+        const timer = setTimeout(cancel, CLONED_RESPONSE_TIMEOUT_MS);
         const decoder = new TextDecoder();
         const parts: string[] = [];
         let bytes = 0;
         try {
-            while (!responseScope.signal.aborted) {
+            while (!responseScope.signal.aborted && !cancelled) {
                 const part = await reader.read();
                 if (part.done) break;
                 bytes += part.value.byteLength;
                 if (bytes > limit) return null;
                 parts.push(decoder.decode(part.value, {stream: true}));
             }
-            if (responseScope.signal.aborted) return null;
+            if (responseScope.signal.aborted || cancelled) return null;
             parts.push(decoder.decode());
             return parts.join('');
         } finally {
+            clearTimeout(timer);
             responseScope.signal.removeEventListener('abort', cancel);
             cancel();
             reader.releaseLock();
@@ -229,7 +269,7 @@ export function installYoutubeTimedTextBridgeCore(
         if (!replayEnabled) return;
         const currentHref = environment.getHref();
         for (const {payload, pageHref} of replayCache.values()) {
-            if (pageHref !== currentHref) continue;
+            if (!isSamePage(pageHref, currentHref)) continue;
             try {
                 environment.postMessage(payload, environment.getOrigin());
             } catch {
@@ -239,7 +279,7 @@ export function installYoutubeTimedTextBridgeCore(
     };
     const publish = (url: string, responseText: unknown, href = environment.getHref()) => {
         if (!active) return;
-        if (href !== environment.getHref()) return;
+        if (!isSamePage(href, environment.getHref())) return;
         const payload = payloadFor(url, responseText, href);
         if (!payload) return;
         rememberReplayPayload(payload, href);
@@ -254,7 +294,7 @@ export function installYoutubeTimedTextBridgeCore(
         const requestUrl = getYoutubeRequestUrl(input);
         const requestHref = environment.getHref();
         const response = await Reflect.apply(originalFetch, this, [input, init]);
-        if (matches(requestUrl, requestHref)) {
+        if (active && isSamePage(requestHref, environment.getHref()) && matches(requestUrl, requestHref)) {
             try {
                 void readResponseText(response.clone())
                     .then((responseText) => publish(requestUrl, responseText, requestHref))

@@ -1,137 +1,93 @@
 <!--
  * @file src/ui/components/UiLanguageOnboarding.vue
- * 文件职责：承载 FluentRead Popup 首次打开时的欢迎与界面语言选择引导。
- * 主要内容：直接使用轻量中英文资源展示稳定尺寸的欢迎画面和完整语言名称；冻结每次提交的语言，限定旧事件、焦点和成功计时器的活跃归属，确认保存后通知上层准备主菜单，成功动效结束后交回控制权；保留首启铺满弹窗的方形问候画板与三步同高布局。
- * 模块边界：组件只负责首次引导的呈现与确认，不读取配置、不决定浏览器 locale 映射；配置保存由 src/ui/i18n.ts 负责，语言规则由 src/core/i18n 提供。
+ * 文件职责：在 Popup 首次打开时，按可见高度紧凑呈现界面语言选择确认，并在启用场景引导时提供清晰两步进度、焦点交接、返回切换与默认即选的图标化阅读模式选择。
+ * 主要内容：第一步展示八语原生名称、轻盈中英文标题与 1/2 步骤标识；单一 Tab 单选组支持方向键和 Home/End，并只在所属列表或极矮 Popup 内显露焦点；冻结持久化提交并隔离旧事件、排队焦点与退出后的回复，失败就地重试；第二步展示 2/2 步骤标识、返回语言按钮、分层视觉布局——顶部为默认选中的通栏「默认模式 · 推荐」主卡（自带大白话说明），下方以轻分隔线引出 5 个克制单色场景胶囊（悬停或点选时在原位静默显示单行说明，无彩虹杂色与重复卡片），主按钮始终可直接点击进入，仅在保存异常时附带跳过入口。
+ * 模块边界：组件不读取持久化存储、不决定浏览器 locale 映射、不加载完整词库；语言保存由共享 i18n 负责，场景补丁写入与主菜单交接由 Popup 根组件负责。
 -->
 <template>
-  <section
-    ref="onboardingRoot"
-    class="language-onboarding"
-    data-testid="ui-language-onboarding"
-    data-i18n-ignore
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="language-onboarding-title"
-  >
-    <div class="language-onboarding-backdrop" aria-hidden="true" />
-    <div class="language-onboarding-card">
-      <Transition name="onboarding-content" mode="out-in" :onAfterEnter="onboardingActions.focus">
-        <div v-if="celebrating" key="success" class="onboarding-success">
-          <div class="onboarding-success-mark" aria-hidden="true"><span>✓</span></div>
-          <h1 id="language-onboarding-title">
-            {{ messageZh('language.onboardingSuccessEyebrow') }}
-            <small class="onboarding-title-secondary">{{ messageEn('language.onboardingSuccessEyebrow') }}</small>
-          </h1>
-        </div>
-
-        <div v-else-if="step === 'welcome'" key="welcome" class="onboarding-welcome" data-testid="onboarding-welcome">
-          <div class="onboarding-brand">
-            <img src="/icon/128.png" alt="" />
-            <strong>FluentRead</strong>
-          </div>
-
-          <div class="welcome-art" aria-hidden="true">
-            <span
-              v-for="greeting in WELCOME_GREETING_WORDS"
-              :key="greeting"
-              class="welcome-word"
-            >{{ greeting }}</span>
-          </div>
-
-          <div class="onboarding-copy welcome-copy">
-            <h1 id="language-onboarding-title">
-              {{ messageZh('language.onboardingWelcomeEyebrow') }}
-              <small class="onboarding-title-secondary">{{ messageEn('language.onboardingWelcomeEyebrow') }}</small>
-            </h1>
-          </div>
-
-          <button
-            ref="welcomeNextButton"
-            class="onboarding-confirm onboarding-next"
-            data-testid="onboarding-language-next"
-            type="button"
-            :disabled="!interactionContext.active.value"
-            :onClick="onboardingActions.next"
-          >
-            <span class="onboarding-button-copy">
-              <strong>{{ messageZh('language.onboardingWelcomeNext') }}</strong>
-              <small>{{ messageEn('language.onboardingWelcomeNext') }}</small>
+  <section ref="onboardingRoot" class="language-onboarding" data-testid="ui-language-onboarding" data-i18n-ignore
+    role="dialog" aria-modal="true" :aria-labelledby="step === 'language' ? 'language-onboarding-title' : 'scenario-onboarding-title'" :aria-busy="confirming || committed">
+    <div v-if="step === 'language'" class="language-onboarding-card onboarding-form" data-testid="onboarding-language-step">
+      <div class="onboarding-topbar">
+        <div class="onboarding-brand"><img src="/icon/128.png" alt="" /><strong>{{ onboardingProductNames[selectedLanguage] }}</strong></div>
+        <span v-if="enableScenarioStep" class="onboarding-step-badge" data-testid="onboarding-step-indicator">1/2</span>
+      </div>
+      <h1 id="language-onboarding-title">{{ messageZh('language.onboardingTitle') }}<small>{{ messageEn('language.onboardingTitle') }}</small></h1>
+      <div class="onboarding-language-options" role="radiogroup" :aria-label="bilingualMessage('language.onboardingLabel')">
+        <button v-for="option in languageOptions" :key="option.value" ref="languageOptionButtons"
+          class="onboarding-language-option" :class="{ selected: selectedLanguage === option.value }" type="button" role="radio"
+          :aria-checked="selectedLanguage === option.value" :tabindex="interactionContext.active.value && selectedLanguage === option.value ? 0 : -1"
+          :data-language="option.value" :lang="option.value" :disabled="!interactionContext.active.value" :onClick="option.choose" :onKeydown="option.keydown">
+          <span>{{ nativeLanguageNames[option.value] }}</span><span class="onboarding-language-check" aria-hidden="true">✓</span>
+        </button>
+      </div>
+      <button class="onboarding-confirm" type="button" :disabled="!interactionContext.active.value" :onClick="onboardingActions.confirm">
+        <strong>{{ confirming || committed ? messageZh('common.loading') : messageZh('language.onboardingConfirm') }}</strong>
+        <small>{{ confirming || committed ? messageEn('common.loading') : messageEn('language.onboardingConfirm') }}</small>
+      </button>
+      <p v-if="errorMessage" class="onboarding-error" role="alert" :lang="selectedLanguage">{{ errorMessage }}</p>
+    </div>
+    <div v-else class="language-onboarding-card onboarding-scenario-form" data-testid="onboarding-scenario-step" :lang="selectedLanguage">
+      <div class="onboarding-topbar">
+        <button class="onboarding-scenario-back" type="button" data-testid="onboarding-scenario-back"
+          :disabled="!scenarioInteractionActive" :onClick="goBackToLanguage">
+          <UiIcon name="arrow-left" :size="14" />
+          <span>{{ t('scenarioPresets.onboarding.back') }}</span>
+        </button>
+        <span class="onboarding-step-badge" data-testid="onboarding-step-indicator">2/2</span>
+      </div>
+      <h1 id="scenario-onboarding-title" class="onboarding-scenario-heading">{{ t('scenarioPresets.onboarding.title') }}</h1>
+      <div class="onboarding-scenario-body" role="group" :aria-label="t('scenarioPresets.onboarding.title')">
+        <button ref="defaultScenarioButton" type="button"
+          class="onboarding-default-card" :class="{ selected: isDefaultScenario }"
+          :aria-pressed="isDefaultScenario" data-scenario="default"
+          :disabled="!scenarioInteractionActive" :onClick="() => toggleScenario('default')">
+          <span class="onboarding-default-icon" aria-hidden="true"><UiIcon name="globe" :size="17" /></span>
+          <span class="onboarding-default-copy">
+            <span class="onboarding-default-head">
+              <strong>{{ t('scenarioPresets.onboarding.defaultTitle') }}</strong>
+              <span class="onboarding-default-badge">{{ t('scenarioPresets.onboarding.recommendedBadge') }}</span>
             </span>
-            <svg class="onboarding-next-arrow" aria-hidden="true" viewBox="0 0 16 12" focusable="false">
-              <path d="M1 6h13M9 1l5 5-5 5" />
-            </svg>
+            <small>{{ t('scenarioPresets.onboarding.defaultHint') }}</small>
+          </span>
+          <span class="onboarding-default-check" aria-hidden="true"><UiIcon name="check" :size="12" /></span>
+        </button>
+
+        <div class="onboarding-scenario-divider" aria-hidden="true">
+          <span>{{ t('scenarioPresets.onboarding.scenariosDivider') }}</span>
+        </div>
+
+        <div class="onboarding-scenario-options">
+          <button v-for="option in specializedScenarioOptions" :key="option.id" type="button"
+            class="onboarding-scenario-option" :class="{ selected: option.selected }"
+            :aria-pressed="option.selected" :data-scenario="option.id"
+            :disabled="!scenarioInteractionActive" :onClick="() => toggleScenario(option.id)"
+            :onMouseenter="() => previewScenario(option.id)" :onMouseleave="clearScenarioPreview"
+            :onFocus="() => previewScenario(option.id)" :onBlur="clearScenarioPreview">
+            <span class="onboarding-scenario-icon" aria-hidden="true"><UiIcon :name="option.icon" :size="13" /></span>
+            <span class="onboarding-scenario-name">{{ option.title }}</span>
+            <span v-if="option.selected" class="onboarding-scenario-check" aria-hidden="true"><UiIcon name="check" :size="12" /></span>
           </button>
         </div>
 
-        <div v-else key="setup" class="onboarding-form" data-testid="onboarding-language-step">
-          <button class="onboarding-back" type="button" :disabled="!interactionContext.active.value" :onClick="onboardingActions.back">
-            <svg class="onboarding-back-arrow" aria-hidden="true" viewBox="0 0 16 12" focusable="false">
-              <path d="M15 6H1M7 1L1 6l6 5" />
-            </svg>
-            <span>{{ bilingualMessage('language.onboardingBack') }}</span>
-          </button>
-
-          <div class="onboarding-copy">
-            <h1 id="language-onboarding-title">
-              {{ messageZh('language.onboardingTitle') }}
-              <small class="onboarding-title-secondary">{{ messageEn('language.onboardingTitle') }}</small>
-            </h1>
-          </div>
-
-          <div class="onboarding-language-field">
-            <div
-              class="onboarding-language-options"
-              role="radiogroup"
-              :aria-label="bilingualMessage('language.onboardingLabel')"
-            >
-              <button
-                v-for="option in languageOptions"
-                :key="option.value"
-                ref="languageOptionButtons"
-                class="onboarding-language-option"
-                :class="{ selected: selectedLanguage === option.value }"
-                type="button"
-                role="radio"
-                :aria-checked="selectedLanguage === option.value"
-                :data-language="option.value"
-                :disabled="!interactionContext.active.value"
-                :onClick="option.choose"
-              >
-                <span class="onboarding-language-name">
-                  <span
-                    v-for="(label, index) in getUiLanguageBilingualLabel(option.value).split(' / ')"
-                    :key="index"
-                    :lang="index === 0 ? 'zh-CN' : 'en'"
-                    :class="{ 'onboarding-language-secondary': index > 0 }"
-                  >{{ label }}</span>
-                </span>
-                <span class="onboarding-language-check" aria-hidden="true">✓</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="onboarding-confirm-guide" aria-hidden="true">
-            <svg class="onboarding-guide-arrow" viewBox="0 0 16 22" focusable="false">
-              <path d="M8 1v15M3 12l5 5 5-5" />
-            </svg>
-          </div>
-
-          <button
-            class="onboarding-confirm"
-            type="button"
-            :disabled="!interactionContext.active.value"
-            :onClick="onboardingActions.confirm"
-          >
-            <span class="onboarding-button-copy">
-              <strong>{{ confirming ? messageZh('common.loading') : messageZh('language.onboardingConfirm') }}</strong>
-              <small>{{ confirming ? messageEn('common.loading') : messageEn('language.onboardingConfirm') }}</small>
-            </span>
-          </button>
-
-          <p v-if="errorMessage" class="onboarding-error" role="alert">{{ errorMessage }}</p>
-        </div>
-      </Transition>
+        <p class="onboarding-scenario-detail" :class="{ visible: Boolean(activeScenarioDetail) }" data-testid="onboarding-scenario-summary" aria-live="polite">
+          <template v-if="activeScenarioDetail">
+            <span class="onboarding-scenario-detail-dot" aria-hidden="true" />
+            <span>{{ activeScenarioDetail }}</span>
+          </template>
+        </p>
+      </div>
+      <div class="onboarding-scenario-actions">
+        <button class="onboarding-confirm" type="button" data-testid="onboarding-scenario-apply"
+          :disabled="!scenarioInteractionActive" :onClick="() => finishScenario(true)">
+          <strong>{{ scenarioApplyLabel }}</strong>
+        </button>
+        <button v-if="errorMessage" class="onboarding-skip" type="button" data-testid="onboarding-scenario-skip"
+          :disabled="!scenarioInteractionActive" :onClick="() => finishScenario(false)">
+          {{ t('scenarioPresets.onboarding.skipAndStart') }}
+        </button>
+      </div>
+      <p v-if="errorMessage" class="onboarding-error" role="alert" data-testid="onboarding-scenario-error" :lang="selectedLanguage">{{ errorMessage }}</p>
     </div>
   </section>
 </template>
@@ -139,50 +95,100 @@
 <script setup lang="ts">
 import {computed, nextTick, onBeforeUnmount, ref, watch} from 'vue';
 import {
-  getUiLanguageBilingualLabel,
   UI_LANGUAGE_OPTIONS,
   type UiLanguage,
 } from '@/src/core/i18n';
+import type {Config} from '@/src/core/config/model';
+import {
+  buildScenarioPresetPatch,
+  SCENARIO_PRESETS,
+  type ScenarioPresetCurrentConfig,
+  type ScenarioPresetId,
+} from '@/src/core/config/scenarioPresets';
 import {useUiI18n} from '@/src/ui/i18n';
-import {onboardingChineseMessages, onboardingEnglishMessages, type OnboardingMessageKey} from '@/src/core/i18n/messages/onboarding';
+import UiIcon from '@/src/ui/components/UiIcon.vue';
+import {onboardingChineseMessages, onboardingEnglishMessages, onboardingProductNames, type OnboardingMessageKey} from '@/src/core/i18n/messages/onboarding';
 import {useSettingsActionContext} from '@/src/features/settings/model/useSettingsActionContext';
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   initialLanguage: UiLanguage;
-}>();
+  initialStep?: 'language' | 'scenario';
+  enableScenarioStep?: boolean;
+  currentConfig?: ScenarioPresetCurrentConfig;
+  applyScenarioPatch?: (patch: Partial<Config>) => Promise<void> | void;
+}>(), {initialStep: 'language', enableScenarioStep: false});
 
 const emit = defineEmits<{
   saved: [language: UiLanguage];
   confirmed: [language: UiLanguage];
 }>();
 
-const {language, setLanguage} = useUiI18n();
-const WELCOME_GREETING_WORDS = [
-  '你好',
-  'Hello',
-  'こんにちは',
-  '안녕하세요',
-  'Bonjour',
-  'Привет',
-  'Hola',
-  'Hallo',
-  'Olá',
-  'Ciao',
-] as const;
-type OnboardingStep = 'welcome' | 'language';
+const {language, setLanguage, t} = useUiI18n();
+const nativeLanguageNames: Readonly<Record<UiLanguage, string>> = {
+  'zh-CN': '简体中文', 'zh-TW': '繁體中文', 'en-US': 'English', 'ja-JP': '日本語',
+  'ko-KR': '한국어', 'fr-FR': 'Français', 'ru-RU': 'Русский', 'es-ES': 'Español',
+};
+// 首启保存失败不能指向尚不可用的设置页；静态反馈不等待完整语言资源，也不展示存储异常正文。
+const saveFailureMessages: Readonly<Record<UiLanguage, string>> = {
+  'zh-CN': '无法确认语言已保存，请再次确认重试。',
+  'zh-TW': '無法確認語言已儲存，請再次確認重試。',
+  'en-US': 'Could not confirm the language was saved. Confirm again to retry.',
+  'ja-JP': '言語が保存されたことを確認できませんでした。もう一度確認して再試行してください。',
+  'ko-KR': '언어가 저장되었는지 확인할 수 없습니다. 다시 확인하여 재시도하세요.',
+  'fr-FR': 'Impossible de confirmer l’enregistrement de la langue. Confirmez à nouveau pour réessayer.',
+  'ru-RU': 'Не удалось подтвердить сохранение языка. Подтвердите ещё раз, чтобы повторить попытку.',
+  'es-ES': 'No se pudo confirmar que se guardara el idioma. Confirma de nuevo para reintentarlo.',
+};
+type OnboardingScenarioOptionId = 'default' | ScenarioPresetId;
+
+interface SpecializedScenarioOption {
+  readonly id: ScenarioPresetId;
+  readonly icon: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly selected: boolean;
+}
+
 const selectedLanguage = ref<UiLanguage>(props.initialLanguage);
-const step = ref<OnboardingStep>('welcome');
+const step = ref<'language' | 'scenario'>(props.enableScenarioStep && props.initialStep === 'scenario' ? 'scenario' : 'language');
+const selectedScenarios = ref<ScenarioPresetId[]>([]);
+const previewedScenario = ref<ScenarioPresetId | null>(null);
 const onboardingRoot = ref<HTMLElement | null>(null);
-const welcomeNextButton = ref<HTMLButtonElement | null>(null);
 const languageOptionButtons = ref<HTMLButtonElement[]>([]);
+const defaultScenarioButton = ref<HTMLButtonElement | null>(null);
 const confirming = ref(false);
-const celebrating = ref(false);
+const committed = ref(false);
 const errorMessage = ref('');
 const pageExited = ref(false);
 const context = useSettingsActionContext(() => !pageExited.value, () => [props.initialLanguage]);
-const interactionContext = useSettingsActionContext(() => context.active.value && !confirming.value && !celebrating.value,
-  () => [context.revision.value, step.value, selectedLanguage.value]);
-let transitionTimer: ReturnType<typeof setTimeout> | undefined;
+const interactionContext = useSettingsActionContext(() => context.active.value && !confirming.value && !committed.value && step.value === 'language',
+  () => [context.revision.value, selectedLanguage.value]);
+const scenarioInteractionActive = computed(() => context.active.value && !confirming.value && !committed.value && step.value === 'scenario');
+const isDefaultScenario = computed(() => selectedScenarios.value.length === 0);
+const specializedScenarioOptions = computed<readonly SpecializedScenarioOption[]>(() =>
+  SCENARIO_PRESETS.map(preset => ({
+    id: preset.id,
+    icon: preset.icon,
+    title: t(preset.titleKey),
+    summary: t(preset.shortHintKey),
+    selected: selectedScenarios.value.includes(preset.id),
+  })),
+);
+const activeScenarioDetail = computed(() => {
+  const options = specializedScenarioOptions.value;
+  const singleId = previewedScenario.value ?? (selectedScenarios.value.length === 1 ? selectedScenarios.value[0] : null);
+  if (singleId) return options.find(item => item.id === singleId)!.summary;
+  if (selectedScenarios.value.length === 0) return '';
+  const chosen = options.filter(item => selectedScenarios.value.includes(item.id));
+  const sep = ['zh-CN', 'zh-TW', 'ja-JP'].includes(selectedLanguage.value) ? '、' : ', ';
+  return t('scenarioPresets.onboarding.multiSummary', {names: chosen.map(item => item.title).join(sep)});
+});
+const scenarioApplyLabel = computed(() => {
+  if (confirming.value || committed.value) return t('common.loading');
+  if (selectedScenarios.value.length === 0) return t('scenarioPresets.onboarding.startNow');
+  const base = t('scenarioPresets.onboarding.applyAndStart');
+  return selectedScenarios.value.length > 1 ? `${base} (${selectedScenarios.value.length})` : base;
+});
 let pendingInitialLanguage: UiLanguage | undefined;
 let focusSequence = 0;
 
@@ -195,26 +201,36 @@ watch(() => [selectedLanguage.value, context.active.value] as const, ([value, ac
   if (active) document.documentElement.lang = value;
 }, {immediate: true});
 watch(context.revision, () => {
-  clearTransitionTimer();
-  celebrating.value = false;
   errorMessage.value = '';
+  step.value = props.enableScenarioStep && props.initialStep === 'scenario' ? 'scenario' : 'language';
+  selectedScenarios.value = [];
+  previewedScenario.value = null;
   focusSequence += 1;
 }, {flush: 'sync'});
 const languageOptions = computed(() => {
   const current = interactionContext.capture();
-  return UI_LANGUAGE_OPTIONS.map(option => ({...option, choose: () => {
-    if (!current() || step.value !== 'language') return;
-    selectedLanguage.value = option.value;
+  const choose = (value: UiLanguage) => {
+    if (!current()) return;
+    selectedLanguage.value = value;
     errorMessage.value = '';
-  }}));
+  };
+  return UI_LANGUAGE_OPTIONS.map((option, index) => ({...option,
+    choose: () => choose(option.value),
+    keydown: (event: KeyboardEvent) => {
+      if (!current()
+        || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? UI_LANGUAGE_OPTIONS.length - 1
+        : (index + (event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1) + UI_LANGUAGE_OPTIONS.length) % UI_LANGUAGE_OPTIONS.length;
+      choose(UI_LANGUAGE_OPTIONS[nextIndex].value);
+      focusSelectedLanguage();
+    },
+  }));
 });
 const onboardingActions = computed(() => {
   const current = interactionContext.capture();
   return {
-    next: () => {if (current()) goToLanguage();},
-    back: () => {if (current()) goToWelcome();},
     confirm: () => {if (current()) return confirm();},
-    focus: () => {if (current()) focusCurrentStep();},
   };
 });
 
@@ -230,33 +246,104 @@ function bilingualMessage(key: OnboardingMessageKey): string {
   return [messageZh(key), messageEn(key)].join(' / ');
 }
 
-function focusCurrentStep(): void {
-  if (!interactionContext.active.value) return;
-  const current = interactionContext.capture(), before = document.activeElement, sequence = ++focusSequence;
+function queueOnboardingFocus(
+  isActive: () => boolean,
+  capture: () => () => boolean,
+  getTarget: () => HTMLButtonElement | null | undefined,
+  revealInScrollOwner: boolean,
+): void {
+  if (!isActive()) return;
+  const current = capture(), before = document.activeElement, sequence = ++focusSequence;
   if (before !== document.body && !onboardingRoot.value?.contains(before)) return;
   void nextTick(() => {
-    if (!current() || sequence !== focusSequence
+    if (!current() || !isActive() || sequence !== focusSequence
       || (document.activeElement !== before && document.activeElement !== document.body)) return;
-    const target = step.value === 'welcome' ? welcomeNextButton.value
-      : languageOptionButtons.value.find(button => button.dataset.language === selectedLanguage.value);
-    if (target?.isConnected && target !== document.activeElement) target.focus({preventScroll: true});
+    const target = getTarget();
+    if (!target?.isConnected) return;
+    if (target !== document.activeElement) target.focus({preventScroll: true});
+    if (!revealInScrollOwner) return;
+    // 优先滚动语言列表；极矮布局改由所属 Popup 滚动，始终不滚动宿主页面。
+    const options = target.parentElement;
+    const shell = onboardingRoot.value?.closest<HTMLElement>('.popup-shell');
+    const scrollOwner = options?.clientHeight && options.scrollHeight > options.clientHeight ? options : shell;
+    if (!scrollOwner?.clientHeight || scrollOwner.scrollHeight <= scrollOwner.clientHeight) return;
+    const visibleTop = scrollOwner.getBoundingClientRect().top + scrollOwner.clientTop;
+    const visibleBottom = visibleTop + scrollOwner.clientHeight;
+    const frame = target.getBoundingClientRect();
+    const delta = frame.top < visibleTop ? frame.top - visibleTop : Math.max(0, frame.bottom - visibleBottom);
+    scrollOwner.scrollTop += delta;
   });
 }
 
-function goToLanguage(): void {
-  if (!interactionContext.active.value || step.value !== 'welcome') return;
+function focusSelectedLanguage(): void {
+  queueOnboardingFocus(
+    () => interactionContext.active.value,
+    () => interactionContext.capture(),
+    () => languageOptionButtons.value.find(button => button.dataset.language === selectedLanguage.value),
+    true,
+  );
+}
+
+function focusFirstScenario(): void {
+  queueOnboardingFocus(
+    () => scenarioInteractionActive.value,
+    () => context.capture(),
+    () => defaultScenarioButton.value,
+    false,
+  );
+}
+
+function goBackToLanguage(): void {
+  if (!scenarioInteractionActive.value) return;
+  errorMessage.value = '';
+  previewedScenario.value = null;
   step.value = 'language';
-  focusCurrentStep();
 }
 
-function goToWelcome(): void {
-  if (!interactionContext.active.value || step.value !== 'language') return;
-  step.value = 'welcome';
-  focusCurrentStep();
+function previewScenario(id: ScenarioPresetId): void {
+  if (!scenarioInteractionActive.value) return;
+  previewedScenario.value = id;
 }
 
+function clearScenarioPreview(): void {
+  previewedScenario.value = null;
+}
+
+function toggleScenario(id: OnboardingScenarioOptionId): void {
+  if (!scenarioInteractionActive.value) return;
+  errorMessage.value = '';
+  previewedScenario.value = null;
+  if (id === 'default') {
+    selectedScenarios.value = [];
+    return;
+  }
+  selectedScenarios.value = selectedScenarios.value.includes(id)
+    ? selectedScenarios.value.filter(item => item !== id)
+    : [...selectedScenarios.value, id];
+}
+
+async function finishScenario(apply: boolean): Promise<void> {
+  if (!scenarioInteractionActive.value) return;
+  const current = context.capture(), chosenLanguage = selectedLanguage.value;
+  confirming.value = true;
+  errorMessage.value = '';
+  try {
+    if (apply && selectedScenarios.value.length > 0 && props.currentConfig && props.applyScenarioPatch) {
+      const {patch, changedKeys} = buildScenarioPresetPatch(selectedScenarios.value, props.currentConfig);
+      if (changedKeys.length > 0) await props.applyScenarioPatch(patch);
+    }
+    if (!current()) return;
+    committed.value = true;
+    emit('confirmed', chosenLanguage);
+  } catch {
+    if (current()) errorMessage.value = t('scenarioPresets.onboarding.saveFailed');
+  } finally {
+    confirming.value = false;
+  }
+}
+
+// 唯一入口 onboardingActions.confirm 已同步验证当前交互归属，中间没有异步或外部调用。
 async function confirm(): Promise<void> {
-  if (!interactionContext.active.value || step.value !== 'language') return;
   const current = context.capture(), submittedLanguage = selectedLanguage.value;
   confirming.value = true;
   errorMessage.value = '';
@@ -264,17 +351,18 @@ async function confirm(): Promise<void> {
     const applied = await setLanguage(submittedLanguage);
     if (applied === false || !current()) return;
     emit('saved', submittedLanguage);
-    // saved 可同步使父组件关闭或替换本引导，不能在那之后再创建计时器。
+    // saved 可同步关闭、替换或卸载引导；交接主菜单前再次验证归属，且不设置固定等待。
     if (!current()) return;
-    celebrating.value = true;
-    transitionTimer = setTimeout(() => {
-      transitionTimer = undefined;
-      if (current() && celebrating.value) emit('confirmed', submittedLanguage);
-    }, 1200);
+    if (props.enableScenarioStep) {
+      step.value = 'scenario';
+      return;
+    }
+    committed.value = true;
+    emit('confirmed', submittedLanguage);
   } catch {
     if (current()) {
       document.documentElement.lang = language.value;
-      errorMessage.value = bilingualMessage('language.saveFailed');
+      errorMessage.value = saveFailureMessages[submittedLanguage];
     }
   } finally {
     // 已发出的持久化允许完成；失活后重开也继续锁定，直到这次保存真正结束。
@@ -286,511 +374,484 @@ async function confirm(): Promise<void> {
   }
 }
 
-function clearTransitionTimer(): void {
-  if (transitionTimer !== undefined) clearTimeout(transitionTimer);
-  transitionTimer = undefined;
-}
 function handlePageHide(): void {pageExited.value = true;}
 window.addEventListener('pagehide', handlePageHide);
 onBeforeUnmount(() => {
-  clearTransitionTimer();
   window.removeEventListener('pagehide', handlePageHide);
 });
 
-watch(context.active, active => {if (active) focusCurrentStep();}, {immediate: true, flush: 'post'});
+watch(() => [context.active.value, step.value] as const, ([active, currentStep]) => {
+  if (!active) return;
+  if (currentStep === 'language') focusSelectedLanguage();
+  else focusFirstScenario();
+}, {immediate: true, flush: 'post'});
 </script>
 
 <style scoped>
 .language-onboarding {
   position: relative;
   z-index: 20;
-  display: grid;
-  min-height: 460px;
-  overflow: hidden;
-  isolation: isolate;
+  background: var(--fr-color-surface, var(--surface));
+  max-height: var(--fluentread-onboarding-height, none);
+  min-height: 0;
+  --fr-onboarding-on-brand: #ffffff;
 }
-
-.language-onboarding-backdrop {
-  position: absolute;
-  z-index: -1;
-  inset: 0;
-  background: var(--surface);
-  animation: onboarding-backdrop-in 260ms ease-out both;
-}
-
 .language-onboarding-card {
-  position: relative;
-  z-index: 1;
-  width: 100%;
-  min-height: 460px;
-  display: grid;
-  align-content: center;
-  padding: 22px 20px 20px;
-  background: var(--surface);
+  display: var(--fluentread-onboarding-layout, block);
+  flex-direction: column;
+  min-height: 0;
+  max-height: inherit;
+  padding: 16px;
 }
-
+.onboarding-scenario-form {
+  display: var(--fluentread-onboarding-layout, flex);
+  flex-direction: column;
+  max-height: var(--fluentread-onboarding-height, 560px);
+}
+.onboarding-form > :not(.onboarding-language-options),
+.onboarding-scenario-form > :not(.onboarding-scenario-body) {
+  flex-shrink: 0;
+}
+.onboarding-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
 .onboarding-brand {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 10px;
+  gap: 8px;
+  color: var(--fr-color-ink, var(--ink));
+  font-size: var(--fr-text-lg, 15px);
 }
-
 .onboarding-brand img {
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
-  box-shadow: 0 8px 18px rgba(239, 71, 118, .2);
+  width: 28px;
+  height: 28px;
 }
-
-.onboarding-brand strong {
-  color: var(--ink);
-  font-size: 17px;
-  font-weight: 760;
-}
-
-/* 问候语在方形画板内错落散布；画板高度与下方文案、按钮一起控制在卡片的固定高度内，
-   让欢迎、语言选择和成功三步保持同一尺寸，切换时弹窗不再伸缩。 */
-.welcome-art {
-  position: relative;
-  height: 244px;
-  margin: 0 -4px 12px;
-  border: 1px solid rgba(239, 71, 118, .12);
-  border-radius: 22px;
-  background:
-    radial-gradient(circle at 18% 30%, rgba(239, 71, 118, .18), transparent 24%),
-    radial-gradient(circle at 82% 70%, rgba(95, 155, 243, .16), transparent 28%),
-    linear-gradient(135deg, var(--brand-soft), var(--surface-soft));
-  overflow: hidden;
-}
-
-.welcome-art::before,
-.welcome-art::after {
-  position: absolute;
-  border-radius: 50%;
-  content: '';
-  opacity: .5;
-}
-
-.welcome-art::before {
-  top: -32px;
-  right: 18px;
-  width: 88px;
-  height: 88px;
-  border: 1px solid rgba(243, 191, 69, .48);
-}
-
-.welcome-art::after {
-  bottom: -42px;
-  left: 42px;
-  width: 104px;
-  height: 104px;
-  border: 1px solid rgba(106, 199, 185, .42);
-}
-
-.welcome-word {
-  position: absolute;
-  top: var(--word-y);
-  left: var(--word-x);
+.onboarding-step-badge {
   display: inline-flex;
   align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--fr-color-line, var(--line));
+  border-radius: var(--fr-radius-full, 9999px);
+  background: var(--fr-color-surface-soft, var(--surface-soft));
+  color: var(--fr-color-muted, var(--muted));
+  font-size: var(--fr-text-xs, 11px);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+.onboarding-scenario-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   min-height: 28px;
-  padding: 5px 10px;
-  border: 1px solid rgba(255, 255, 255, .7);
-  border-radius: 999px;
-  color: var(--ink);
-  background: rgba(255, 255, 255, .7);
-  box-shadow: 0 7px 16px rgba(31, 40, 61, .08);
-  font-size: 11px;
-  font-weight: 760;
-  white-space: nowrap;
-  transform: translate(-50%, -50%) rotate(var(--word-tilt));
-  animation: onboarding-word-float 3.8s ease-in-out infinite;
+  padding: 3px 8px 3px 6px;
+  border: 1px solid var(--fr-color-line, var(--line));
+  border-radius: var(--fr-radius-sm, 8px);
+  background: var(--fr-color-surface-soft, var(--surface-soft));
+  color: var(--fr-color-muted, var(--muted));
+  font: inherit;
+  font-size: var(--fr-text-sm, 12px);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    color var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    background-color var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
-
-.welcome-word:nth-child(1) { --word-x: 16%; --word-y: 13%; --word-tilt: -6deg; color: #db3865; font-size: 12.5px; }
-.welcome-word:nth-child(2) { --word-x: 50%; --word-y: 20%; --word-tilt: 3deg; animation-delay: -.7s; }
-.welcome-word:nth-child(3) { --word-x: 30%; --word-y: 37%; --word-tilt: 2deg; animation-delay: -1.4s; }
-.welcome-word:nth-child(4) { --word-x: 50%; --word-y: 61%; --word-tilt: -3deg; color: #567ed2; animation-delay: -2.1s; }
-.welcome-word:nth-child(5) { --word-x: 28%; --word-y: 86%; --word-tilt: -5deg; color: #a37b0e; animation-delay: -.3s; }
-.welcome-word:nth-child(6) { --word-x: 75%; --word-y: 44%; --word-tilt: -4deg; color: #657080; animation-delay: -1.8s; }
-.welcome-word:nth-child(7) { --word-x: 14%; --word-y: 63%; --word-tilt: 7deg; color: #d63868; animation-delay: -2.7s; }
-.welcome-word:nth-child(8) { --word-x: 67%; --word-y: 83%; --word-tilt: 4deg; color: #4a9d91; animation-delay: -1.1s; }
-.welcome-word:nth-child(9) { --word-x: 86%; --word-y: 15%; --word-tilt: 8deg; color: #597fcc; animation-delay: -2.4s; }
-.welcome-word:nth-child(10) { --word-x: 87%; --word-y: 66%; --word-tilt: 5deg; color: #bb6f45; animation-delay: -.9s; }
-
-.onboarding-copy h1 {
-  margin: 0;
-  color: var(--ink);
-  font-size: 24px;
-  line-height: 1.2;
-  letter-spacing: -.025em;
+.onboarding-scenario-back:hover:not(:disabled) {
+  border-color: var(--fr-color-line-strong, var(--line));
+  background: var(--fr-color-surface-hover, var(--surface-soft));
+  color: var(--fr-color-ink, var(--ink));
 }
-
-.welcome-copy h1 {
-  font-size: 25px;
+h1 {
+  margin: 0 0 12px;
+  color: var(--fr-color-ink, var(--ink));
+  font-size: var(--fr-text-lg, 15px);
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
-
-.onboarding-title-secondary {
+h1 small {
   display: block;
   margin-top: 2px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 680;
-  line-height: 1.3;
-  letter-spacing: 0;
+  color: var(--fr-color-muted, var(--muted));
+  font-size: var(--fr-text-sm, 12px);
+  font-weight: 400;
+  overflow-wrap: anywhere;
 }
-
-.welcome-copy .onboarding-title-secondary {
-  font-size: 13px;
+.onboarding-language-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  flex: 0 1 auto;
+  min-height: var(--fluentread-onboarding-list-min, 0);
+  align-content: start;
+  overflow-y: var(--fluentread-onboarding-list-overflow, visible);
+  overscroll-behavior: contain;
 }
-
-.onboarding-error {
-  margin: 0;
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1.55;
+.onboarding-language-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--fr-color-line, var(--line));
+  border-radius: var(--fr-radius-sm, 8px);
+  background: var(--fr-color-surface-soft, var(--surface-soft));
+  color: var(--fr-color-ink, var(--ink));
+  font: inherit;
+  font-size: var(--fr-text-base, 13px);
+  cursor: pointer;
+  transition:
+    border-color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    background-color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
-
+.onboarding-language-option.selected,
+.onboarding-scenario-option.selected {
+  border-color: var(--fr-color-brand, var(--brand));
+  background: var(--fr-color-brand-soft, var(--brand-soft));
+}
+.onboarding-language-check {
+  color: var(--fr-color-brand-strong, var(--brand-strong, var(--brand)));
+  visibility: hidden;
+  font-weight: 700;
+}
+.selected .onboarding-language-check {
+  visibility: visible;
+}
+.onboarding-scenario-heading {
+  margin: 0 0 12px;
+}
+.onboarding-scenario-body {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 4px;
+  margin: -4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.onboarding-default-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  padding: 12px;
+  border: 1.5px solid var(--fr-color-line, var(--line));
+  border-radius: var(--fr-radius-md, 12px);
+  background: var(--fr-color-surface, var(--surface));
+  color: var(--fr-color-ink, var(--ink));
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    background-color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    box-shadow var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.onboarding-default-card:hover:not(:disabled):not(.selected) {
+  border-color: var(--fr-color-line-strong, var(--line));
+  background: var(--fr-color-surface-soft, var(--surface-soft));
+}
+.onboarding-default-card.selected {
+  border-color: var(--fr-color-brand, var(--brand));
+  background: color-mix(in srgb, var(--fr-color-brand, var(--brand)) 6%, var(--fr-color-surface, var(--surface)));
+  box-shadow: 0 3px 12px -6px color-mix(in srgb, var(--fr-color-brand, var(--brand)) 42%, transparent);
+}
+.onboarding-default-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--fr-color-surface-soft, var(--surface-soft));
+  color: var(--fr-color-muted, var(--muted));
+  transition:
+    background-color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.onboarding-default-card.selected .onboarding-default-icon {
+  background: var(--fr-color-brand, var(--brand));
+  color: var(--fr-onboarding-on-brand);
+}
+.onboarding-default-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.onboarding-default-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.onboarding-default-head strong {
+  font-size: var(--fr-text-md, 14px);
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--fr-color-ink, var(--ink));
+}
+.onboarding-default-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--fr-radius-full, 9999px);
+  background: var(--fr-color-surface-soft, var(--surface-soft));
+  color: var(--fr-color-muted, var(--muted));
+  font-size: var(--fr-text-xs, 11px);
+  font-weight: 600;
+  line-height: 1.35;
+}
+.onboarding-default-card.selected .onboarding-default-badge {
+  background: color-mix(in srgb, var(--fr-color-brand, var(--brand)) 14%, transparent);
+  color: var(--fr-color-brand-strong, var(--brand));
+}
+.onboarding-default-copy small {
+  font-size: var(--fr-text-xs, 11.5px);
+  line-height: 1.4;
+  color: var(--fr-color-muted, var(--muted));
+  overflow-wrap: anywhere;
+}
+.onboarding-default-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 1.5px solid var(--fr-color-line-strong, var(--line));
+  border-radius: var(--fr-radius-full, 9999px);
+  background: transparent;
+  color: transparent;
+  transition:
+    border-color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    background-color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.onboarding-default-card.selected .onboarding-default-check {
+  border-color: var(--fr-color-brand, var(--brand));
+  background: var(--fr-color-brand, var(--brand));
+  color: var(--fr-onboarding-on-brand);
+}
+.onboarding-scenario-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 9px;
+  color: var(--fr-color-muted, var(--muted));
+  font-size: var(--fr-text-xs, 11px);
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+.onboarding-scenario-divider::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--fr-color-line, var(--line));
+}
+.onboarding-scenario-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.onboarding-scenario-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 5px 11px;
+  border: 1px solid var(--fr-color-line, var(--line));
+  border-radius: var(--fr-radius-full, 9999px);
+  background: var(--fr-color-surface, var(--surface));
+  color: var(--fr-color-ink, var(--ink));
+  font: inherit;
+  font-size: var(--fr-text-sm, 12px);
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    border-color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    background-color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.onboarding-scenario-option:hover:not(:disabled):not(.selected) {
+  border-color: var(--fr-color-line-strong, var(--line));
+  background: var(--fr-color-surface-soft, var(--surface-soft));
+}
+.onboarding-scenario-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--fr-color-muted, var(--muted));
+  transition: color var(--fr-duration-fast, 160ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.onboarding-scenario-option:hover:not(:disabled):not(.selected) .onboarding-scenario-icon {
+  color: var(--fr-color-ink, var(--ink));
+}
+.onboarding-scenario-option.selected {
+  border-color: var(--fr-color-brand, var(--brand));
+  background: var(--fr-color-brand-soft, var(--brand-soft));
+  color: var(--fr-color-brand-strong, var(--brand));
+}
+.onboarding-scenario-option.selected .onboarding-scenario-icon {
+  color: var(--fr-color-brand, var(--brand));
+}
+.onboarding-scenario-name {
+  min-width: 0;
+}
+.onboarding-scenario-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fr-color-brand-strong, var(--brand));
+}
+.onboarding-scenario-detail {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-height: 18px;
+  margin: 9px 2px 0;
+  color: var(--fr-color-muted, var(--muted));
+  font-size: var(--fr-text-xs, 11px);
+  line-height: 1.45;
+  opacity: 0;
+  transition: opacity var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.onboarding-scenario-detail.visible {
+  opacity: 1;
+}
+.onboarding-scenario-detail-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-top: 5px;
+  border-radius: var(--fr-radius-full, 9999px);
+  background: var(--fr-color-brand, var(--brand));
+}
+.onboarding-scenario-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
 .onboarding-confirm {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 100%;
-  min-height: 46px;
-  margin-top: 0;
-  border: 0;
-  border-radius: 12px;
-  color: #fff;
-  background: var(--brand);
-  font-size: 12px;
-  font-weight: 760;
-  cursor: pointer;
-  transition: background 160ms ease, transform 160ms ease;
-}
-
-.onboarding-confirm:hover:not(:disabled) {
-  background: var(--brand-strong);
-  transform: translateY(-1px);
-}
-
-.onboarding-confirm:disabled {
-  cursor: wait;
-  opacity: .65;
-}
-
-.onboarding-button-copy {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1px;
-}
-
-.onboarding-button-copy strong {
-  font-size: 12px;
-  font-weight: 760;
-  line-height: 1.15;
-}
-
-.onboarding-button-copy small {
-  font-size: 9.5px;
-  font-weight: 650;
-  line-height: 1.15;
-  opacity: .84;
-}
-
-.onboarding-next {
-  justify-content: space-between;
-  margin-top: 12px;
-  padding: 0 15px 0 17px;
-  text-align: left;
-}
-
-.onboarding-next .onboarding-button-copy {
-  align-items: flex-start;
-}
-
-.onboarding-next-arrow {
-  width: 18px;
-  height: 14px;
-  flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  animation: onboarding-arrow-nudge 1.15s ease-in-out infinite;
-}
-
-.onboarding-back {
-  display: inline-flex;
-  align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
-  margin: -2px 0 12px;
-  padding: 0;
-  border: 0;
-  color: var(--muted);
-  background: transparent;
-  font-size: 10px;
-  cursor: pointer;
-}
-
-.onboarding-back-arrow {
-  width: 13px;
-  height: 11px;
-  flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.onboarding-back:hover {
-  color: var(--brand-strong);
-}
-
-.onboarding-language-field {
+  width: 100%;
+  min-height: 40px;
   margin-top: 14px;
-}
-
-.onboarding-language-options {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
-}
-
-.onboarding-language-option {
-  position: relative;
-  display: flex;
-  min-height: 46px;
-  align-items: center;
-  padding: 8px 29px 8px 11px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  color: var(--ink);
-  background: var(--surface-soft);
-  text-align: left;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: var(--fr-radius-sm, 8px);
+  background: var(--skin-action-bg, var(--fr-color-brand-action, var(--brand)));
+  color: var(--skin-action-text, var(--fr-onboarding-on-brand));
+  font: inherit;
   cursor: pointer;
-  transition: border-color 160ms ease, background 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+  transition:
+    background-color var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
-
-.onboarding-language-option:hover {
-  border-color: rgba(239, 71, 118, .42);
-  transform: translateY(-1px);
+.onboarding-confirm:hover:not(:disabled) {
+  background: var(--skin-action-hover, var(--fr-color-brand-action-hover, var(--brand-strong, var(--brand))));
 }
-
-.onboarding-language-option:last-child:nth-child(odd) {
-  grid-column: 1 / -1;
+.onboarding-scenario-back:active:not(:disabled),
+.onboarding-language-option:active:not(:disabled),
+.onboarding-default-card:active:not(:disabled),
+.onboarding-scenario-option:active:not(:disabled),
+.onboarding-confirm:active:not(:disabled),
+.onboarding-skip:active:not(:disabled) {
+  transform: scale(0.985);
 }
-
-.onboarding-language-option.selected {
-  border-color: var(--brand);
-  background: var(--brand-soft);
-  box-shadow: 0 0 0 3px rgba(239, 71, 118, .1);
+.onboarding-scenario-actions .onboarding-confirm {
+  margin-top: 0;
 }
-
-.onboarding-language-name {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-  font-size: 11.5px;
-  font-weight: 760;
-  line-height: 1.3;
-  overflow-wrap: anywhere;
-}
-
-.onboarding-language-secondary {
-  color: var(--muted);
-  font-size: 10px;
+.onboarding-confirm strong {
+  font-size: var(--fr-text-md, 14px);
   font-weight: 600;
 }
-
-.onboarding-language-check {
-  position: absolute;
-  top: 50%;
-  right: 9px;
-  display: grid;
-  width: 16px;
-  height: 16px;
-  place-items: center;
-  border: 1px solid var(--line);
-  border-radius: 50%;
-  color: transparent;
-  background: var(--surface);
-  font-size: 10px;
-  font-weight: 800;
-  transform: translateY(-50%);
+.onboarding-confirm small {
+  font-size: var(--fr-text-sm, 12px);
 }
-
-.onboarding-language-option.selected .onboarding-language-check {
-  border-color: var(--brand);
-  color: #fff;
-  background: var(--brand);
+.onboarding-skip {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 1px solid var(--fr-color-line, var(--line));
+  border-radius: var(--fr-radius-sm, 8px);
+  background: transparent;
+  color: var(--fr-color-muted, var(--muted));
+  font: inherit;
+  font-size: var(--fr-text-sm, 12px);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    border-color var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--fr-duration-instant, 120ms) var(--fr-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
-
-.onboarding-confirm-guide {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  min-height: 28px;
-  margin-top: 7px;
-  margin-bottom: 0;
-  color: var(--brand-strong);
+.onboarding-skip:hover:not(:disabled) {
+  border-color: var(--fr-color-line-strong, var(--line));
+  color: var(--fr-color-ink, var(--ink));
 }
-
-.onboarding-guide-arrow {
-  width: 14px;
-  height: 18px;
-  flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  animation: onboarding-point 1.05s ease-in-out infinite;
+button:disabled {
+  cursor: default;
+  opacity: .6;
 }
-
+button:focus-visible {
+  outline: var(--fr-focus-width, 2px) solid var(--fr-focus-color, var(--brand-strong, var(--brand)));
+  outline-offset: 2px;
+}
+.onboarding-default-card:focus-visible,
+.onboarding-scenario-option:focus-visible {
+  outline: 2px solid transparent;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--fr-color-brand, var(--brand)) 30%, transparent);
+}
 .onboarding-error {
-  margin-top: 10px;
-  color: #c52f58;
+  margin: 10px 0 0;
+  color: var(--fr-color-danger, var(--fr-danger, var(--ink)));
+  font-size: var(--fr-text-sm, 12px);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
-
-.onboarding-success {
-  position: relative;
-  min-height: 200px;
-  padding: 28px 0 7px;
-  text-align: center;
-  overflow: hidden;
-}
-
-.onboarding-success::before,
-.onboarding-success::after {
-  position: absolute;
-  z-index: 0;
-  width: 8px;
-  height: 18px;
-  border-radius: 4px;
-  content: '';
-  opacity: .8;
-  animation: onboarding-confetti 900ms ease-out 120ms both;
-}
-
-.onboarding-success::before {
-  top: 26px;
-  left: 12px;
-  background: #ef4776;
-  box-shadow: 30px -10px #f3bf45, 70px 4px #5f9bf3, 238px -8px #6ac7b9, 280px 18px #ef4776;
-  transform: rotate(-22deg);
-}
-
-.onboarding-success::after {
-  right: 18px;
-  bottom: 54px;
-  background: #6ac7b9;
-  box-shadow: -35px 14px #ef4776, -78px -8px #f3bf45, -125px 16px #5f9bf3;
-  transform: rotate(24deg);
-}
-
-.onboarding-success h1 {
-  position: relative;
-  z-index: 1;
-  margin: 24px 0 0;
-  color: var(--ink);
-  font-size: 24px;
-  line-height: 1.2;
-}
-
-.onboarding-success-mark {
-  display: grid;
-  width: 70px;
-  height: 70px;
-  margin: 0 auto;
-  place-items: center;
-  border-radius: 50%;
-  color: #fff;
-  background: linear-gradient(145deg, #ef4776, #dc315f);
-  box-shadow: 0 12px 24px rgba(239, 71, 118, .28), 0 0 0 10px rgba(239, 71, 118, .1);
-  animation: onboarding-success-pop 600ms cubic-bezier(.2, .8, .2, 1) both;
-}
-
-.onboarding-success-mark span {
-  position: relative;
-  z-index: 1;
-  display: block;
-  font-size: 34px;
-  font-weight: 800;
-  line-height: 1;
-  animation: onboarding-check-in 420ms ease-out both;
-}
-
-.onboarding-content-enter-active,
-.onboarding-content-leave-active {
-  transition: opacity 180ms ease;
-}
-
-.onboarding-content-enter-from {
-  opacity: 0;
-}
-
-.onboarding-content-leave-to {
-  opacity: 0;
-}
-
-@keyframes onboarding-backdrop-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
-@keyframes onboarding-word-float {
-  0%, 100% { translate: 0 0; }
-  50% { translate: 0 -2px; }
-}
-
-@keyframes onboarding-arrow-nudge {
-  0%, 100% { translate: 0 0; }
-  50% { translate: 4px 0; }
-}
-
-@keyframes onboarding-point {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(3px); }
-}
-
-@keyframes onboarding-confetti {
-  from { opacity: 0; transform: translateY(12px) rotate(0); }
-  to { opacity: .8; transform: translateY(0) rotate(24deg); }
-}
-
-@keyframes onboarding-success-pop {
-  0% { transform: scale(.5) rotate(-12deg); }
-  65% { transform: scale(1.08) rotate(3deg); }
-  100% { transform: scale(1) rotate(0); }
-}
-
-@keyframes onboarding-check-in {
-  from { opacity: 0; transform: scale(.4); }
-  to { opacity: 1; transform: scale(1); }
-}
-
-@media (max-width: 360px) {
-  .onboarding-language-options { gap: 5px; }
-  .onboarding-language-option { padding-right: 24px; padding-left: 8px; }
-  .onboarding-language-name { font-size: 10.5px; }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .language-onboarding-backdrop,
-  .language-onboarding-card,
-  .onboarding-success::before,
-  .onboarding-success::after,
-  .onboarding-success-mark,
-  .onboarding-success-mark span,
-  .welcome-word,
-  .onboarding-next-arrow,
-  .onboarding-guide-arrow {
-    animation: none;
+  .onboarding-scenario-back,
+  .onboarding-language-option,
+  .onboarding-default-card,
+  .onboarding-default-icon,
+  .onboarding-default-check,
+  .onboarding-scenario-option,
+  .onboarding-scenario-icon,
+  .onboarding-scenario-detail,
+  .onboarding-confirm,
+  .onboarding-skip {
+    transition: none;
+  }
+  .onboarding-scenario-back:active:not(:disabled),
+  .onboarding-language-option:active:not(:disabled),
+  .onboarding-default-card:active:not(:disabled),
+  .onboarding-scenario-option:active:not(:disabled),
+  .onboarding-confirm:active:not(:disabled),
+  .onboarding-skip:active:not(:disabled) {
+    transform: none;
   }
 }
 </style>

@@ -1,15 +1,31 @@
 import fs from 'node:fs';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
-import {basename, dirname, resolve} from 'node:path';
-import {gzipSync} from 'node:zlib';
-import {runInNewContext} from 'node:vm';
+import {dirname, resolve} from 'node:path';
 import vue from '@vitejs/plugin-vue';
 import ts from 'typescript';
-import {defineConfig, normalizePath, transformWithEsbuild, type Plugin} from 'vite';
-import {createUserscriptMetadata} from './metadata';
+import {defineConfig, normalizePath, type Plugin} from 'vite';
+import {transformWithEsbuild} from 'vite-userscript';
+import {
+    createUserscriptMetadata,
+    DEFAULT_USERSCRIPT_DOWNLOAD_URL,
+    DEFAULT_USERSCRIPT_UPDATE_URL,
+} from './metadata';
 import {createUserscriptCharacterDataCompressionPlugin} from './characterDataPlugin';
-import {UI_LANGUAGE_BUNDLES, zhCNMessages} from './languageBundles';
+import {createUserscriptFrancDataCompressionPlugin} from './francDataPlugin';
+import {francRuntimeBuildPlugin} from '../scripts/testing/franc-runtime-build';
+import {createUserscriptTldtsDataCompressionPlugin} from './tldtsDataPlugin';
+import {createUserscriptInlineCssCompressionPlugin} from './inlineCssPlugin';
+import {createUserscriptAboutImagesCompressionPlugin} from './aboutImagesPlugin';
+import {createUserscriptServiceBrandIconsCompressionPlugin} from './serviceBrandIconsPlugin';
+import {createUserscriptSettingsDataPlugin} from './settingsDataPlugin';
+import {createUserscriptTranslationCenterPlugin} from './translationCenterPlugin';
+import {packKeyColumn, packLanguageUpdates, packMessageCatalog, packUiLanguageBundle} from './languageData';
+import {gzipLargeStandaloneUserscriptData, gzipUserscriptBuildData} from './buildGzip';
+import {encodeUserscriptDataCompact, encodeUserscriptData} from './buildDataEncoding';
+import {UI_LANGUAGE_BUNDLES, zhCNMessages, currentUserscriptLanguageBundle, createUserscriptLanguageUpdate, userscriptPageMessages} from './languageBundles';
+import type {RegisteredUiLanguage} from '../src/core/i18n/types';
+import {createDeepLXRuntimeBuildPlugin} from '../scripts/testing/deeplx-runtime-build';
 
 const root = resolve(__dirname, '..');
 const packageJson = JSON.parse(fs.readFileSync(resolve(root, 'package.json'), 'utf8')) as {
@@ -17,67 +33,66 @@ const packageJson = JSON.parse(fs.readFileSync(resolve(root, 'package.json'), 'u
     userscriptVersion: string;
 };
 const iconDataUrl = `data:image/png;base64,${fs.readFileSync(resolve(root, 'public/icon/64.png')).toString('base64')}`;
-const approveDataUrl = `data:image/jpeg;base64,${fs.readFileSync(resolve(root, 'public/misc/approve.jpg')).toString('base64')}`;
-const bundleLibraries = process.env.FLUENTREAD_USERSCRIPT_STANDALONE === '1';
-const greasyForkSource = process.env.FLUENTREAD_USERSCRIPT_GREASYFORK_SOURCE === '1';
-const vendorUrl = process.env.FLUENTREAD_USERSCRIPT_VENDOR_URL;
-const dataUrl = process.env.FLUENTREAD_USERSCRIPT_DATA_URL;
-const allowedResourceUrl = (url: string | undefined) => Boolean(url && /^(?:https:\/\/|http:\/\/127\.0\.0\.1(?::\d+)?\/)/u.test(url));
-if (greasyForkSource && (!allowedResourceUrl(vendorUrl) || !allowedResourceUrl(dataUrl))) {
-    throw new Error('Greasy Fork source build requires vendor and data resource URLs');
-}
-const vendorGlobals: Record<string, string> = {
-    ai: 'FluentReadUserscriptVendor.ai',
-    '@ai-sdk/openai-compatible': 'FluentReadUserscriptVendor.openAICompatible',
-    'crypto-js/sha256': 'FluentReadUserscriptVendor.sha256',
-    'crypto-js/md5': 'FluentReadUserscriptVendor.md5',
-    'crypto-js/hmac-sha256': 'FluentReadUserscriptVendor.hmacSha256',
-    'crypto-js/aes': 'FluentReadUserscriptVendor.aes',
-    'crypto-js/enc-utf8': 'FluentReadUserscriptVendor.encUtf8',
-    'crypto-js/enc-base64': 'FluentReadUserscriptVendor.encBase64',
-    'crypto-js/mode-ecb': 'FluentReadUserscriptVendor.modeEcb',
-    'crypto-js/pad-pkcs7': 'FluentReadUserscriptVendor.padPkcs7',
-    'dexie/dist/dexie.min.js': 'FluentReadUserscriptVendor.Dexie',
-    'franc-min': 'FluentReadUserscriptVendor.francMin',
-};
-function installedVersion(name: string): string {
-    const manifest = JSON.parse(fs.readFileSync(resolve(root, 'node_modules', name, 'package.json'), 'utf8')) as {version: string};
-    return manifest.version;
+// 语言文件的内容哈希来自合并后的消息目录，固定到首次包含这些文件的提交。
+const userscriptLanguageResourceCommit = 'ccc3a07ac6b15059b581a042b259c98352c11396';
+const iconMetaUrl = encodeUserscriptData(fs.readFileSync(resolve(root, 'public/icon/64.png')));
+function resolveHttpsReleaseUrl(envValue: string | undefined, fallback: string, label: string): string {
+    const trimmed = envValue?.trim();
+    if (!trimmed) return fallback;
+    if (!/^https:\/\/[^\s]+$/u.test(trimmed)) {
+        throw new Error(`${label} must be a valid https:// URL: ${trimmed}`);
+    }
+    return trimmed;
 }
 
-// 脚本管理器在安装时缓存固定版本的通用库；仓库资源固定到已发布提交，更新资源时同步换提交。
-const userscriptResourceCommit = '184a3d74f61b9d2a8d47080787f7e0180b98414d';
-// 语言文件的内容哈希来自合并后的消息目录，固定到首次包含这些文件的提交。
-const userscriptLanguageResourceCommit = '93759ec4387415a6cd12864a2f825bf5abc7353e';
-const iconMetaUrl = greasyForkSource
-    ? `https://cdn.jsdelivr.net/gh/FluentRead/FluentRead@${userscriptResourceCommit}/public/icon/64.png`
-    : iconDataUrl;
-const uiRequires = [
-    `https://cdn.jsdelivr.net/npm/vue@${installedVersion('vue')}/dist/vue.global.prod.js`,
-    `https://cdn.jsdelivr.net/gh/FluentRead/FluentRead@${userscriptResourceCommit}/userscript/vueElementPlusBridge.v1.js`,
-    `https://cdn.jsdelivr.net/npm/element-plus@${installedVersion('element-plus')}/dist/index.full.min.js`,
-    `https://cdn.jsdelivr.net/npm/@element-plus/icons-vue@${installedVersion('@element-plus/icons-vue')}/dist/index.iife.min.js`,
-    `https://cdn.jsdelivr.net/npm/tldts@${installedVersion('tldts')}/dist/index.umd.min.js`,
-];
-const userscriptRequires = bundleLibraries
-    ? []
-    : [...uiRequires, 'https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako_inflate.min.js',
-        ...(greasyForkSource ? [vendorUrl!, dataUrl!] : [])];
-const metadata = createUserscriptMetadata({version: packageJson.userscriptVersion, iconDataUrl: iconMetaUrl, requires: userscriptRequires});
+const updateUrl = resolveHttpsReleaseUrl(
+    process.env.FLUENTREAD_USERSCRIPT_UPDATE_URL,
+    DEFAULT_USERSCRIPT_UPDATE_URL,
+    'FLUENTREAD_USERSCRIPT_UPDATE_URL',
+);
+const downloadUrl = resolveHttpsReleaseUrl(
+    process.env.FLUENTREAD_USERSCRIPT_DOWNLOAD_URL,
+    DEFAULT_USERSCRIPT_DOWNLOAD_URL,
+    'FLUENTREAD_USERSCRIPT_DOWNLOAD_URL',
+);
+// 统一独立版零远程 @require，元数据图标与运行时图标均保持离线内嵌，并附带固定自动更新元信息。
+const metadata = createUserscriptMetadata({
+    version: packageJson.userscriptVersion,
+    iconDataUrl,
+    requires: [],
+    updateUrl,
+    downloadUrl,
+});
+
 // 界面词典只按 key 查询，稳定排序把相似 key 聚在一起，提高静态 JSON 压缩率；数组顺序保持原样。
 function serializeUiMessages(value: unknown): string {
     return JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
         ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item);
 }
-// 构建期复用已有 pako 编码中英界面词典，减少标准 gzip 数据；解压字节与运行时端口不变。
-const gzipUiMessages = createRequire(import.meta.url)('pako').gzip as
-    (data: Uint8Array, options: {level: number}) => Uint8Array;
-const compressedUiLanguageBundles = greasyForkSource ? {} : Object.fromEntries(Object.entries(UI_LANGUAGE_BUNDLES)
-    .filter(([language]) => language === 'en-US')
-    .map(([language, bundle]) => [
-    language,
-    Buffer.from(gzipUiMessages(Buffer.from(serializeUiMessages(bundle)), {level: 9})).toString('base64'),
-]));
+
+/** 独立版消息优先比较现有紧凑 gzip，再选择经构建 worker 校验的较小结果。 */
+export async function gzipStandaloneUiMessages(
+    input: Uint8Array,
+    compress = gzipLargeStandaloneUserscriptData,
+): Promise<Buffer> {
+    const baseline = gzipUserscriptBuildData(input, undefined, true);
+    const candidate = await compress(input, root);
+    return candidate.byteLength < baseline.byteLength ? candidate : baseline;
+}
+
+// 与中文内嵌目录一致，仅投影扩展文档页专用 key；固定远程与外部资源继续使用原 bundle。
+const defaultMessageColumns = packMessageCatalog(userscriptPageMessages(zhCNMessages));
+const compressedUiLanguageBundles: Record<string, string> = {};
+const englishBundle = UI_LANGUAGE_BUNDLES['en-US'];
+if (englishBundle) {
+    const input = Buffer.from(serializeUiMessages(packUiLanguageBundle(
+        {...englishBundle, messages: userscriptPageMessages(englishBundle.messages)},
+        defaultMessageColumns[0] as readonly string[],
+        true,
+    )));
+    const bytes = await gzipLargeStandaloneUserscriptData(input, root);
+    compressedUiLanguageBundles['en-US'] = encodeUserscriptDataCompact(bytes);
+}
 const remoteUiLanguageBundles = Object.fromEntries(Object.entries(UI_LANGUAGE_BUNDLES)
     .filter(([language]) => language !== 'en-US')
     .map(([language, bundle]) => {
@@ -90,25 +105,37 @@ const remoteUiLanguageBundles = Object.fromEntries(Object.entries(UI_LANGUAGE_BU
         }
         return [language, fileName];
     }));
+// 固定五语 JSON 只作为发布基线；所有当前修订由构建期差分自动携带。
+const uiLanguageUpdates = Object.fromEntries(Object.entries(UI_LANGUAGE_BUNDLES).flatMap(([language, baseline]) => {
+    if (language === 'en-US') return [];
+    return [[language, createUserscriptLanguageUpdate(currentUserscriptLanguageBundle(language as RegisteredUiLanguage), baseline)]];
+}));
+const languageUpdateInput = Buffer.from(serializeUiMessages(packLanguageUpdates(uiLanguageUpdates)));
+const languageUpdateBytes = await gzipStandaloneUiMessages(languageUpdateInput);
+const compressedUiLanguageUpdates = encodeUserscriptDataCompact(languageUpdateBytes);
+
 const unicodeNotice = `/*\n${fs.readFileSync(resolve(root, 'public/third-party-notices/unicode-17.0.0.txt'), 'utf8')}\n*/`;
-const serviceIconsNotice = `/*\n${fs.readFileSync(resolve(root, 'public/third-party-notices/lobe-icons-MIT.txt'), 'utf8')}\n*/`;
-const tinycolorNotice = `/*\n@ctrl/tinycolor 3.6.1 — MIT\n${fs.readFileSync(resolve(root, 'public/third-party-notices/tinycolor-MIT.txt'), 'utf8')}\n*/`;
+const serviceIconsLicense = fs.readFileSync(resolve(root, 'public/third-party-notices/lobe-icons-MIT.txt'), 'utf8');
+const tinycolorLicense = fs.readFileSync(resolve(root, 'public/third-party-notices/tinycolor-MIT.txt'), 'utf8');
+const serviceIconsNotice = `/*\n${serviceIconsLicense}\n*/`;
+const mitPermissionStart = 'Permission is hereby granted';
+const normalizeNotice = (text: string) => text.replace(/\s+/gu, ' ').trim();
+const mitTermsOffset = tinycolorLicense.indexOf(mitPermissionStart);
+const mitTerms = mitTermsOffset < 0 ? '' : tinycolorLicense.slice(mitTermsOffset).trim();
+const sharedMitMarker = '[Shared MIT terms below]';
+const sharedMitTitle = 'Shared MIT permission and warranty terms for the references above:';
+const sharedMitBlock = `/*\n${sharedMitTitle}\n${mitTerms}\n*/`;
+
 const browserShimPath = resolve(root, 'userscript/browser.ts');
 const projectRoot = `${normalizePath(root)}/`;
 const siteCatalogDir = resolve(root, 'src/core/site-adaptation/catalog');
 const siteCatalogFiles = new Set(['established.json', 'websites.json', 'profiles.json']
     .map((name) => resolve(siteCatalogDir, name)));
-const siteCatalogData = Object.fromEntries([...siteCatalogFiles]
-    .map((sourcePath) => [basename(sourcePath, '.json'), JSON.parse(fs.readFileSync(sourcePath, 'utf8'))]));
-// 构建目录提供权威规则；固定资源中未变的规则复用，新增或更新的规则随消费者补齐。
-const pinnedSiteCatalogs = greasyForkSource
-    ? (runInNewContext(fs.readFileSync(resolve(root, 'userscript/resources/fluentread-data.v1.js'), 'utf8'), {}, {timeout: 1_000}) as {siteCatalogs: Record<string, unknown>}).siteCatalogs
-    : undefined;
 const compressedCatalogPrefix = '\0fluentread-userscript-site-catalog:';
 const externalChineseMessagesId = '\0fluentread-userscript-zh-cn.js';
 
 /** 只压缩站点规则与中文文案数据；产品逻辑仍留在可审查的 userscript 主文件中。 */
-export function createUserscriptCatalogCompressionPlugin(): Plugin {
+export function createUserscriptCatalogCompressionPlugin(compressStandalone = gzipLargeStandaloneUserscriptData): Plugin {
     return {
         name: 'compress-userscript-site-catalog',
         enforce: 'pre',
@@ -122,53 +149,41 @@ export function createUserscriptCatalogCompressionPlugin(): Plugin {
         },
         load(id) {
             if (id === externalChineseMessagesId) {
-                if (greasyForkSource) return 'export const zhCNMessages = globalThis.__FLUENTREAD_USERSCRIPT_DATA__.zhCNMessages;';
-                // 文档翻译页面（含 PDF 阅读器）只存在于扩展里，油猴脚本不含该页面，它的文案不占用脚本体积。
-                const contents = serializeUiMessages(Object.fromEntries(Object.entries(zhCNMessages).filter(([key]) => !key.startsWith('document.'))) as typeof zhCNMessages);
-                const compressed = Buffer.from(gzipUiMessages(Buffer.from(contents), {level: 9})).toString('base64');
-                return [
-                    `/* Non-code Chinese UI messages; sha256 ${createHash('sha256').update(contents).digest('hex')}. */`,
-                    "import {inflateWithPako} from '@/userscript/pakoRuntime';",
-                    `const bytes = Uint8Array.from(atob(${JSON.stringify(compressed)}), (character) => character.charCodeAt(0));`,
-                    'export const zhCNMessages = JSON.parse(inflateWithPako(bytes));',
-                ].join('\n');
+                const contents = serializeUiMessages([packKeyColumn(defaultMessageColumns[0] as readonly string[]), defaultMessageColumns[1]]);
+                const input = Buffer.from(contents);
+                const emit = (compressedBytes: Buffer) => {
+                    const compressed = encodeUserscriptDataCompact(compressedBytes);
+                    return [
+                        `/* Non-code Chinese UI messages; sha256 ${createHash('sha256').update(contents).digest('hex')}. */`,
+                        "import {inflateWithPako} from '@/userscript/pakoRuntime';",
+                        "import {decodeUserscriptData} from '@/userscript/dataEncoding';",
+                        "import {restoreDefaultMessageColumns} from '@/userscript/defaultMessageData';",
+                        `const bytes = decodeUserscriptData(${JSON.stringify(compressed)});`,
+                        'export const zhCNMessages = restoreDefaultMessageColumns(JSON.parse(inflateWithPako(bytes)));',
+                    ].join('\n');
+                };
+                return gzipStandaloneUiMessages(input, compressStandalone).then(emit);
             }
             if (!id.startsWith(compressedCatalogPrefix)) return null;
             const sourcePath = id.slice(compressedCatalogPrefix.length, -'.js'.length);
             if (!siteCatalogFiles.has(sourcePath)) throw new Error(`Unexpected userscript site catalog: ${sourcePath}`);
-            if (greasyForkSource) {
-                const name = basename(sourcePath, '.json');
-                const current = siteCatalogData[name];
-                const pinned = pinnedSiteCatalogs?.[name];
-                if (!Array.isArray(current) || !Array.isArray(pinned)) {
-                    return `export default globalThis.__FLUENTREAD_USERSCRIPT_DATA__.siteCatalogs.${name};`;
-                }
-                const pinnedById = new Map(pinned.map((rule) => [rule.id, rule]));
-                const updates = current.filter((rule) => JSON.stringify(rule) !== JSON.stringify(pinnedById.get(rule.id)));
-                const order = current.map((rule) => rule.id);
-                if (!updates.length && JSON.stringify(order) === JSON.stringify(pinned.map((rule) => rule.id))) {
-                    return `export default globalThis.__FLUENTREAD_USERSCRIPT_DATA__.siteCatalogs.${name};`;
-                }
-                return [
-                    `const catalog = globalThis.__FLUENTREAD_USERSCRIPT_DATA__.siteCatalogs.${name};`,
-                    'const present = new Map(catalog.map((rule) => [rule.id, rule]));',
-                    `const updates = new Map(${JSON.stringify(updates)}.map((rule) => [rule.id, rule]));`,
-                    `export default ${JSON.stringify(order)}.map((id) => {`,
-                    '  const rule = updates.get(id) ?? present.get(id);',
-                    '  if (!rule) throw new Error("Missing pinned userscript site rule: " + id);',
-                    '  return rule;',
-                    '});',
-                ].join('\n');
-            }
             const contents = JSON.stringify(JSON.parse(fs.readFileSync(sourcePath, 'utf8')));
-            const compressed = gzipSync(Buffer.from(contents), {level: 9}).toString('base64');
+            const data = Buffer.from(contents);
+            const baseline = gzipUserscriptBuildData(data, undefined, true);
             const digest = createHash('sha256').update(contents).digest('hex');
-            return [
-                `/* Non-code site rules: ${normalizePath(sourcePath).slice(projectRoot.length)}; sha256 ${digest}. */`,
-                "import {inflateWithPako} from '@/userscript/pakoRuntime';",
-                `const bytes = Uint8Array.from(atob(${JSON.stringify(compressed)}), (character) => character.charCodeAt(0));`,
-                'export default JSON.parse(inflateWithPako(bytes));',
-            ].join('\n');
+            const emit = (bytes: Uint8Array) => {
+                const compressed = encodeUserscriptDataCompact(bytes);
+                return [
+                    `/* Non-code site rules: ${normalizePath(sourcePath).slice(projectRoot.length)}; sha256 ${digest}. */`,
+                    "import {inflateWithPako} from '@/userscript/pakoRuntime';",
+                    "import {decodeUserscriptData} from '@/userscript/dataEncoding';",
+                    `const bytes = decodeUserscriptData(${JSON.stringify(compressed)});`,
+                    'export default JSON.parse(inflateWithPako(bytes));',
+                ].join('\n');
+            };
+            // 站点目录使用构建期 worker；较大结果保留现有紧凑 gzip。
+            return compressStandalone(data, root, 0)
+                .then(candidate => emit(candidate.byteLength < baseline.byteLength ? candidate : baseline));
         },
     };
 }
@@ -186,30 +201,67 @@ export const compatibilityPreludeEnd = '/* FluentRead userscript compatibility p
 export const executionGuardStart = '/* FluentRead userscript execution guard:start */';
 export const executionGuardEnd = '/* FluentRead userscript execution guard:end */';
 
+/** 仅在后续存在完整相同的 MIT 正文时共享图标授权；否则保留完整原文。 */
+function serviceIconsNoticeForBundle(thirdPartyNotices: string): string {
+    const iconStart = serviceIconsLicense.indexOf(mitPermissionStart);
+    if (iconStart < 0 || !mitTerms || !thirdPartyNotices.includes(sharedMitBlock)
+        || normalizeNotice(serviceIconsLicense.slice(iconStart)) !== normalizeNotice(mitTerms)) {
+        return serviceIconsNotice;
+    }
+    return `/*\n${serviceIconsLicense.slice(0, iconStart).trimEnd()}\n\n${sharedMitMarker}\n*/`;
+}
+
+/** 只迁移 DeepLX transport 的内联许可，完整相同的正文才能复用独立版已有的授权。 */
+function placeDeepLXRuntimeNotice(entryCode: string, thirdPartyNotices: string): {entryCode: string; thirdPartyNotices: string} {
+    if (!mitTerms || !thirdPartyNotices.includes(sharedMitBlock)) return {entryCode, thirdPartyNotices};
+    const notice = /\/\*! @license\s+MIT License\s+@deeplx\/core\s+[^*]+\*\//u.exec(entryCode)?.[0];
+    const termsStart = notice?.indexOf(mitPermissionStart) ?? -1;
+    if (!notice || termsStart < 0 || normalizeNotice(notice.slice(termsStart, -2)) !== normalizeNotice(mitTerms)) {
+        return {entryCode, thirdPartyNotices};
+    }
+    const attribution = `${notice.slice(0, termsStart).trimEnd()}\n\n${sharedMitMarker}\n*/`;
+    return {
+        entryCode: entryCode.replace(notice, '\n'),
+        thirdPartyNotices: thirdPartyNotices.replace(sharedMitBlock, () => `${attribution}\n${sharedMitBlock}`),
+    };
+}
+
 export function wrapUserscriptEntry(entryCode: string, bootstrapCode: string, thirdPartyNotices = ''): string {
+    const placed = placeDeepLXRuntimeNotice(entryCode, thirdPartyNotices);
     return [
         metadata,
         unicodeNotice,
-        serviceIconsNotice,
-        ...(!bundleLibraries ? [tinycolorNotice] : []),
-        ...(thirdPartyNotices ? [thirdPartyNotices] : []),
+        serviceIconsNoticeForBundle(thirdPartyNotices),
+        ...(placed.thirdPartyNotices ? [placed.thirdPartyNotices] : []),
         executionGuardStart,
         'if (!globalThis.__fluentReadUserscriptBootstrapped) {',
         bootstrapCode,
-        entryCode,
+        placed.entryCode,
         '}',
         executionGuardEnd,
     ].join('\n');
 }
 
-function bundledLibraryNotices(moduleIds: readonly string[]): string {
+export function bundledLibraryNotices(moduleIds: readonly string[]): string {
     const packageRoots = new Set<string>();
     for (const id of moduleIds) {
         if (id.startsWith('\0')) continue;
         const match = /^(.*\/node_modules\/\.pnpm\/[^/]+\/node_modules\/)(@[^/]+\/[^/]+|[^/]+)/u.exec(id);
         if (match) packageRoots.add(`${match[1]}${match[2]}`);
     }
-    return [...packageRoots].sort().map((packageRoot) => {
+    // 紧凑执行器按这些锁定上游的 HTTP/重试合同实现；即使通用 SDK 已裁掉，仍保留来源许可。
+    if (moduleIds.includes(resolve(root, 'src/providers/translation/ai-sdk/openai-http.ts'))) {
+        const aiRoot = fs.realpathSync(resolve(root, 'node_modules/ai'));
+        const aiRequire = createRequire(resolve(aiRoot, 'package.json'));
+        packageRoots.add(aiRoot);
+        packageRoots.add(fs.realpathSync(resolve(root, 'node_modules/@ai-sdk/openai-compatible')));
+        for (const name of ['@ai-sdk/provider', '@ai-sdk/provider-utils']) {
+            packageRoots.add(dirname(dirname(aiRequire.resolve(name))));
+        }
+    }
+    // 仅合并 trim 后逐字相同的完整许可（含版权）；每个包的原始标题都保留，组按首次出现排序。
+    const licenseGroups = new Map<string, string[]>();
+    for (const packageRoot of [...packageRoots].sort()) {
         const manifest = JSON.parse(fs.readFileSync(resolve(packageRoot, 'package.json'), 'utf8')) as {
             name: string;
             version: string;
@@ -221,12 +273,37 @@ function bundledLibraryNotices(moduleIds: readonly string[]): string {
         const repository = typeof manifest.repository === 'string'
             ? manifest.repository
             : manifest.repository?.url;
-        const licenseText = licenseFile
-            ? fs.readFileSync(resolve(packageRoot, licenseFile), 'utf8').trim()
-            : `License source: ${repository || `https://www.npmjs.com/package/${manifest.name}/v/${manifest.version}`}`;
+        const licenseText = manifest.name === 'franc-min'
+            ? fs.readFileSync(resolve(root, 'public/third-party-notices/franc-min-MIT.txt'), 'utf8').trim()
+            : licenseFile
+                ? fs.readFileSync(resolve(packageRoot, licenseFile), 'utf8').trim()
+                : `License source: ${repository || `https://www.npmjs.com/package/${manifest.name}/v/${manifest.version}`}`;
         if (licenseText.includes('*/')) throw new Error(`Unsafe bundled library license comment: ${manifest.name}`);
-        return `/*\n${manifest.name} ${manifest.version} — ${manifest.license}\n${licenseText}\n*/`;
-    }).join('\n');
+        const heading = `${manifest.name} ${manifest.version} — ${manifest.license}`;
+        const headings = licenseGroups.get(licenseText);
+        if (headings) headings.push(heading);
+        else licenseGroups.set(licenseText, [heading]);
+    }
+    let notices = [...licenseGroups].map(([licenseText, headings]) =>
+        `/*\n${headings.join('\n')}\n${licenseText}\n*/`).join('\n');
+    // 独立版包含不同版权及内嵌子依赖的同一 MIT 正文。分别共享双引号与单引号的
+    // 完整版本，仅允许换行/空白差异；每个版权、来源和前后附加条款保留在原位置。
+    if (!mitTerms) throw new Error('Canonical bundled MIT permission terms are missing');
+    const variants = [
+        {terms: mitTerms, marker: sharedMitMarker, title: sharedMitTitle},
+        {
+            terms: mitTerms.replace(/"/gu, "'"),
+            marker: '[Shared single-quoted MIT terms below]',
+            title: 'Shared single-quoted MIT permission and warranty terms for the references above:',
+        },
+    ];
+    for (const variant of variants) {
+        const escapedWords = variant.terms.split(/\s+/u).map(word => word.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'));
+        const repeatedTerms = new RegExp(escapedWords.join('\\s+'), 'gu');
+        if ([...notices.matchAll(repeatedTerms)].length < 2) continue;
+        notices = notices.replace(repeatedTerms, variant.marker) + `\n/*\n${variant.title}\n${variant.terms}\n*/`;
+    }
+    return notices;
 }
 
 // Via 等旧内核可能缺少共享核心使用的基础方法；在单文件入口最前方注入小型兼容层。
@@ -352,7 +429,7 @@ export function injectUserscriptBrowserImports(code: string, id: string): string
         && new URLSearchParams(query).get('type') === 'script';
     if (!cleanId.startsWith(projectRoot) || (!isScriptModule && !isVueScriptModule)) return null;
 
-    const injected = findFreeBrowserGlobals(code, cleanId);
+    const injected = findFreeBrowserGlobals(code, isVueScriptModule ? `${cleanId}.ts` : cleanId);
     if (injected.length === 0) return null;
 
     const specifiers = injected.map((name) => name === 'browser' ? 'default as browser' : 'chrome');
@@ -372,86 +449,167 @@ function injectUserscriptBrowserShim(): Plugin {
 }
 
 /**
- * 把拆分出的 CSS、Userscript 元数据和兼容层合并进唯一入口，并阻止扩展全局泄漏到产物。
+ * 构建期两层 CSS 分类：
+ * - 'options'：Element Plus、Options/设置中心、词汇表/术语库/模型用量与预览字体/扩展皮肤样式，仅打开完整设置时惰性解压。
+ * - 'page'：悬浮球、划词卡片、快捷面板（QuickPanel.vue）、进度面板、分享卡片与基础 Design Tokens，保持轻量首屏。
+ */
+export function classifyUserscriptCssTier(id: string): 'page' | 'options' {
+    const cleanId = normalizePath(id.split('?', 1)[0]);
+    if (/(?:^|\/)node_modules\/(?:(?:\.pnpm\/[^/]+\/node_modules\/)?)@?element-plus\//u.test(cleanId)) {
+        return 'options';
+    }
+    const rel = cleanId.startsWith(projectRoot) ? cleanId.slice(projectRoot.length) : cleanId;
+    if (
+        rel.startsWith('src/app/options/')
+        || rel.startsWith('src/features/settings/')
+        || rel.startsWith('src/features/glossary/')
+        || rel.startsWith('src/features/vocabulary/ui/')
+        || rel.startsWith('src/features/model-usage/')
+        || rel.startsWith('src/features/translation-stats/')
+        || rel.startsWith('src/features/translation-center/')
+        || rel === 'src/ui/styles/dialogs.css'
+        || rel === 'src/ui/styles/feedback.css'
+        || rel === 'src/ui/styles/interface-skins.css'
+        || rel.startsWith('src/ui/styles/interface-skins/')
+        || /^src\/ui\/components\/(?:UiSelect|GlossaryLibrarySelect|FeatureEnableCard|UiLanguageSelector|UiLanguageOnboarding|CustomHotkeyInput|TranslationLoadingPreview)\.vue$/u.test(rel)
+    ) {
+        return 'options';
+    }
+    return 'page';
+}
+
+function isBundledCssRequest(id: string): boolean {
+    const [cleanId, query = ''] = id.split('?', 2);
+    const params = new URLSearchParams(query);
+    if (params.has('inline') || params.has('raw') || params.has('url')) return false;
+    return cleanId.endsWith('.css') || (cleanId.endsWith('.vue') && params.get('type') === 'style');
+}
+
+const capturedOptionsCssByModule = new Map<string, string>();
+
+/**
+ * 运行在 vite:css 与 vite:css-post 之间（普通 plugin 阶段），按模块精确截留 Options CSS，
+ * 避免 Element Plus、设置页与预览字体进入首屏 Page Core CSS。
+ */
+function splitUserscriptCss(): Plugin {
+    return {
+        name: 'split-userscript-css',
+        buildStart() {
+            capturedOptionsCssByModule.clear();
+        },
+        transform(code, id) {
+            if (!isBundledCssRequest(id) || classifyUserscriptCssTier(id) !== 'options') return null;
+            capturedOptionsCssByModule.set(id, code);
+            return {code: '', map: null};
+        },
+    };
+}
+
+/**
+ * 把两层 CSS（Page Core + Options）、Userscript 元数据和兼容层合并进唯一入口，并阻止扩展全局泄漏到产物。
  */
 function bundleUserscriptCss(): Plugin {
     return {
         name: 'bundle-userscript-css',
         enforce: 'post',
+        transform: {
+            order: 'pre',
+            handler(code, id) {
+                // page.css 使用 ?inline 进入 JS，必须在 Vite CSS 转换前排除不可达的扩展来源提示。
+                if (normalizePath(id.split('?', 1)[0]) !== normalizePath(resolve(root, 'src/app/content/page.css'))) return null;
+                const withoutCorrectionBadge = code.replace(/\.fluent-read-bilingual-content\[data-fr-personal-correction="true"\]::after\s*\{[^}]*\}/gu, '');
+                return withoutCorrectionBadge === code ? null : {code: withoutCorrectionBadge, map: null};
+            },
+        },
         generateBundle: {
-          order: 'post',
-          async handler(_options, bundle) {
-            const cssEntries = Object.entries(bundle).filter(([, item]) => item.type === 'asset' && item.fileName.endsWith('.css'));
-            const css = cssEntries.map(([, item]) => String(item.type === 'asset' ? item.source : '')).join('\n');
-            const compressedCss = greasyForkSource ? '' : gzipSync(Buffer.from(css, 'utf8'), {level: 9}).toString('base64');
-            cssEntries.forEach(([fileName]) => delete bundle[fileName]);
+            order: 'post',
+            async handler(_options, bundle) {
+                // 个人校订需要扩展后台作为唯一写入者；public 别名之外的直接导入也必须在构建期阻止。
+                const correctionFeatureRoot = `${resolve(root, 'src/features/personal-corrections')}/`;
+                const leakedCorrectionModule = Object.values(bundle)
+                    .filter((item) => item.type === 'chunk')
+                    .flatMap((item) => item.moduleIds)
+                    .find((id) => id.startsWith(correctionFeatureRoot));
+                if (leakedCorrectionModule) {
+                    throw new Error(`Userscript bundle contains unsupported personal correction feature: ${leakedCorrectionModule}`);
+                }
 
-            if (greasyForkSource) {
-                // Greasy Fork 的源码文件保留产品逻辑，静态词条、站点规则和样式单独随固定版本缓存。
-                const data = {
-                    english: UI_LANGUAGE_BUNDLES['en-US'],
-                    zhCNMessages,
-                    siteCatalogs: siteCatalogData,
-                    css,
-                };
-                this.emitFile({
-                    type: 'asset',
-                    fileName: 'fluentread-data.v1.js',
-                    source: [
-                        '/* FluentRead non-code data: UI translations, site rules and CSS. */',
-                        `globalThis.__FLUENTREAD_USERSCRIPT_DATA__=${JSON.stringify(data)};`,
-                    ].join('\n'),
-                });
-            }
+                const entry = Object.values(bundle).find((item) => item.type === 'chunk' && item.isEntry);
+                if (!entry || entry.type !== 'chunk') throw new Error('Userscript entry chunk was not generated');
 
-            const entry = Object.values(bundle).find((item) => item.type === 'chunk' && item.isEntry);
-            if (!entry || entry.type !== 'chunk') throw new Error('Userscript entry chunk was not generated');
+                const cssEntries = Object.entries(bundle).filter(([, item]) => item.type === 'asset' && item.fileName.endsWith('.css'));
+                const pageCss = cssEntries.map(([, item]) => String(item.type === 'asset' ? item.source : '')).join('\n');
+                const pageCssBytes = await gzipLargeStandaloneUserscriptData(Buffer.from(pageCss, 'utf8'), root);
+                const compressedPageCss = encodeUserscriptDataCompact(pageCssBytes);
+                cssEntries.forEach(([fileName]) => delete bundle[fileName]);
 
-            // 兼容层在 Vite 主产物之外拼接，也需压缩空白和局部变量；不改语法或许可声明。
-            const preludeCode = greasyForkSource ? compatibilityPrelude : (await transformWithEsbuild(
-                compatibilityPrelude, 'userscript-compatibility-prelude.js',
-                {target: 'es2018', minifyWhitespace: true, minifyIdentifiers: true, minifySyntax: false},
-            )).code;
-            const bootstrap = [
-                `${compatibilityPreludeStart}\n${preludeCode}\n${compatibilityPreludeEnd}`,
-                `globalThis.__FLUENTREAD_ICON_DATA__=${JSON.stringify(iconMetaUrl)};`,
-                ...(bundleLibraries ? [`globalThis.__FLUENTREAD_APPROVE_DATA__=${JSON.stringify(approveDataUrl)};`] : []),
-                ...(greasyForkSource
-                    ? ['globalThis.__fluentReadUserscriptCss=globalThis.__FLUENTREAD_USERSCRIPT_DATA__.css;']
-                    : [`globalThis.__fluentReadUserscriptCssCompressed=${JSON.stringify(compressedCss)};`]),
-            ].join('\n');
-            // 入口内部的幂等标记只能在整个 IIFE 顶层求值后生效。脚本管理器若对同一
-            // 文档再次注入，必须在最外层跳过整个 bundle，否则内联模块会重复创建
-            // 配置 store、watch 和 preparation barrier，即使 bootstrap 最后选择返回。
-            entry.code = wrapUserscriptEntry(
-                entry.code,
-                bootstrap,
-                bundleLibraries ? bundledLibraryNotices(entry.moduleIds) : '',
-            );
+                const includedModuleIds = new Set(entry.moduleIds);
+                const rawOptionsCss = [...capturedOptionsCssByModule.entries()]
+                    .filter(([id]) => includedModuleIds.has(id))
+                    .map(([, css]) => css.replace(/@charset\s+["'][^"']+["'];?/giu, ''))
+                    .filter((css) => css.trim().length > 0)
+                    .join('\n');
+                let compressedOptionsCss = '';
+                if (rawOptionsCss) {
+                    const minifiedOptionsCss = (await transformWithEsbuild(
+                        rawOptionsCss,
+                        'userscript-options.css',
+                        {loader: 'css', minify: true},
+                    )).code;
+                    const optionsCssBytes = await gzipLargeStandaloneUserscriptData(Buffer.from(minifiedOptionsCss, 'utf8'), root);
+                    compressedOptionsCss = encodeUserscriptDataCompact(optionsCssBytes);
+                }
 
-            entry.code = entry.code.replace(/[\uFFFE\uFFFF]/gu, (character) => {
-                const codePoint = character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
-                return `\\u${codePoint}`;
-            });
-
-            const leakedGlobals = findFreeBrowserGlobals(entry.code, resolve(root, '.output/userscript/fluent-read.user.js'));
-            if (leakedGlobals.length > 0) {
-                throw new Error(`Userscript bundle contains unresolved extension globals: ${leakedGlobals.join(', ')}`);
-            }
-
-            if (findDexieGlobalRegistration(entry.code)) {
-                throw new Error(
-                    'Userscript bundle registers globalThis[Symbol.for("Dexie")]; import dexie through userscript/dexie.ts '
-                    + 'so a host page carrying another Dexie version cannot abort the script (issue #524)',
+                // 兼容层在 Vite 主产物之外拼接，也需压缩空白和局部变量；不改语法或许可声明。
+                const preludeCode = (await transformWithEsbuild(
+                    compatibilityPrelude,
+                    'userscript-compatibility-prelude.js',
+                    {target: 'es2018', minifyWhitespace: true, minifyIdentifiers: true, minifySyntax: false},
+                )).code;
+                const bootstrap = [
+                    `${compatibilityPreludeStart}\n${preludeCode}\n${compatibilityPreludeEnd}`,
+                    `globalThis.__FLUENTREAD_ICON_DATA__=${JSON.stringify(iconMetaUrl)};`,
+                    `globalThis.__fluentReadUserscriptCssCompressed=${JSON.stringify(compressedPageCss)};`,
+                    `globalThis.__fluentReadUserscriptOptionsCssCompressed=${JSON.stringify(compressedOptionsCss)};`,
+                ].join('\n');
+                // 入口内部的幂等标记只能在整个 IIFE 顶层求值后生效。脚本管理器若对同一
+                // 文档再次注入，必须在最外层跳过整个 bundle，否则内联模块会重复创建
+                // 配置 store、watch 和 preparation barrier，即使 bootstrap 最后选择返回。
+                entry.code = wrapUserscriptEntry(
+                    entry.code,
+                    bootstrap,
+                    bundledLibraryNotices(entry.moduleIds),
                 );
-            }
-          },
+
+                entry.code = entry.code.replace(/[\uFFFE\uFFFF]/gu, (character) => {
+                    const codePoint = character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
+                    return `\\u${codePoint}`;
+                });
+
+                const leakedGlobals = findFreeBrowserGlobals(entry.code, resolve(root, '.output/userscript/fluent-read.user.js'));
+                if (leakedGlobals.length > 0) {
+                    throw new Error(`Userscript bundle contains unresolved extension globals: ${leakedGlobals.join(', ')}`);
+                }
+
+                if (findDexieGlobalRegistration(entry.code)) {
+                    throw new Error(
+                        'Userscript bundle registers globalThis[Symbol.for("Dexie")]; import dexie through userscript/dexie.ts '
+                        + 'so a host page carrying another Dexie version cannot abort the script (issue #524)',
+                    );
+                }
+
+                if (typeof this?.emitFile === 'function') {
+                    this.emitFile({
+                        type: 'asset',
+                        fileName: 'fluent-read.meta.js',
+                        source: metadata,
+                    });
+                }
+            },
         },
         writeBundle(_options, bundle) {
             const files = Object.values(bundle).map((item) => item.fileName).sort();
-            const expected = greasyForkSource
-                ? ['fluent-read.user.js', 'fluentread-data.v1.js']
-                : ['fluent-read.user.js'];
+            const expected = ['fluent-read.meta.js', 'fluent-read.user.js'];
             if (JSON.stringify(files) !== JSON.stringify(expected)) {
                 throw new Error(`Userscript build emitted unexpected files: ${files.join(', ')}`);
             }
@@ -474,16 +632,42 @@ function unwrapWxtEntrypoints(): Plugin {
     };
 }
 
+/** 统一独立版复用自有非流式 OpenAI provider 入口，减少运行库体积。 */
+export function createStandaloneOpenAITransportPlugin(): Plugin {
+    const original = resolve(root, 'src/providers/translation/ai-sdk/openai-compatible');
+    return {
+        name: 'standalone-openai-transport',
+        enforce: 'pre',
+        resolveId(source, importer) {
+            const target = source.startsWith('@/') ? resolve(root, source.slice(2))
+                : source.startsWith('.') && importer ? resolve(dirname(importer.split('?')[0]), source) : source;
+            return target === original || target === `${original}.ts`
+                ? resolve(root, 'userscript/openaiCompatible.ts') : null;
+        },
+    };
+}
+
 export const userscriptAliases = [
-    ...(bundleLibraries ? [{find: '@/userscript/pakoRuntime', replacement: resolve(root, 'userscript/pakoBundled.ts')}] : []),
+    // 模板的运行时能力门禁不会阻止 Vite 解析静态依赖；在构建边界排除扩展词典 Worker、可选 ECDICT 缓存下载器、导出 UI、端侧 AI 资源中心、云备份和扩展弹出面板布局编辑器。
+    {find: /^\.\/DictionaryWorkspaceSettings\.vue$/u, replacement: resolve(root, 'userscript/dictionaryUi.ts')},
+    {find: /^\.\/DictionaryCardTools\.vue$/u, replacement: resolve(root, 'userscript/dictionaryUi.ts')},
+    {find: /^\.\/EdgeAiResourceHub\.vue$/u, replacement: resolve(root, 'userscript/dictionaryUi.ts')},
+    {find: /^\.\/CloudConfigBackup\.vue$/u, replacement: resolve(root, 'userscript/dictionaryUi.ts')},
+    {find: /^\.\/(?:GoogleDriveSync|WebDavBackup|OneDriveSync|DropboxSync|GitHubGistSync|BrowserSyncBackup)\.vue$/u, replacement: resolve(root, 'userscript/dictionaryUi.ts')},
+    {find: /^\.\/components\/PopupLayoutPreview\.vue$/u, replacement: resolve(root, 'userscript/dictionaryUi.ts')},
+    {find: /^\.\/PopupLayoutEditor\.vue$/u, replacement: resolve(root, 'userscript/dictionaryUi.ts')},
+    {find: /^\.\/ecdictAsset$/u, replacement: resolve(root, 'userscript/ecdictAsset.ts')},
     // dexie 官方 ESM 入口把自身注册到跨 realm 共享的 globalThis[Symbol.for('Dexie')]，版本不一致时会在
     // 模块求值阶段直接抛错。脚本管理器（如 Safari 的 Userscripts）把脚本注入页面主 world，与宿主页面共享
     // 该注册表，必须换成不注册全局符号的入口，否则整个 bundle 会在入口处中断（issue #524）。
     {find: /^dexie$/u, replacement: resolve(root, 'userscript/dexie.ts')},
     {find: '@/src/platform/storage/credentialContext', replacement: resolve(root, 'userscript/credentialContext.ts')},
     {find: '@/src/platform/storage/configStorageRuntime', replacement: resolve(root, 'userscript/storage.ts')},
+    {find: '@/src/platform/browser/safariSitePermissions', replacement: resolve(root, 'userscript/safariSitePermissions.ts')},
+    {find: /^@\/src\/services\/harness\/generation(?:\.ts)?$/u, replacement: resolve(root, 'userscript/readingGeneration.ts')},
     // 扩展从本地资源读取界面语言；userscript 内嵌英文，其他语言从仓库静态 JSON 按需加载。
     {find: '@/src/platform/i18n/uiLanguageBundles', replacement: resolve(root, 'userscript/uiLanguageBundles.ts')},
+    {find: /^@\/src\/core\/i18n\/messages\/learningCenter$/u, replacement: resolve(root, 'userscript/learningCenterMessages.ts')},
     {find: /^@\/src\/services\/translation\/context\/browser$/u, replacement: resolve(root, 'userscript/pageContext.ts')},
     {find: /^@\/src\/services\/translation\/context$/u, replacement: resolve(root, 'userscript/pageTranslationContext.ts')},
     // app/content 只依赖 feature 公开契约；在此边界替换，才能保证扩展专属 runtime 不进入产物。
@@ -492,6 +676,13 @@ export const userscriptAliases = [
     {find: '@/src/features/image-translation/public', replacement: resolve(root, 'userscript/unsupportedCapabilities.ts')},
     {find: '@/src/features/video-subtitle/public', replacement: resolve(root, 'userscript/unsupportedCapabilities.ts')},
     {find: '@/src/features/vocabulary/content/public', replacement: resolve(root, 'userscript/unsupportedCapabilities.ts')},
+    {find: '@/src/features/command-palette/public', replacement: resolve(root, 'userscript/unsupportedCapabilities.ts')},
+    {find: '@/src/features/full-page-translation/ui/wholePageBarPublic', replacement: resolve(root, 'userscript/unsupportedCapabilities.ts')},
+    // 仅关闭没有材料后台的附加采集；material/text/public 原文投影仍由真实模块提供。
+    {find: /^@\/src\/features\/vocabulary\/material\/public$/u, replacement: resolve(root, 'userscript/materialCapture.ts')},
+    // 完整设置保留真实收藏组件；运行时材料门禁之外，构建也不携带未支持的材料 UI/客户端。
+    {find: /^@\/src\/features\/vocabulary\/ui\/public$/u, replacement: resolve(root, 'userscript/vocabularyUi.ts')},
+    {find: '@/src/features/personal-corrections/public', replacement: resolve(root, 'userscript/unsupportedCapabilities.ts')},
     {find: '@/src/features/writing-assistant/public', replacement: resolve(root, 'userscript/writingAssistant.ts')},
     {find: /^\.\/chrome-translator$/u, replacement: resolve(root, 'userscript/chromeTranslator.ts')},
     {find: '@wxt-dev/storage', replacement: resolve(root, 'userscript/storage.ts')},
@@ -503,7 +694,25 @@ export const userscriptAliases = [
 export default defineConfig({
     root,
     publicDir: false,
-    plugins: [unwrapWxtEntrypoints(), createUserscriptCatalogCompressionPlugin(), createUserscriptCharacterDataCompressionPlugin(root, !greasyForkSource), injectUserscriptBrowserShim(), vue(), bundleUserscriptCss()],
+    plugins: [
+        createStandaloneOpenAITransportPlugin(),
+        createUserscriptTranslationCenterPlugin(root),
+        createUserscriptSettingsDataPlugin(root, true, true, true),
+        createDeepLXRuntimeBuildPlugin(root),
+        francRuntimeBuildPlugin(),
+        unwrapWxtEntrypoints(),
+        createUserscriptCatalogCompressionPlugin(),
+        createUserscriptCharacterDataCompressionPlugin(root, true, true),
+        createUserscriptFrancDataCompressionPlugin(root, true, true, true),
+        createUserscriptTldtsDataCompressionPlugin(root, true, true, true),
+        createUserscriptAboutImagesCompressionPlugin(root, true, true),
+        createUserscriptServiceBrandIconsCompressionPlugin(root, true, true),
+        injectUserscriptBrowserShim(),
+        vue(),
+        splitUserscriptCss(),
+        bundleUserscriptCss(),
+        createUserscriptInlineCssCompressionPlugin(root, true, true),
+    ],
     resolve: {
         alias: userscriptAliases,
     },
@@ -514,16 +723,20 @@ export default defineConfig({
         'import.meta.env.BROWSER': JSON.stringify('userscript'),
         'import.meta.env.MANIFEST_VERSION': '2',
         __FLUENTREAD_USERSCRIPT_LANGUAGE_BUNDLES__: JSON.stringify(compressedUiLanguageBundles),
+        __FLUENTREAD_USERSCRIPT_LANGUAGE_UPDATES__: JSON.stringify(compressedUiLanguageUpdates),
         __FLUENTREAD_USERSCRIPT_REMOTE_LANGUAGES__: JSON.stringify(remoteUiLanguageBundles),
         __FLUENTREAD_USERSCRIPT_RESOURCE_COMMIT__: JSON.stringify(userscriptLanguageResourceCommit),
-        __FLUENTREAD_FULL_OPTIONS__: JSON.stringify(bundleLibraries),
     },
     build: {
-        outDir: resolve(root, bundleLibraries ? '.output/userscript-standalone'
-            : greasyForkSource ? '.output/userscript-greasyfork' : '.output/userscript'),
+        outDir: resolve(root, '.output/userscript'),
         emptyOutDir: true,
+        // 发布体积由统一 verifier 检查，不重复压缩整份脚本来生成日志统计。
+        reportCompressedSize: false,
         target: 'es2018',
-        minify: greasyForkSource ? false : 'esbuild',
+        minify: 'esbuild',
+        // 锁定的 CommonJS 26 默认 auto 会因条件 require 的分析时机改变 MD5 初始化包装。
+        // 保留首次 require 的初始化顺序与循环依赖语义，使同源构建能稳定比较；不改库实现。
+        commonjsOptions: {strictRequires: true},
         sourcemap: false,
         cssCodeSplit: false,
         assetsInlineLimit: Number.MAX_SAFE_INTEGER,
@@ -534,20 +747,10 @@ export default defineConfig({
             fileName: () => 'fluent-read.user.js',
         },
         rollupOptions: {
-            external: bundleLibraries ? [] : [
-                'vue', 'element-plus', '@element-plus/icons-vue', 'tldts',
-                ...(greasyForkSource ? Object.keys(vendorGlobals) : []),
-            ],
+            external: [],
             output: {
                 inlineDynamicImports: true,
                 entryFileNames: 'fluent-read.user.js',
-                globals: {
-                    vue: 'Vue',
-                    'element-plus': 'ElementPlus',
-                    '@element-plus/icons-vue': 'ElementPlusIconsVue',
-                    tldts: 'tldts',
-                    ...(greasyForkSource ? vendorGlobals : {}),
-                },
             },
         },
     },

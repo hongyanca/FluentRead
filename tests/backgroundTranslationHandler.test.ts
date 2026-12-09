@@ -12,6 +12,13 @@ import {
     attachTranslationGlossaryContext,
     getTranslationGlossaryContext,
 } from '@/src/services/translation/requestSnapshot';
+import {sha256Hex} from '@/src/shared/function/sha256';
+
+function inlineSource(): string {
+    const parts = ['The variable ', ' is not the same as ', ' because the language is case sensitive.'];
+    const nonce = sha256Hex(parts.join('\0')).slice(0, 16);
+    return parts.map((part, index) => part + (index < 2 ? `__FRCODE_${nonce}_${index}__` : '')).join('');
+}
 
 describe('background translation fallback handler', () => {
     it('只认无 type 且自有 origin 的历史翻译消息', () => {
@@ -72,6 +79,8 @@ describe('background translation fallback handler', () => {
         const brokerMessage = translate.mock.calls[0]?.[0];
         expect(getTranslationGlossaryContext(brokerMessage)).toEqual({context: 'page', pageUrl: undefined});
         expect(brokerMessage).not.toHaveProperty('clientRequestId');
+        await expect(fallback.handle({...candidate, clientRequestId: 'translation-request-2', thinkingOverride: 'xhigh'}, undefined)).resolves.toBe('你好');
+        expect(translate.mock.calls[1]?.[0]).toMatchObject({thinkingOverride: 'xhigh'});
         expect(getTranslationRequestControl(brokerMessage)).toMatchObject({
             signal: expect.any(AbortSignal),
             ownershipKey: expect.stringContaining('translation-request-1'),
@@ -95,6 +104,11 @@ describe('background translation fallback handler', () => {
         expect(Object.getOwnPropertySymbols(parsed)).toEqual([]);
         expect(parsed).toEqual({origin: 'hello'});
     });
+    it('字幕参考仅接受有界字符串，不复制额外字幕对象或无限文本', () => {
+        for (const subtitleContext of ['', 'x'.repeat(1200)]) expect(parseTranslationRequest({origin: 'cue', glossaryContext: 'document', subtitleContext})).toMatchObject({subtitleContext});
+        expect(() => parseTranslationRequest({origin: 'cue', subtitleContext: 'x'.repeat(1201)})).toThrow('1200');
+        for (const subtitleContext of [null, 1, {}, []]) expect(() => parseTranslationRequest({origin: 'cue', subtitleContext})).toThrow('subtitleContext');
+    });
 
     it('原生合批只接受并透传显式布尔值，旧消息缺省仍由 broker 配置决定', () => {
         expect(parseTranslationRequest({origin: ['a', 'b'], enableNativeBatch: false}))
@@ -117,6 +131,28 @@ describe('background translation fallback handler', () => {
         for (const value of ['true', 1, null, [], {}]) {
             expect(() => parseTranslationRequest({origin: 'literal text', validateTranslationSlots: value}))
                 .toThrow('validateTranslationSlots 必须是布尔值');
+        }
+    });
+
+    it('行内代码缓存协议只接收显式布尔及受限的单条无上下文来源', () => {
+        const source = inlineSource();
+        expect(parseTranslationRequest({origin: source, enableAIContext: false, validateInlineCodeTranslation: true}))
+            .toEqual({origin: source, enableAIContext: false, validateInlineCodeTranslation: true});
+        expect(parseTranslationRequest({origin: 'ordinary', validateInlineCodeTranslation: false}))
+            .toEqual({origin: 'ordinary', validateInlineCodeTranslation: false});
+        for (const value of [1, 'true', null, {}, []]) {
+            expect(() => parseTranslationRequest({origin: source, validateInlineCodeTranslation: value}))
+                .toThrow('validateInlineCodeTranslation 必须是布尔值');
+        }
+        for (const invalid of [
+            {origin: [source]}, {origin: 'ordinary'}, {origin: source, enableAIContext: undefined},
+            {origin: source, enableAIContext: true}, {origin: source, validateTranslationSlots: true},
+            {origin: source, aiMultiSegment: true}, {origin: source, documentBatch: true},
+            {origin: source, glossaryContext: 'document'}, {origin: source, context: 'page'},
+            {origin: source, pageContext: 'private page'}, {origin: source, discourseContext: 'context'}, {origin: source, subtitleContext: 'neighbor'},
+        ]) {
+            expect(() => parseTranslationRequest({enableAIContext: false, ...invalid, validateInlineCodeTranslation: true}))
+                .toThrow('行内代码翻译请求格式无效');
         }
     });
 
@@ -149,6 +185,28 @@ describe('background translation fallback handler', () => {
         await fallback.handle({origin: 'agent', glossaryContext, pageUrl: 'https://forged.example'}, {sender: {url}});
         expect(getTranslationGlossaryContext(translate.mock.calls[0][0])).toEqual(expected);
         expect(JSON.stringify(translate.mock.calls[0][0])).not.toContain('forged');
+    });
+
+    it.each([
+        ['chrome-extension://id/document.html#file', ['First source', 'Second source'], 'document', true],
+        ['moz-extension://id/document.html?file=1', ['First source', 'Second source'], 'document', true],
+        ['chrome-extension://id/document.html', 'Single source', 'document', false],
+        ['chrome-extension://id/options.html', ['First source', 'Second source'], 'document', false],
+        ['https://fake.example/document.html', ['First source', 'Second source'], 'document', false],
+        ['chrome-extension://id/document.html', ['First source', 'Second source'], 'page', false],
+    ])('document batching requires the real document sender and an array: %s / %s / %s', async (url, origin, glossaryContext, enabled) => {
+        const translate = vi.fn().mockResolvedValue(['译文']);
+        const fallback = createTranslationRequestFallback<TranslationRequestContext>({translate, serializeError: vi.fn()});
+        await fallback.handle({origin, glossaryContext, documentBatch: true}, {sender: {url: url as string}});
+        expect(translate).toHaveBeenCalledOnce();
+        expect(translate.mock.calls[0]![0].documentBatch).toBe(enabled ? true : undefined);
+    });
+
+    it('document batching only accepts an explicit boolean protocol value', () => {
+        for (const documentBatch of ['true', 1, null, [], {}]) {
+            expect(() => parseTranslationRequest({origin: ['source'], documentBatch})).toThrow('documentBatch 必须是布尔值');
+        }
+        expect(parseTranslationRequest({origin: ['source'], documentBatch: false})).not.toHaveProperty('documentBatch');
     });
 
     it('无 clientRequestId 的兼容请求不附加取消所有权，保留 broker pending 去重', async () => {

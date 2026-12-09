@@ -1,19 +1,15 @@
-# 产品文档维护
+# 维护者文档索引
 
-用户指南发布自 `docs/guide`、`docs/config` 及对应的 `docs/en`。实现记录、诊断日志和历史快照不进入官网导航、搜索或站点输出。
+本目录存放面向 FluentRead 维护者的发布流程、第三方云盘 OAuth 应用接入教程与宣传素材规范。`docs/maintainers/**` 位于 VitePress `srcExclude` 列表内，不进入面向用户的官网站点输出；用户可见的同步说明与隐私政策维护在 `docs/config/`、`docs/guide/` 及其 `/en/` 对应目录。
 
-`product-reference/` 保留 2026-09-06 重写前的技术参考：服务协议与降级、网站规则字段、用量实现来源、翻译卡片内核及固定上游提交和许可、历史外部隐私政策。它们是维护参考快照，路径和产品状态可能需要按当前实现重新核对。
+## 云同步 OAuth 应用接入指南
 
-其中 `deepseek-harness-20260906.md` 和 `model-usage-20260906.md` 保留来源及许可说明；发行包继续保留 `public/third-party-notices`，不得用宣传文案替代许可信息。
+- [OneDrive 配置同步：原理、申请与接入教程](./onedrive-sync-guide.md) — Microsoft Entra ID SPA + S256 PKCE 应用注册、Chrome / Edge / Firefox 回调地址、最小委托权限（`Files.ReadWrite.AppFolder`、`User.Read`）、`WXT_ONEDRIVE_CLIENT_ID` 注入、E2EE v3、学习资产同步与条件安全删除验收。
+- [Dropbox 配置同步：从创建应用到生产审批](./dropbox-sync-guide.md) — Dropbox Scoped access + App folder 应用创建、4 项最小权限、Chrome / Edge / Firefox 回调地址、`WXT_DROPBOX_APP_KEY`（默认官方公开 App key）注入、`files/delete_v2` 条件删除、E2EE v3 与 Production Approval 流程。
+- 环境变量模板：[docs/development/.env.example](../development/.env.example)（公开客户端标识：`WXT_GOOGLE_CLIENT_ID`、`WXT_GOOGLE_WEB_CLIENT_ID`、`WXT_EXTENSION_KEY`、`WXT_ONEDRIVE_CLIENT_ID`、`WXT_DROPBOX_APP_KEY`）。
 
-## 官网语言
+## 发布与宣传素材
 
-- 简体中文根路径与 `/en/` 英文路径包含相同用户指南。
-- 仅无语言前缀的首页根据 `navigator.languages` 按顺序匹配中文或英文；其他语言回退英文。
-- 语言菜单的主动选择优先，保存在 `fluentread-site-language`。明确的 `/en/` 与文档深链接尊重原 URL。
-- 页面加载前执行选择，避免先绘制中文再跳转。存储被禁用时仍可访问。
-- 宣传素材在仓库根部 `marketing/`，不复制到站点。
-
-图片采集、压缩、商店规格与验证命令见 `marketing/README.md`。
-
-[Google Drive 同步开发教程](./google-drive-sync-guide.md) 说明默认普通设置与持续敏感信息选择、v1/v2 兼容、本机加密风险、Google Cloud 申请步骤、Chrome 客户端配置、同步确认与验证边界。
+- [发布流程与商店检查](./releases.md)
+- `google-drive-sync-assets/`：Google Cloud OAuth 同意屏幕与范围配置参考截图。
+- `marketing/`：商店与官网宣传素材规范。

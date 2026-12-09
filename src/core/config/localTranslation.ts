@@ -1,30 +1,121 @@
 /**
  * @file src/core/config/localTranslation.ts
  *
- * 文件职责：定义浏览器本地翻译模型目录、下载状态键和产品语言到模型语言码的映射。
- * 主要内容：提供中英/日英轻量语言包、混元翻译和旧模型兼容目录，定义持久下载任务与语言转换契约。
- * 模块边界：只处理纯配置与语言转换，不访问浏览器存储、模型缓存或推理运行时。
+ * 文件职责：定义浏览器本地翻译静态模型目录、下载状态键与无需文本识别的模型配置规则。
+ * 主要内容：提供中/日/法/德/西/俄与英语双向轻量语言包、混元 Hy-MT3 1.8B（102 种语言）、已替代的 Hy-MT2 1.8B（38 种语言）及旧模型兼容目录，定义持久下载任务、模型语言名称、OPUS 仓库映射与错误文案键。
+ * 模块边界：只处理静态配置、下载状态与模型元数据，不导入文本检测或读取浏览器存储；指定和自动语言解析由 core/language/localTranslation.ts 消费本目录。
  */
-import {detectlang} from '@/src/core/language/detect';
-import {normalizeChineseLanguageCode} from '@/src/core/language/chinese';
-import {normalizeDetectedLanguageCode} from '@/src/core/language/codes';
 
 export const LOCAL_TRANSLATION_SERVICE_ID = 'localTranslation' as const;
 export const LOCAL_TRANSLATION_MODEL_STATE_KEY = 'fluentReadLocalTranslationModels' as const;
 export const LOCAL_TRANSLATION_DOWNLOAD_STATE_KEY = 'fluentReadLocalTranslationDownloadsV2' as const;
+export const LOCAL_TRANSLATION_DOWNLOAD_SETTINGS_KEY = 'fluentReadLocalTranslationDownloadSettings' as const;
 export const LOCAL_TRANSLATION_DTYPE = 'q8' as const;
 export const LOCAL_TRANSLATION_MODEL_REMOTE_HOST = 'https://huggingface.co/' as const;
+export const DEFAULT_LOCAL_TRANSLATION_MIRROR_URL = 'https://hf-mirror.com' as const;
 export const LOCAL_TRANSLATION_MODEL_REVISION = 'main' as const;
+
+export type LocalTranslationDownloadSourcePreference = 'auto' | 'mirror' | 'official';
+export interface LocalTranslationDownloadOptions {
+    preference?: LocalTranslationDownloadSourcePreference;
+    mirrorUrl?: string;
+}
+
+/** 与 Hugging Face 仓库保持一致文件名的魔搭社区官方加速镜像映射。 */
+export const LOCAL_TRANSLATION_MODELSCOPE_REPOS: Readonly<Record<string, string>> = {
+    'tencent/Hy-MT3-1.8B-GGUF': 'Tencent-Hunyuan/Hy-MT3-1.8B-GGUF',
+    'tencent/Hy-MT2-1.8B-GGUF': 'Tencent-Hunyuan/Hy-MT2-1.8B-GGUF',
+};
+
+export function normalizeLocalTranslationSourcePreference(value: unknown): LocalTranslationDownloadSourcePreference {
+    return value === 'mirror' || value === 'official' ? value : 'auto';
+}
+
+export function normalizeLocalTranslationMirrorUrl(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) return undefined;
+        const normalizedPath = parsed.pathname.replace(/\/+$/u, '');
+        return `${parsed.origin}${normalizedPath}`;
+    } catch {
+        return undefined;
+    }
+}
+
+export function isValidLocalTranslationMirrorUrl(value: string): boolean {
+    return !value.trim() || normalizeLocalTranslationMirrorUrl(value) !== undefined;
+}
+
+export function buildLocalTranslationMirrorPageUrl(repo: string, mirrorUrl?: string): string {
+    const custom = normalizeLocalTranslationMirrorUrl(mirrorUrl);
+    return `${custom || DEFAULT_LOCAL_TRANSLATION_MIRROR_URL}/${repo}`;
+}
+
+export function buildLocalTranslationModelScopePageUrl(repo: string): string | undefined {
+    const modelScopeRepo = LOCAL_TRANSLATION_MODELSCOPE_REPOS[repo];
+    return modelScopeRepo ? `https://modelscope.cn/models/${modelScopeRepo}` : undefined;
+}
 
 export const LOCAL_TRANSLATION_MODEL_IDS = {
     opusZhEn: 'fluentread/opus-zh-en',
     opusJaEn: 'fluentread/opus-ja-en',
+    opusFrEn: 'fluentread/opus-fr-en',
+    opusDeEn: 'fluentread/opus-de-en',
+    opusEsEn: 'fluentread/opus-es-en',
+    opusRuEn: 'fluentread/opus-ru-en',
+    hunyuan3: 'tencent/Hy-MT3-1.8B-GGUF',
     hunyuan: 'tencent/Hy-MT2-1.8B-GGUF',
     m2m100: 'Xenova/m2m100_418M',
     nllb: 'Xenova/nllb-200-distilled-600M',
 } as const;
 
 export type LocalTranslationModelId = typeof LOCAL_TRANSLATION_MODEL_IDS[keyof typeof LOCAL_TRANSLATION_MODEL_IDS];
+
+export type LocalTranslationEngine = 'bergamot' | 'opus' | 'hunyuan' | 'legacy';
+
+export interface BergamotModelSpec {
+    readonly id: string;
+    readonly engine: 'bergamot';
+    readonly direction: `${string}-${string}`;
+    readonly qualityTier: 'tiny' | 'base-memory' | 'base';
+    readonly pivotVia?: 'en';
+    readonly supportsInlineAlignment: true;
+    readonly downloadSizeMb: number;
+    readonly memoryMb: readonly [number, number];
+}
+
+export const BERGAMOT_MODEL_SPECS: readonly BergamotModelSpec[] = [
+    {
+        id: 'fluentread/bergamot-en-zh',
+        engine: 'bergamot',
+        direction: 'en-zh',
+        qualityTier: 'base-memory',
+        supportsInlineAlignment: true,
+        downloadSizeMb: 44,
+        memoryMb: [60, 150],
+    },
+    {
+        id: 'fluentread/bergamot-en-ja',
+        engine: 'bergamot',
+        direction: 'en-ja',
+        qualityTier: 'base-memory',
+        supportsInlineAlignment: true,
+        downloadSizeMb: 46,
+        memoryMb: [60, 150],
+    },
+    {
+        id: 'fluentread/bergamot-ja-en',
+        engine: 'bergamot',
+        direction: 'ja-en',
+        qualityTier: 'base-memory',
+        supportsInlineAlignment: true,
+        downloadSizeMb: 42,
+        memoryMb: [60, 150],
+    },
+] as const;
 
 export interface LocalTranslationModel {
     value: LocalTranslationModelId;
@@ -34,8 +125,11 @@ export interface LocalTranslationModel {
     languagesKey: string;
     downloadSizeMb: number;
     memoryMb: readonly [number, number];
-    engine: 'opus' | 'hunyuan' | 'legacy';
+    engine: LocalTranslationEngine;
     repositories: readonly string[];
+    opusLanguages?: readonly [string, string];
+    supportsInlineAlignment?: boolean;
+    supersededBy?: LocalTranslationModelId;
     legacy?: boolean;
 }
 
@@ -65,17 +159,18 @@ export const LOCAL_TRANSLATION_MODELS: readonly LocalTranslationModel[] = [
         memoryMb: [500, 2000],
         engine: 'opus',
         repositories: ['Xenova/opus-mt-en-zh', 'Xenova/opus-mt-zh-en'],
+        opusLanguages: ['zh', 'en'],
     },
     {
-        value: LOCAL_TRANSLATION_MODEL_IDS.hunyuan,
-        label: 'Hy-MT2 1.8B',
-        nameKey: 'settings.localTranslation.hunyuan',
-        descriptionKey: 'settings.localTranslation.hunyuanDescription',
-        languagesKey: 'settings.localTranslation.languagesHunyuan',
-        downloadSizeMb: 1133,
-        memoryMb: [1500, 2500],
+        value: LOCAL_TRANSLATION_MODEL_IDS.hunyuan3,
+        label: 'Hy-MT3 1.8B',
+        nameKey: 'settings.localTranslation.hunyuan3',
+        descriptionKey: 'settings.localTranslation.hunyuan3Description',
+        languagesKey: 'settings.localTranslation.languagesHunyuan3',
+        downloadSizeMb: 1348,
+        memoryMb: [1800, 2800],
         engine: 'hunyuan',
-        repositories: ['tencent/Hy-MT2-1.8B-GGUF'],
+        repositories: ['tencent/Hy-MT3-1.8B-GGUF'],
     },
     {
         value: LOCAL_TRANSLATION_MODEL_IDS.opusJaEn,
@@ -87,6 +182,67 @@ export const LOCAL_TRANSLATION_MODELS: readonly LocalTranslationModel[] = [
         memoryMb: [500, 2000],
         engine: 'opus',
         repositories: ['Xenova/opus-mt-ja-en', 'Xenova/opus-mt-en-jap'],
+        opusLanguages: ['ja', 'en'],
+    },
+    {
+        value: LOCAL_TRANSLATION_MODEL_IDS.opusFrEn,
+        label: 'OPUS-MT French / English',
+        nameKey: 'settings.localTranslation.opusFrEn',
+        descriptionKey: 'settings.localTranslation.opusFrEnDescription',
+        languagesKey: 'settings.localTranslation.languagesFrEn',
+        downloadSizeMb: 226,
+        memoryMb: [500, 2000],
+        engine: 'opus',
+        repositories: ['Xenova/opus-mt-en-fr', 'Xenova/opus-mt-fr-en'],
+        opusLanguages: ['fr', 'en'],
+    },
+    {
+        value: LOCAL_TRANSLATION_MODEL_IDS.opusDeEn,
+        label: 'OPUS-MT German / English',
+        nameKey: 'settings.localTranslation.opusDeEn',
+        descriptionKey: 'settings.localTranslation.opusDeEnDescription',
+        languagesKey: 'settings.localTranslation.languagesDeEn',
+        downloadSizeMb: 223,
+        memoryMb: [500, 2000],
+        engine: 'opus',
+        repositories: ['Xenova/opus-mt-en-de', 'Xenova/opus-mt-de-en'],
+        opusLanguages: ['de', 'en'],
+    },
+    {
+        value: LOCAL_TRANSLATION_MODEL_IDS.opusEsEn,
+        label: 'OPUS-MT Spanish / English',
+        nameKey: 'settings.localTranslation.opusEsEn',
+        descriptionKey: 'settings.localTranslation.opusEsEnDescription',
+        languagesKey: 'settings.localTranslation.languagesEsEn',
+        downloadSizeMb: 239,
+        memoryMb: [500, 2000],
+        engine: 'opus',
+        repositories: ['Xenova/opus-mt-en-es', 'Xenova/opus-mt-es-en'],
+        opusLanguages: ['es', 'en'],
+    },
+    {
+        value: LOCAL_TRANSLATION_MODEL_IDS.opusRuEn,
+        label: 'OPUS-MT Russian / English',
+        nameKey: 'settings.localTranslation.opusRuEn',
+        descriptionKey: 'settings.localTranslation.opusRuEnDescription',
+        languagesKey: 'settings.localTranslation.languagesRuEn',
+        downloadSizeMb: 236,
+        memoryMb: [500, 2000],
+        engine: 'opus',
+        repositories: ['Xenova/opus-mt-en-ru', 'Xenova/opus-mt-ru-en'],
+        opusLanguages: ['ru', 'en'],
+    },
+    {
+        value: LOCAL_TRANSLATION_MODEL_IDS.hunyuan,
+        label: 'Hy-MT2 1.8B',
+        nameKey: 'settings.localTranslation.hunyuan',
+        descriptionKey: 'settings.localTranslation.hunyuanDescription',
+        languagesKey: 'settings.localTranslation.languagesHunyuan',
+        downloadSizeMb: 1133,
+        memoryMb: [1500, 2500],
+        engine: 'hunyuan',
+        repositories: ['tencent/Hy-MT2-1.8B-GGUF'],
+        supersededBy: LOCAL_TRANSLATION_MODEL_IDS.hunyuan3,
     },
     {
         value: LOCAL_TRANSLATION_MODEL_IDS.m2m100,
@@ -143,83 +299,14 @@ export function normalizeLocalTranslationDownloadSnapshot(value: unknown): Local
     return {version: 2, tasks};
 }
 
-// 本地模型词表沿用 ISO 639-1 旧写法：挪威语为 no，他加禄语/菲律宾语为 tl。
-const LOCAL_MODEL_BASE_ALIASES: Readonly<Record<string, string>> = {nb: 'no', fil: 'tl'};
+/** 混元 Hy-MT2 1.8B 原生支持的 38 种语言码集合。 */
+export const HUNYUAN2_SUPPORTED_LANGUAGES: ReadonlySet<string> = new Set([
+    'zh', 'en', 'ja', 'fr', 'pt', 'es', 'tr', 'ru', 'ar', 'ko', 'th', 'it', 'de', 'vi', 'ms',
+    'id', 'tl', 'hi', 'zh-Hant', 'pl', 'cs', 'nl', 'km', 'my', 'fa', 'gu', 'ur', 'te', 'mr',
+    'he', 'bn', 'ta', 'uk', 'bo', 'kk', 'mn', 'ug', 'yue',
+]);
 
-const M2M100_LANGUAGE_CODES: Readonly<Record<string, string>> = {
-    af: 'af', ar: 'ar', bg: 'bg', bn: 'bn', cs: 'cs', da: 'da', de: 'de', el: 'el',
-    en: 'en', es: 'es', et: 'et', fa: 'fa', fi: 'fi', fr: 'fr', he: 'he', hi: 'hi',
-    hr: 'hr', hu: 'hu', id: 'id', it: 'it', ja: 'ja', ko: 'ko', kn: 'kn', lt: 'lt',
-    lv: 'lv', ml: 'ml', mr: 'mr', ms: 'ms', nl: 'nl', no: 'no', pa: 'pa', pl: 'pl',
-    pt: 'pt', ro: 'ro', ru: 'ru', si: 'si', sk: 'sk', sl: 'sl', sr: 'sr', sv: 'sv',
-    sw: 'sw', ta: 'ta', te: 'te', th: 'th', tr: 'tr', uk: 'uk', ur: 'ur', vi: 'vi',
-    zh: 'zh',
-};
-
-const NLLB_LANGUAGE_CODES: Readonly<Record<string, string>> = {
-    af: 'afr_Latn', ar: 'arb_Arab', bg: 'bul_Cyrl', bn: 'ben_Beng', cs: 'ces_Latn',
-    da: 'dan_Latn', de: 'deu_Latn', el: 'ell_Grek', en: 'eng_Latn', es: 'spa_Latn',
-    et: 'est_Latn', fa: 'pes_Arab', fi: 'fin_Latn', fr: 'fra_Latn', he: 'heb_Hebr',
-    hi: 'hin_Deva', hr: 'hrv_Latn', hu: 'hun_Latn', id: 'ind_Latn', it: 'ita_Latn',
-    ja: 'jpn_Jpan', kn: 'kan_Knda', ko: 'kor_Hang', lt: 'lit_Latn', lv: 'lvs_Latn',
-    ml: 'mal_Mlym', mr: 'mar_Deva', ms: 'zsm_Latn', nl: 'nld_Latn', no: 'nno_Latn',
-    pa: 'pan_Guru', pl: 'pol_Latn', pt: 'por_Latn', ro: 'ron_Latn', ru: 'rus_Cyrl',
-    si: 'sin_Sinh', sk: 'slk_Latn', sl: 'slv_Latn', sr: 'srp_Cyrl', sv: 'swe_Latn',
-    sw: 'swh_Latn', ta: 'tam_Taml', te: 'tel_Telu', th: 'tha_Thai', tr: 'tur_Latn',
-    uk: 'ukr_Cyrl', ur: 'urd_Arab', vi: 'vie_Latn',
-    'zh-Hans': 'zho_Hans', 'zh-Hant': 'zho_Hant', zh: 'zho_Hans',
-};
-
-function languageBase(value: string): string {
-    const canonical = normalizeDetectedLanguageCode(value) || value.trim().toLowerCase();
-    const base = canonical.split('-')[0]!;
-    return LOCAL_MODEL_BASE_ALIASES[base] ?? base;
-}
-
-function modelFamily(model: LocalTranslationModelId): 'm2m100' | 'nllb' {
-    return model === LOCAL_TRANSLATION_MODEL_IDS.nllb ? 'nllb' : 'm2m100';
-}
-
-/** 把 FluentRead 的语言码转换为所选模型 tokenizer 接受的语言码。 */
-export function resolveLocalTranslationLanguageCode(
-    modelValue: unknown,
-    languageValue: unknown,
-    textForAutoDetection = '',
-): string {
-    const model = normalizeLocalTranslationModel(modelValue);
-    const raw = typeof languageValue === 'string' ? languageValue.trim() : '';
-    let normalized = raw && raw.toLowerCase() !== 'auto'
-        ? normalizeChineseLanguageCode(raw)
-        : '';
-    if (!normalized) {
-        if (!textForAutoDetection.trim()) throw new Error('本地模型无法自动识别空文本，请指定源语言');
-        normalized = detectlang(textForAutoDetection);
-    }
-
-    const base = languageBase(normalized);
-    const engine = getLocalTranslationModel(model).engine;
-    if (engine === 'opus') {
-        const allowed = model === LOCAL_TRANSLATION_MODEL_IDS.opusZhEn ? ['zh', 'en'] : ['ja', 'en'];
-        if (allowed.includes(base)) return base;
-        throw new Error('LOCAL_TRANSLATION_LANGUAGE_UNSUPPORTED');
-    }
-    if (engine === 'hunyuan') {
-        if (normalized === 'zh-Hant') return 'zh-Hant';
-        if (HUNYUAN_LANGUAGE_NAMES[base]) return base;
-        throw new Error('LOCAL_TRANSLATION_LANGUAGE_UNSUPPORTED');
-    }
-    if (modelFamily(model) === 'nllb') {
-        const nllbKey = normalized === 'zh-Hans' || normalized === 'zh-Hant' ? normalized : base;
-        const code = NLLB_LANGUAGE_CODES[nllbKey];
-        if (code) return code;
-    } else {
-        const code = M2M100_LANGUAGE_CODES[base];
-        if (code) return code;
-    }
-
-    throw new Error(`本地模型暂不支持语言：${raw || normalized}`);
-}
-
+/** 混元翻译模型支持的完整 102 种语言英文名表（含 Hy-MT2 的 38 种与 Hy-MT3 新增的 64 种，以及 no 别名）。 */
 export const HUNYUAN_LANGUAGE_NAMES: Readonly<Record<string, string>> = {
     zh: 'Chinese', en: 'English', ja: 'Japanese', fr: 'French', pt: 'Portuguese',
     es: 'Spanish', tr: 'Turkish', ru: 'Russian', ar: 'Arabic', ko: 'Korean', th: 'Thai',
@@ -228,6 +315,20 @@ export const HUNYUAN_LANGUAGE_NAMES: Readonly<Record<string, string>> = {
     km: 'Khmer', my: 'Burmese', fa: 'Persian', gu: 'Gujarati', ur: 'Urdu', te: 'Telugu',
     mr: 'Marathi', he: 'Hebrew', bn: 'Bengali', ta: 'Tamil', uk: 'Ukrainian',
     bo: 'Tibetan', kk: 'Kazakh', mn: 'Mongolian', ug: 'Uyghur', yue: 'Cantonese',
+    el: 'Greek', ro: 'Romanian', hu: 'Hungarian', bg: 'Bulgarian', sr: 'Serbian',
+    hr: 'Croatian', sk: 'Slovak', sl: 'Slovenian', sq: 'Albanian', mk: 'Macedonian',
+    be: 'Belarusian', lt: 'Lithuanian', lv: 'Latvian', et: 'Estonian', fi: 'Finnish',
+    sv: 'Swedish', da: 'Danish', no: 'Norwegian', nb: 'Norwegian', nn: 'Norwegian Nynorsk',
+    is: 'Icelandic', ga: 'Irish', gd: 'Scottish Gaelic', cy: 'Welsh', ca: 'Catalan',
+    gl: 'Galician', eu: 'Basque', af: 'Afrikaans', lb: 'Luxembourgish', mt: 'Maltese',
+    eo: 'Esperanto', yi: 'Yiddish', hy: 'Armenian', ka: 'Georgian', az: 'Azerbaijani',
+    uz: 'Uzbek', ky: 'Kyrgyz', tk: 'Turkmen', tg: 'Tajik', tt: 'Tatar',
+    ba: 'Bashkir', ku: 'Kurdish', ckb: 'Central Kurdish', ps: 'Pashto', ne: 'Nepali',
+    si: 'Sinhala', pa: 'Punjabi', sd: 'Sindhi', as: 'Assamese', or: 'Odia',
+    kn: 'Kannada', ml: 'Malayalam', sa: 'Sanskrit', lo: 'Lao', jv: 'Javanese',
+    su: 'Sundanese', ceb: 'Cebuano', war: 'Waray', sw: 'Swahili', am: 'Amharic',
+    so: 'Somali', mg: 'Malagasy', ht: 'Haitian Creole',
+    'kk-Cyrl': 'Cyrillic Kazakh', 'mn-Cyrl': 'Cyrillic Mongolian',
 };
 
 export function resolveOpusTranslationRepository(model: unknown, source: string, target: string): string {
@@ -247,6 +348,6 @@ export function localTranslationErrorKey(error: unknown): string {
     if (/LOCAL_TRANSLATION_(REPETITION|OUTPUT_LIMIT|EMPTY)/u.test(message)) return 'settings.localTranslation.error.repetition';
     if (message.includes('LOCAL_TRANSLATION_TIMEOUT') || /超时|超过|timeout/iu.test(message)) return 'settings.localTranslation.error.timeout';
     if (message.includes('LOCAL_TRANSLATION_MODEL_REMOVED')) return 'settings.localTranslation.error.removed';
-    if (message.includes('LOCAL_TRANSLATION_BROWSER_UNSUPPORTED')) return 'settings.localTranslation.error.browser';
+    if (message.includes('LOCAL_TRANSLATION_BROWSER_UNSUPPORTED') || message.includes('ONNX_WASM_JSPI_UNSUPPORTED')) return 'settings.localTranslation.error.browser';
     return 'settings.localTranslation.trialError';
 }

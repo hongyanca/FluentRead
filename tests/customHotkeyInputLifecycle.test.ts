@@ -1,16 +1,16 @@
 import {parseHTML} from 'linkedom';
 import {createRenderer, h, markRaw, nextTick, reactive, type App} from 'vue';
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi, type Mock} from 'vitest';
 vi.mock('@/src/ui/components/UiIcon.vue', () => ({default: {render: () => null}}));
 vi.mock('element-plus', async () => ({ElIcon: {setup: (_: unknown, {slots}: any) => () => h('span', {}, slots.default?.())}}));
 import component from '@/src/ui/components/CustomHotkeyInput.vue';
 import * as hotkeyModule from '@/src/core/hotkey';
 
 let app: App, state: Record<string, any>, props: {modelValue: boolean; currentValue: string; validate?: (value: string) => string};
-let doc: Document, active: HTMLElement | null, emitted: ReturnType<typeof vi.fn>, root: HTMLElement;
+let doc: Document, active: HTMLElement | null, emitted: Mock, root: HTMLElement;
 const handlers = new WeakMap<Element, Record<string, any>>();
 async function settle() {await nextTick(); await nextTick();}
-async function mount(value = '', initiallyFocused = true, initiallyVisible = true) {
+async function mount(value = '', initiallyFocused = true, initiallyVisible = true, removeBeforeTick=false) {
     const parsed = parseHTML('<html><body><button id="prior">prior</button><div id="mount"></div></body></html>');
     doc = parsed.document as unknown as Document;
     const ElementType = parsed.window.HTMLElement;
@@ -39,9 +39,9 @@ async function mount(value = '', initiallyFocused = true, initiallyVisible = tru
     props = reactive({modelValue: initiallyVisible, currentValue: value}); emitted = vi.fn();
     app = renderer.createApp({setup: () => () => h(component, {...props, onConfirm: (value: string) => emitted('confirm', value),
         onCancel: () => emitted('cancel'), 'onUpdate:modelValue': (value: boolean) => {props.modelValue = value; emitted('visible', value);}})});
-    app.directive('ui-i18n', {}); app.mount(doc.querySelector('#mount')); await settle();
+    app.directive('ui-i18n', {}); app.mount(doc.querySelector('#mount'));
     const instance = (app as any)._instance.subTree.component;
-    state = instance.setupState; root = doc.querySelector('.custom-hotkey-dialog')!;
+    state = instance.setupState;if(removeBeforeTick)app.unmount();await settle();root = doc.querySelector('.custom-hotkey-dialog')!;
     return state;
 }
 function key(value: string, flags: Partial<KeyboardEvent> = {}) {return {key: value, ctrlKey: false, altKey: false, shiftKey: false,
@@ -142,6 +142,15 @@ it('关闭和卸载阻止尚未完成的录制聚焦；旧焦点节点被移除�
     app.unmount(); await state.startRecording(); state.handleKeyDown(key('q')); state.handleKeyUp(key('q')); state.handleConfirm();
     expect(vi.getTimerCount()).toBe(0);
 });
+it('关闭阻止已经排队的首次弹窗聚焦',async()=>{
+    await mount('F10',true,false);const prior=active;
+    props.modelValue=true;await nextTick();props.modelValue=false;await settle();
+    expect(active).toBe(prior);expect(doc.querySelector('.custom-hotkey-dialog')).toBeNull();
+});
+it('卸载阻止首次挂载已经排队的弹窗聚焦',async()=>{
+    await mount('F10',true,true,true);
+    expect(active?.id).toBe('prior');expect(doc.querySelector('.custom-hotkey-dialog')).toBeNull();
+});
 it('预置非法组合显示验证错误，重复开始录制保持一次会话，隐藏初始挂载不抢焦点', async () => {
     await mount('invalid hotkey'); expect(state.errorMessage).not.toBe(''); expect(state.canConfirm).toBe(false);
     await state.startRecording(); const generationKeys = state.pressedKeys; await state.startRecording(); expect(state.pressedKeys).toBe(generationKeys);
@@ -164,4 +173,126 @@ it('解析与冲突策略返回缺省说明时仍展示可理解的错误和警�
     state.validateCurrentHotkey('invalid'); expect(state.errorMessage).toBe('无效的快捷键');
     vi.spyOn(hotkeyModule, 'validateHotkeyConflicts').mockReturnValueOnce({hasConflict: true});
     state.validateCurrentHotkey('F10'); expect(state.conflictWarning).toBe('可能存在冲突');
+});
+
+
+describe('仅修饰键不是一次完成的快捷键录制', () => {
+    it.each([
+        ['Control', {ctrlKey: true}],
+        ['Alt', {altKey: true}],
+        ['Shift', {shiftKey: true}],
+        ['Meta', {metaKey: true}],
+    ] as const)('仅按下并释放 %s 时继续录制，不确认旧值或遗留修饰键', async (modifier, flags) => {
+        await mount('F10'); click('.hotkey-input-field'); await settle();
+        const input = doc.querySelector('.hotkey-input-field')!;
+        const down = key(modifier, flags), up = key(modifier);
+        handlers.get(input)!.onKeydown(down); handlers.get(input)!.onKeyup(up);
+        expect(down.preventDefault).toHaveBeenCalledOnce(); expect(up.preventDefault).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(1); vi.advanceTimersByTime(100); await settle();
+        expect(state.isRecording).toBe(true); expect(state.currentHotkey).toBe('F10');
+        expect(state.pressedKeys.size).toBe(0); expect(state.canConfirm).toBe(false); expect(vi.getTimerCount()).toBe(0);
+        expect(doc.querySelector('.recording-text')).not.toBeNull(); expect(doc.querySelector('.hotkey-display')).toBeNull();
+        expect(doc.querySelector('.hotkey-status')).toBeNull(); expect(doc.querySelector('.primary-button')!.hasAttribute('disabled')).toBe(true);
+        state.handleConfirm(); expect(emitted).not.toHaveBeenCalled();
+
+        // 随后的裸功能键通过同一真实模板事件入口录入，不继承已释放的 Ctrl/Alt/Shift/Meta。
+        handlers.get(input)!.onKeydown(key('F9')); handlers.get(input)!.onKeyup(key('F9'));
+        vi.advanceTimersByTime(100); await settle();
+        expect(state.isRecording).toBe(false); expect(state.currentHotkey).toBe('F9'); expect(state.canConfirm).toBe(true);
+        expect(doc.querySelector('.hotkey-display')?.textContent).toBe('F9'); expect(vi.getTimerCount()).toBe(0);
+        click('.primary-button'); expect(emitted).toHaveBeenCalledOnce(); expect(emitted).toHaveBeenCalledWith('confirm', 'F9');
+    });
+    it.each(['', 'none'])('旧草稿为 %s 时，修饰键释放不自动清除、确认或结束录制', async saved => {
+        await mount(saved); click('.hotkey-input-field'); await settle();
+        const input = doc.querySelector('.hotkey-input-field')!;
+        handlers.get(input)!.onKeydown(key('Control', {ctrlKey: true})); handlers.get(input)!.onKeyup(key('Control'));
+        vi.advanceTimersByTime(100); await settle();
+        expect(state.isRecording).toBe(true); expect(state.currentHotkey).toBe(saved); expect(state.canConfirm).toBe(false);
+        expect(doc.querySelector('.primary-button')!.hasAttribute('disabled')).toBe(true); state.handleConfirm();
+        expect(emitted).not.toHaveBeenCalled(); expect(vi.getTimerCount()).toBe(0);
+        click('.secondary-button'); await settle();
+        expect(props.modelValue).toBe(false); expect(props.currentValue).toBe(saved); expect(state.currentHotkey).toBe(saved);
+        expect(emitted).toHaveBeenCalledWith('cancel'); expect(emitted).toHaveBeenCalledWith('visible', false);
+        expect(emitted.mock.calls.some(([kind]) => kind === 'confirm')).toBe(false);
+    });
+    it('仅修饰键尚未完成时，显式预设和清除仍结束录制并取消旧计时器', async () => {
+        await mount('F10'); click('.hotkey-input-field'); await settle();
+        let input = doc.querySelector('.hotkey-input-field')!;
+        handlers.get(input)!.onKeydown(key('Control', {ctrlKey: true})); handlers.get(input)!.onKeyup(key('Control'));
+        vi.advanceTimersByTime(100); await settle(); expect(state.isRecording).toBe(true);
+        click('[aria-label="F9"]'); await settle();
+        expect(state.currentHotkey).toBe('F9'); expect(state.isRecording).toBe(false); expect(state.canConfirm).toBe(true);
+        expect(emitted).not.toHaveBeenCalled();
+        click('.hotkey-input-field'); await settle(); input = doc.querySelector('.hotkey-input-field')!;
+        handlers.get(input)!.onKeydown(key('Shift', {shiftKey: true})); handlers.get(input)!.onKeyup(key('Shift'));
+        expect(vi.getTimerCount()).toBe(1); click('.clear-button'); await settle();
+        expect(state.currentHotkey).toBe('none'); expect(state.isRecording).toBe(false); expect(vi.getTimerCount()).toBe(0);
+        vi.advanceTimersByTime(100); await settle(); expect(state.currentHotkey).toBe('none');
+        click('.primary-button'); expect(emitted).toHaveBeenCalledOnce(); expect(emitted).toHaveBeenCalledWith('confirm', 'none');
+    });
+});
+
+
+describe('修饰键释放后的计时窗口与组合释放顺序', () => {
+    it('松开 Ctrl 后 100ms 内按裸 F9，不继承已释放的 Ctrl 或确认旧 F10', async () => {
+        await mount('F10'); click('.hotkey-input-field'); await settle();
+        const input = doc.querySelector('.hotkey-input-field')!;
+        handlers.get(input)!.onKeydown(key('Control', {ctrlKey: true})); handlers.get(input)!.onKeyup(key('Control'));
+        expect(state.pressedKeys.size).toBe(0); expect(vi.getTimerCount()).toBe(1);
+        vi.advanceTimersByTime(50); await settle();
+        expect(state.currentHotkey).toBe('F10'); expect(state.isRecording).toBe(true); expect(state.canConfirm).toBe(false);
+        expect(doc.querySelector('.hotkey-status')).toBeNull(); expect(doc.querySelector('.primary-button')!.hasAttribute('disabled')).toBe(true);
+        state.handleConfirm(); expect(emitted).not.toHaveBeenCalled();
+        handlers.get(input)!.onKeydown(key('F9')); handlers.get(input)!.onKeyup(key('F9'));
+        expect([...state.pressedKeys]).toEqual(['f9']); expect(vi.getTimerCount()).toBe(1);
+        vi.advanceTimersByTime(100); await settle();
+        expect(state.currentHotkey).toBe('F9'); expect(state.isRecording).toBe(false); expect(state.canConfirm).toBe(true);
+        expect(doc.querySelector('.hotkey-display')?.textContent).toBe('F9'); expect(vi.getTimerCount()).toBe(0);
+        click('.primary-button'); expect(emitted).toHaveBeenCalledOnce(); expect(emitted).toHaveBeenCalledWith('confirm', 'F9');
+    });
+    it.each(['modifier-first', 'regular-first'] as const)('已有普通键时 %s 释放，完整保留真实录下的 Ctrl+F9', async order => {
+        await mount('F10'); click('.hotkey-input-field'); await settle();
+        const input = doc.querySelector('.hotkey-input-field')!;
+        handlers.get(input)!.onKeydown(key('Control', {ctrlKey: true})); handlers.get(input)!.onKeydown(key('F9', {ctrlKey: true}));
+        const first = order === 'modifier-first' ? key('Control') : key('F9', {ctrlKey: true});
+        const last = order === 'modifier-first' ? key('F9') : key('Control');
+        handlers.get(input)!.onKeyup(first);
+        expect([...state.pressedKeys]).toEqual(['ctrl', 'f9']); expect(vi.getTimerCount()).toBe(1);
+        vi.advanceTimersByTime(50); await settle();
+        expect(state.isRecording).toBe(true); expect(state.canConfirm).toBe(false); expect(state.currentHotkey).toBe('F10');
+        handlers.get(input)!.onKeyup(last); expect([...state.pressedKeys]).toEqual(['ctrl', 'f9']); expect(vi.getTimerCount()).toBe(1);
+        vi.advanceTimersByTime(100); await settle();
+        expect(state.currentHotkey).toBe('Ctrl+F9'); expect(state.isRecording).toBe(false); expect(state.canConfirm).toBe(true);
+        expect(doc.querySelector('.hotkey-display')?.textContent).toBe(state.displayHotkey); expect(vi.getTimerCount()).toBe(0);
+        click('.primary-button'); expect(emitted).toHaveBeenCalledOnce(); expect(emitted).toHaveBeenCalledWith('confirm', 'Ctrl+F9');
+    });
+    it('旧释放计时器遇到新按住的修饰键仍继续录制，后续普通键使用实时修饰键状态', async () => {
+        await mount('F10'); click('.hotkey-input-field'); await settle();
+        const input = doc.querySelector('.hotkey-input-field')!;
+        handlers.get(input)!.onKeydown(key('Control', {ctrlKey: true})); handlers.get(input)!.onKeyup(key('Control'));
+        vi.advanceTimersByTime(50); handlers.get(input)!.onKeydown(key('Alt', {altKey: true}));
+        expect([...state.pressedKeys]).toEqual(['alt']); vi.advanceTimersByTime(50); await settle();
+        expect(state.isRecording).toBe(true); expect(state.currentHotkey).toBe('F10'); expect(state.canConfirm).toBe(false);
+        expect(state.pressedKeys.size).toBe(0); expect(vi.getTimerCount()).toBe(0); expect(emitted).not.toHaveBeenCalled();
+        handlers.get(input)!.onKeydown(key('F9', {altKey: true})); handlers.get(input)!.onKeyup(key('F9', {altKey: true}));
+        vi.advanceTimersByTime(100); await settle();
+        expect(state.currentHotkey).toBe('Alt+F9'); expect(state.isRecording).toBe(false); expect(state.canConfirm).toBe(true);
+        expect(vi.getTimerCount()).toBe(0); click('.primary-button');
+        expect(emitted).toHaveBeenCalledOnce(); expect(emitted).toHaveBeenCalledWith('confirm', 'Alt+F9');
+    });
+});
+
+it('业务冲突配置变化时即时更新确认按钮，不要求用户重录相同快捷键', async () => {
+    await mount('F10');
+    const validation = reactive({conflict: 'This shortcut is now occupied'});
+    props.validate = () => validation.conflict;
+    await settle();
+    expect(doc.querySelector('.primary-button')!.hasAttribute('disabled')).toBe(true);
+    expect(doc.querySelector('[role="alert"]')?.textContent).toBe(validation.conflict);
+    validation.conflict = '';await settle();
+    expect(doc.querySelector('.primary-button')!.hasAttribute('disabled')).toBe(false);
+    expect(doc.querySelector('[role="alert"]')).toBeNull();
+    click('.primary-button');expect(emitted).toHaveBeenCalledWith('confirm', 'F10');
+    props.validate = () => 'Replacement validation';await settle();
+    expect(doc.querySelector('.primary-button')!.hasAttribute('disabled')).toBe(true);
 });

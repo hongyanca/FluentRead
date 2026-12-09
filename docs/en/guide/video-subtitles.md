@@ -1,116 +1,66 @@
-# Video & meeting translation
+# Video & meeting captions
 
-Follow YouTube and X videos or Google Meet, Teams and Zoom web meetings with bilingual captions, using accessible captions provided by the platform.
+Display live bilingual captions across streaming sites, online courses, and web meetings, with offline AI speech transcription. Open from the **FluentRead player icon** or **Settings → Translation & Interaction → Video Subtitles**.
 
-<GuideVisual kind="video" en />
+<LiveDemo kind="video-live" en />
 
-## A video with subtitles
+## Quick start {#videos-with-captions}
 
-1. Make sure video subtitle translation is enabled.
-2. Open a YouTube or X video and find the FluentRead icon just before the fullscreen button. On X, it stays between picture-in-picture and fullscreen when controls reappear or fullscreen changes.
-3. Choose bilingual, translation-only, or original-only display.
+1. Confirm **Settings → Translation & Interaction → Video Subtitles → Translation & display** is on (enabled by default) and turn on native captions in the video player.
+2. Click the **FluentRead icon** in the player bar (usually beside CC or fullscreen).
+3. Pick **Bilingual**, **Translation**, or **Original**, or select **Off** to hide temporarily.
 
-FluentRead uses subtitle tracks or subtitle text provided by the page. It cannot guarantee translations where no subtitles are available. The subtitle translation service follows the webpage service by default; you can select a separate service in video translation settings.
+### Listening shortcut
 
-<details class="guide-details">
-<summary>Caption timing and pretranslation</summary>
+Enable **Caption mode shortcut** under **Settings → Translation & Interaction → Video Subtitles → Translation & display** (<kbd>Alt</kbd> + <kbd>M</kbd> / Mac <kbd>Option</kbd> + <kbd>M</kbd>, off by default; displays a brief toast even in fullscreen):
 
-When a YouTube or X subtitle timeline is available, FluentRead prioritizes the current caption and pretranslates up to eight distinct upcoming texts. The window normally covers the next 10 seconds for machine translation or 30 seconds for AI services, and expands for faster playback. Native tracks start prefetching as soon as they load. Repeated entries and expired captions do not consume upcoming slots, and seeking updates the prefetch window.
+- **Listening practice (`Off → Original → Bilingual`)**: Listen blind first, reveal the original, then check bilingual—reusing cached translations with zero extra API calls.
+- Also supports **Bilingual ↔ Original**, **Show ↔ Off**, and full four-state cycling.
 
-The subtitle menu also works in YouTube fullscreen. Prefetched originals and translations appear together in the same update. Previous translations clear when captions change, disappear, or you seek. At startup, after seeking to an untranslated position, or while the service is still responding, the original remains available; the translation is added only while its caption is still current.
+## Supported platforms
 
-On X, bilingual lines always appear together. A caption without a ready translation waits for the matching result while playback continues; expired results are discarded. Original-only mode displays immediately. If translation fails, the current original remains available and the menu offers a retry.
+| Category | Platforms & highlights |
+| --- | --- |
+| Streaming & video | YouTube (human captions first), Bilibili (standard / multi-P / PGC), Netflix, Prime Video, Disney+, TED, Vimeo, X |
+| Online courses | Udemy (auto-attaches across lessons), Coursera, edX (with sentence study & export) |
+| Web meetings | Google Meet, Microsoft Teams, Zoom Web (`/wc/`) — translates live platform captions without recording or cloud transcription |
+| Missing captions & local files | X, Bilibili, standard HTML media, and local audio/video via in-browser Whisper or local Qwen3 ASR |
 
-When X provides a readable native subtitle track, incoming subtitle fragments preserve the current captions and completed translations, avoiding flicker from repeated source changes near the start of playback.
+<span id="meeting-and-human-captions"></span>
 
-For YouTube rolling captions, FluentRead matches the newly appearing sentence and playback time to prefetched translations without waiting for the previous line to scroll away. When no subtitle timeline is available, it also submits text during continuous updates. Translation speed still depends on the selected service.
+## Offline transcription {#html-audio-and-video}
 
-To correct captions that are late or early, open **Subtitle timing** in the FluentRead menu on the playback page and click **0.5 s earlier / 0.5 s later**. Negative values advance subtitles; positive values delay them, up to ±10 seconds. **Reset timing** returns to zero. The setting is saved for subsequent videos and moves both subtitle lines together. Playback position and downloaded subtitle timestamps stay unchanged. The menu indicates when timing adjustment is unavailable.
+<span id="local-audio-and-video"></span>
 
-</details>
+When no native captions exist, audio is decoded and transcribed locally in your browser without uploading tracks:
 
-<details class="guide-details">
-<summary>An X video without subtitles</summary>
+1. **Web videos without captions**: Open the FluentRead menu on X, Bilibili, or standard HTML media and manually click **Generate AI captions** (never auto-records; up to 20 min direct decode, 1× live capture for streams).
+2. **Local audio/video files**: Open **Settings → Translation & Interaction → Video Subtitles → Local AI subtitles → Local offline transcription** and drop `.mp4`, `.webm`, `.mp3`, `.m4a`, `.wav`, `.ogg`, or `.flac` (up to 200 MB / 20 min) to transcribe offline, loop sentences, and export.
 
-## An X video without subtitles
+## Styling & export {#appearance-and-saving-captions}
 
-The desktop Chrome / Edge extension can try local AI transcription:
+- **Live appearance preview**: Adjust font size, outline, colors, position, and bilingual order under **Settings → Translation & Interaction → Video Subtitles → Subtitle appearance**.
+- **Timing offset (`±10 s`)**: Nudge captions in `±0.5 s` steps from the player menu when audio and captions drift.
+- **Export SRT / WebVTT / Markdown**: Click the download icon in the player menu to export Original, Translation, or merged Bilingual captions.
 
-1. Choose a speech model when generating subtitles or use **Subtitle options → Recognition model** in the player. Small is recommended for multiple languages, with an initial download of about 590 MB. Tiny (about 100 MB) and Base (about 150 MB) remain available for lighter devices. The model card in video settings shows a progress bar, percentage and downloaded size. Extra runtime files may be needed later.
-2. Return to the X player and choose to generate AI subtitles.
-3. Audio reading and recognition progress appear in the player menu. You can stop the job. Completed sentences appear while later windows are still being recognized, and translations are fetched near the playback position. The full timeline is cached and can be exported as SRT only after recognition succeeds; a later recognition failure clears the incomplete preview. Original-only mode does not request translations.
+## Speech models & study
 
-All three models support multiple languages. **Spoken language → Auto** detects the language again for every speech window, so later speech is not locked to the opening language. You can still specify a known single language. Existing model choices and downloads are preserved. Base and Small allow more decoding capacity for text and timestamps; Tiny keeps a shorter budget to limit poor long output. Repeated decoding output is retried once with stronger repetition controls; if it remains corrupt, the job reports an error rather than displaying or caching it.
+- **In-browser Whisper**: Manage models under **Settings → Translation & Interaction → Video Subtitles → Local AI subtitles**. **Small (~590 MB)** is recommended (Tiny ~100 MB and Base ~150 MB are also available), with an optional shared local folder across browsers.
+- **Local Qwen3 ASR (vLLM)**: Run `vllm serve Qwen/Qwen3-ASR-1.7B --host 127.0.0.1 --port 8000` locally and connect to `http://127.0.0.1:8000` (loopback only).
+- **Phonetics & word highlight**: Optional romaji, Korean romanization, pinyin, and transliteration for Russian, Greek, Arabic, Hindi, and Thai, plus word-by-word progress highlights on YouTube and X.
+- **Full sentence study**: Click **Start sentence study** on videos with complete captions—press <kbd>←</kbd> / <kbd>→</kbd> to step sentences, <kbd>R</kbd> to loop, <kbd>Q</kbd> to pause at sentence end, request on-demand AI notes, or save timestamps to the [Learning center](/en/guide/vocabulary-book).
+- **Media limits**: DRM-protected streams and CORS-blocked audio cannot be decoded locally.
 
-The model selector keeps the current model selected. Cancel or press Escape to return without changing existing subtitles. Confirm to save the choice and recognize the video again; cached models do not need another download. Model selection is disabled during recognition or downloading. Completed sentences can appear as a preview while recognition continues, and export becomes available when the complete transcript is ready.
+## Troubleshooting
 
-Model status checks the complete file list in the local cache. If the browser removes some files, the download action becomes available again; confirming it reuses the remaining files and downloads the missing ones. A cache read failure is shown separately. Reopen settings or return to the page to check again.
+- **No captions showing**: Confirm the player's native captions are on; if none exist, click **Generate AI captions** in the FluentRead menu.
+- **Translation failed**: Original captions and timestamps stay intact—retry or switch providers without re-transcribing audio.
 
-Audio recognition runs locally; recognized subtitle text still goes to your translation service. Model downloads require a network connection. Processing depends on video length and your computer. Videos up to 20 minutes are supported; some formats or restricted media cannot be read.
-
-Model downloads try ModelScope first, then Hugging Face and two mirrors after connection or transfer failures. Existing files are reused. Speech models are downloaded separately from the extension package.
-
-Moving the pointer away and back, rebuilding playback controls, temporarily hiding the video, or attaching its thumbnail preserves the AI timeline and pending model request. A completed model download still starts recognition when the same video gains media metadata. A different media identity clears the previous video’s state.
-
-You can generate subtitles directly from the Home feed. FluentRead recovers loaded audio manifests for the current media without mixing other preloaded posts. It prefers the master playlist’s audio rendition and checks the initialization segment for an audio track before downloading media segments. Reading or decoding failures try alternate audio renditions and a lower bitrate complete MP4 belonging to the same video. Candidates come from loaded media and video metadata; the extension extracts only media URLs and bitrates. It requires a confirmed media identity before using metadata candidates. If audio remains unavailable, the menu suggests opening the post or refreshing the page and retrying. Switching videos clears the previous video’s error, progress and model prompt.
-
-Recognition skips digital silence and keeps quiet speech and short spoken tails. Long pauses do not cause the whole speech track to be skipped. Full recognition preserves recognized short phrases and continuations across windows. Trimming long silent edges preserves the original subtitle timing. Long videos prepare audio incrementally, retaining one active window and one waiting window; stopping releases the waiting audio. This does not filter all music or noise, or guarantee accuracy across accents, languages and specialist vocabulary.
-
-</details>
-
-<details class="guide-details">
-<summary>Display and download</summary>
-
-## Display and download
-
-Adjust subtitle size, background, position, and width in video appearance settings. X subtitles stay within the video picture, with long lines wrapping inside portrait videos. Their position updates when the player resizes or enters fullscreen, and they try to avoid visible playback controls.
-
-Use the menu to show or hide subtitles and download them. Completed X transcripts are cached locally for a limited time, so reopening the same video usually avoids another transcription. The cached timeline is restored immediately, and bilingual lines appear together as each current translation becomes ready. The cache count refreshes when you return to video settings. Use re-recognition or clear the video cache to start fresh.
-
-</details>
-
-<details class="guide-details">
-<summary>Missing or inaccurate subtitles</summary>
-
-## Missing or inaccurate subtitles
-
-Check that subtitles are enabled and the video has a native track. For X AI subtitles, confirm the model download and use Auto when the spoken language is unknown or changes during the video.
-
-An empty transcription is a speech recognition result, separate from a translation failure. Try Small if you are using Tiny or Base. If Small is already selected, check for clear speech and retry. Use Auto when the spoken language is unknown. Audio without speech usually produces no readable subtitles.
-
-Recognition can mishear names or background audio, and translations can be wrong. Check important details against the original subtitles and audio.
-
-Open **Subtitle options → Regenerate this video** to bypass its saved subtitles without clearing other videos or downloading an already installed model again. Existing subtitles remain available until model confirmation. Translation failures keep the recognized original and timeline; use **Retry** to recover without repeating speech recognition.
-
-</details>
-
-<details class="guide-details">
-<summary>Supported platforms and default options</summary>
-
-FluentRead also reads captions in Udemy and Disney+ videos and in Teams, Zoom and Google Meet web meetings.
-
-Under **Video translation settings → General**, two options are enabled by default and saved automatically:
-
-- **Automatically enable bilingual meeting captions** attempts to enable available platform captions. You can disable this option and enable native captions yourself. Turning off video translation or hiding FluentRead captions restores the native display.
-- **Prefer human subtitles** uses readable human subtitle tracks in the target language on YouTube, Udemy and Disney+. Missing tracks, inaccessible tracks and gaps fall back to translating the original captions. The source track is preserved.
-
-Meeting support applies to browser web clients, including Zoom's `/wc/` client. The platform, host or account must permit captions. FluentRead does not enable recording or transcription and cannot provide speech captions when the platform supplies none. Teams caption activation follows its meeting More actions and Language and speech menus when available; enable captions manually if controls have changed.
-
-Udemy and Disney+ support uses displayed captions and available subtitle tracks. Their caption panel supports bilingual, translation only, original only, off and translation retry, including fullscreen. Track availability can depend on the player, account, region and content restrictions. This feature does not bypass access restrictions or generate audio captions for videos without subtitles.
-
-Read original subtitles and translations together on YouTube and X, or show just one language.
-
-The open subtitle menu stays available when X hides its playback controls. Switches, display modes, and AI subtitle status update as you use them. Click outside, use the close button, or press Esc to close it. Arrow keys move focus inside the menu without seeking the video.
-
-The compact X menu puts display modes first. **Subtitle options** contains timing, downloads, and regeneration; use the back arrow or Esc to return. The source line shows native captions, saved local subtitles, or AI subtitles. Native captions appear as **Loaded subtitles · N cues**. The count changes as the player loads captions and represents the currently loaded cues, rather than the video's final total. When none are detected, it explains how to proceed and disables empty downloads. Native captions take priority over automatically restored AI subtitles; explicitly generated AI captions keep their own timeline.
-
-</details>
-
-## Related guides
-
-- [All guides](/en/docs/)
-- [Troubleshooting](/en/guide/faq)
-
-## Settings preview
-
-Video appearance settings show a live sample on the left, with visibility, bilingual or single-language display, skins, size and position on the right. Both work areas have equal width and height on desktop. The compact preview card keeps a 16:9 video frame visible while you scroll through the controls. Narrow screens show the preview above the settings. Fine-tuning controls are directly visible. Hiding subtitles preserves your appearance and translation preferences. The example reads no video and sends no translation requests. X local recognition and model downloads remain in their own section.
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/vocabulary-book">Learning center →</a>
+    <a href="/en/config/translation-engines">Providers &amp; models →</a>
+    <a href="/en/guide/privacy">Privacy policy →</a>
+  </div>
+</div>

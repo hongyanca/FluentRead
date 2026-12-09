@@ -7,23 +7,17 @@
  */
 
 import {method, urls} from '@/src/core/config/constants';
-import {config} from '@/src/services/config/store';
 import {mergeCustomBody} from '@/src/core/config/customBody';
 import {services} from '@/src/core/config/catalog';
 import {resolveDoubaoSeedTranslationLanguage} from '@/src/core/config/doubaoSeedTranslation';
 import {currentConfiguredModel} from '@/src/services/translation/templates';
-import {getTranslationLanguages} from '@/src/services/translation/languages';
+import {getTranslationProviderLanguages, requireTranslationProviderConfig, observeTranslationHttpResponse, reportTranslationModelUsage, reportTranslationModelUsageFailure} from '@/src/services/translation/requestSnapshot';
 import {createHttpStatusError, readJsonResponse} from '@/src/platform/http/errors';
-import {abortErrorFromSignal, runtimeFetch} from '@/src/platform/http/runtime';
+import {abortErrorFromSignal, cancelUnreadResponseBody, createRuntimeAbortContext, runtimeFetch} from '@/src/platform/http/runtime';
+import {normalizeAiRequestTimeoutMs} from '@/src/core/config/aiRequestTimeout';
 import {appendOptionalBearer} from './auth';
-import {buildOpenAIApiEndpoint, readResponsesApiText} from './responses-api';
-import {
-    getTranslationProviderConfig,
-    reportTranslationModelUsage,
-    reportTranslationModelUsageFailure,
-    type TranslationProviderRequest,
-} from '@/src/services/translation/requestSnapshot';
-import type {TranslationProviderConfigSnapshot} from '@/src/services/translation/types';
+import {buildOpenAIApiEndpoint, isIncompleteResponsesApiPayload, readResponsesApiText} from './responses-api';
+import type {TranslationProviderConfigSnapshot, TranslationProviderRequest} from '@/src/services/translation/types';
 import {normalizeDeepSeekResponsesUsage as normalizeResponsesApiUsage} from './usage';
 
 /**
@@ -37,7 +31,7 @@ export function buildDoubaoSeedTranslationRequestBody(
     model: string,
     customBody?: unknown,
 ) {
-    return mergeCustomBody({
+    const merged = mergeCustomBody({
         model,
         input: [{
             role: 'user',
@@ -51,6 +45,8 @@ export function buildDoubaoSeedTranslationRequestBody(
             }],
         }],
     }, customBody);
+    delete (merged as Record<string, unknown>).stream_options;
+    return {...merged, stream: false};
 }
 
 /** 方舟只在 /responses 上提供翻译模型；用户填写的 chat/completions 代理地址会被改写。 */
@@ -76,6 +72,10 @@ async function translateSingle(
     const headers = new Headers({'Content-Type': 'application/json'});
     appendOptionalBearer(headers, current.token[service]);
 
+    // broker 数值是扣除排队/摘要后的预算；直接 provider 调用才使用冻结配置默认值。
+    const timeoutMs = typeof message.requestTimeoutMs === 'number' && Number.isFinite(message.requestTimeoutMs)
+        ? Math.max(1, Math.floor(message.requestTimeoutMs)) : normalizeAiRequestTimeoutMs(current.aiRequestTimeoutMs);
+    const abortContext = createRuntimeAbortContext(timeoutMs, message.abortSignal);
     const startedAt = Date.now();
     let attemptReported = false;
     try {
@@ -89,20 +89,36 @@ async function translateSingle(
                 configuredModel,
                 current.customBody?.[service],
             )),
-            signal: message.abortSignal,
+            signal: abortContext.signal,
         });
+        observeTranslationHttpResponse(message, response);
 
         if (!response.ok) {
             reportTranslationModelUsageFailure(message, undefined, startedAt, configuredModel, response.status);
             attemptReported = true;
+            cancelUnreadResponseBody(response);
             throw createHttpStatusError(response, '火山方舟翻译请求失败');
         }
 
-        const result = await readJsonResponse<any>(response, '火山方舟返回的不是有效 JSON');
-        if (message.abortSignal?.aborted) throw abortErrorFromSignal(message.abortSignal);
+        const result = await readJsonResponse<any>(response, '火山方舟返回的不是有效 JSON', abortContext.signal);
+        if (abortContext.signal.aborted) throw abortErrorFromSignal(abortContext.signal);
         const actualModel = typeof result?.model === 'string' && result.model.trim()
             ? result.model
             : configuredModel;
+        if (isIncompleteResponsesApiPayload(result)) {
+            const error = Object.assign(new Error('火山方舟 Responses 未完整完成，已拒绝部分输出'), {
+                kind: 'response', retryable: false, statusCode: response.status,
+            });
+            attemptReported = true;
+            reportTranslationModelUsage(message, {
+                ...normalizeResponsesApiUsage(result?.usage, actualModel),
+                startedAt,
+                durationMs: Math.max(0, Date.now() - startedAt),
+                outcome: 'error',
+                statusCode: response.status,
+            });
+            throw error;
+        }
         const text = readResponsesApiText(result);
         reportTranslationModelUsage(message, {
             ...normalizeResponsesApiUsage(result?.usage, actualModel),
@@ -115,23 +131,28 @@ async function translateSingle(
         if (!text.trim()) throw new Error('火山方舟返回数据格式异常：缺少 Responses API 输出文本');
         return text;
     } catch (error) {
+        const failure = abortContext.didTimeout()
+            ? Object.assign(new Error('当前翻译服务请求超时，请稍后重试。'), {name: 'TimeoutError', kind: 'timeout', retryable: true})
+            : error;
         if (!attemptReported) {
-            reportTranslationModelUsageFailure(message, error, startedAt, configuredModel);
+            reportTranslationModelUsageFailure(message, failure, startedAt, configuredModel);
         }
-        throw error;
+        throw failure;
+    } finally {
+        abortContext.cleanup();
     }
 }
 
 async function doubaoSeedTranslation(
     message: TranslationProviderRequest<string | string[]>,
 ): Promise<string | string[]> {
-    const current = getTranslationProviderConfig(message, config);
+    const current = requireTranslationProviderConfig(message);
     const service = message.serviceOverride || services.doubao;
     if (message.abortSignal?.aborted) throw abortErrorFromSignal(message.abortSignal);
     const configuredModel = currentConfiguredModel(current, service, message.modelOverride);
     if (!configuredModel) throw new Error('模型尚未配置，请前往设置页面进行检查。');
 
-    const {sourceLanguage, targetLanguage} = getTranslationLanguages(message);
+    const {sourceLanguage, targetLanguage} = getTranslationProviderLanguages(message);
     const target = resolveDoubaoSeedTranslationLanguage(targetLanguage);
     if (!target) throw new Error('Doubao-Seed-Translation 不支持该目标语言，请更换目标语言或翻译模型');
     // 源语言留空即交给模型自动识别；未收录的源语言同样走自动识别，不阻断翻译。

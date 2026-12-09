@@ -1,18 +1,20 @@
 <div align="center">
 
-<img src="../assets/brand/icon-512.png" alt="FluentRead-流畅阅读" width="96" />
+<img src="../assets/brand/icon-512.png" alt="流畅阅读" width="96" />
 
-# FluentRead-流畅阅读
+# 流畅阅读
 
 **让语言更近，让世界更大。**
 
 一款开源的浏览器双语翻译插件。
 
-[安装](#安装) · [官网](https://read.thinkstu.com/) · [使用指南](https://read.thinkstu.com/guide/) · [隐私政策](https://read.thinkstu.com/guide/privacy) · [English](../README.md) · [LINUX DO 社区](https://linux.do) · [GPL-3.0](../LICENSE)
+[安装](#安装) · [官网](https://read.thinkstu.com/) · [使用指南](https://read.thinkstu.com/guide/) · [赞助合作](#企业与项目赞助) · [隐私政策](https://read.thinkstu.com/guide/privacy) · [English](../README.md) · [LINUX DO 社区](https://linux.do) · [GPL-3.0](../LICENSE)
 
 </div>
 
-FluentRead 支持在原网页中对照阅读原文与译文，并提供划词翻译、AI 阅读辅助、图片翻译、文档翻译和视频双语字幕。翻译卡片接入了 **DeepSeek Harness 会话内核的浏览器适配**，支持结合上下文解释选中文字并连续追问。
+流畅阅读是一款开源、注重隐私的全场景浏览器阅读、翻译与语言学习工作台。除在原网页中对照阅读原文与译文外，还完整覆盖本地离线 AI 模型、PaddleOCR + LaMa 漫画与图片翻译、17 种格式文档翻译（含扫描版 PDF OCR）、视频与会议双语字幕（支持本地 Whisper / Qwen3-ASR 离线转写）、离线词典与 AnkiConnect / 「再次遇见」复习闭环、写作助手、端到端加密云同步以及全局命令面板。
+
+我们从 2024 年 1 月开始开发流畅阅读。从那时起，流畅阅读始终保持开源，并免费向用户提供。
 
 <div align="center">
 
@@ -24,50 +26,54 @@ FluentRead 支持在原网页中对照阅读原文与译文，并提供划词翻
 
 </div>
 
-[![FluentRead 网页双语对照效果](../docs/public/screenshots/translation.webp)](../docs/public/screenshots/translation.webp)
+<table align="center"><tr><td>
+<a href="../docs/public/screenshots/translation.webp"><img src="../docs/public/screenshots/translation.webp" alt="流畅阅读网页双语对照效果" width="600" /></a>
+</td></tr></table>
 
 ## 主要功能
 
 | 功能 | 说明 |
 | --- | --- |
-| 网页翻译 | 全文双语对照、悬浮翻译与划词翻译，支持恢复原文和网站自动翻译规则。 |
-| AI 翻译卡片 | 解释含义、分析句子、说明用法与生成练习，支持上下文参考和连续追问。 |
-| 学习中心 | 收藏单词、短语和句子，保留原文语境，支持学习与复习。 |
-| 图片与圈选翻译 | 识别网页图片或选定区域中的文字，并显示可复制的译文。 |
-| 文档翻译 | 支持 PDF、ePub、DOCX 等格式，提供双语阅读、译文校订与文件导出。 |
-| 视频字幕 | 支持 YouTube 和 X 双语字幕；部分 X 视频可通过本地模型生成 AI 字幕。 |
-| 翻译服务与设置 | 支持免费翻译服务、DeepL、AI 服务和本地 Ollama，可配置术语库、译文样式、快捷键及菜单栏布局。 |
+| 网页翻译与智能高亮 | 全文双语对照与仅译文模式、悬浮/划词/局部区域翻译、原文恢复、网站专属适配规则，以及零下载纯本地跨段 TF-IDF 智能高亮。 |
+| 全局命令面板与场景引导 | 在任意网页按 `Alt+K`（可自定义）打开命令面板，支持中文、英文与拼音模糊检索；内置 5 大使用场景预设（学术科研、程序员/技术文档、语言学习、追剧与漫画、跨境办公）一键无损配置。 |
+| 本地离线 AI 与丰富引擎 | 支持免费引擎、DeepL、OpenAI / Claude / Gemini / DeepSeek、本地 Ollama / LM Studio 与浏览器端离线模型；提供术语库、自定义提示词、译文样式与 8 种界面语言（简体中文、繁體中文、English、日本語、한국어、Français、Русский、Español）。 |
+| 漫画、图片与圈选翻译 | 集成 PaddleOCR 文字检测与 LaMa 背景修复，支持漫画连续翻译、网页图片翻译以及屏幕区域圈选识别与复制。 |
+| 17 种格式文档翻译 | 支持 PDF（含扫描版 PDF OCR 识别）、ePub、DOCX、PPTX、Markdown、HTML、TXT、SRT/VTT/ASS 字幕等 17 种格式，支持双语对照阅读、逐段校订与多格式导出。 |
+| 视频与会议字幕 + 本地 ASR | 支持 YouTube、X、B 站及在线会议双语字幕；无原生字幕时可调用本地 Whisper 或 Qwen3-ASR 模型离线生成 AI 字幕。 |
+| AI 阅读卡片与学习闭环 | 结合段落语境解释含义、拆解句式并连续追问；内置离线词典、单词本、AnkiConnect 同步与「再次遇见」网页重现复习机制。 |
+| 写作助手与隐私脱敏 | 在网页输入框内直接翻译、润色与改写，并在发送云端翻译前自动识别与脱敏敏感隐私内容。 |
+| 端到端加密云同步与多端生态 | 支持 Google Drive 与 WebDAV 端到端加密配置备份；覆盖 Chrome、Edge、Firefox、Safari、油猴脚本，并提供 Obsidian、Zotero、Thunderbird [第三方集成](../integrations/)。 |
 
 各功能的使用方法与支持范围见[使用指南](https://read.thinkstu.com/guide/)。AI 讲解需要配置可用的 AI 服务；第三方服务的费用与可用性由服务商决定。
 
-## DeepSeek Harness
-
-翻译卡片采用 DeepSeek Harness 会话内核中会话事件与消息组织部分的浏览器适配，由 FluentRead 连接网页选区、允许参考的段落、模型服务和本地阅读记录。支持选择不同 AI 服务与模型，并提供可选的学习记忆。
-
-该适配用于选区阅读辅助。全文、悬浮和普通划词翻译使用各自的翻译流程。接入范围和上游来源见[内核集成说明](../docs/reports/harness-embedding-map-20260905.md)，MIT 许可见[第三方声明](../public/third-party-notices/deepseek-harness-MIT.txt)。
-
-[翻译卡片使用指南](https://read.thinkstu.com/guide/deepseek-harness)
-
 ## 安装
 
-[Chrome](https://chromewebstore.google.com/detail/djnlaiohfaaifbibleebjggkghlmcpcj) · [Edge](https://microsoftedge.microsoft.com/addons/detail/kakgmllfpjldjhcnkghpplmlbnmcoflp) · [Firefox](https://addons.mozilla.org/zh-CN/firefox/addon/%E6%B5%81%E7%95%85%E9%98%85%E8%AF%BB/) · [油猴脚本](https://greasyfork.org/zh-CN/scripts/482986)
+[Chrome](https://chromewebstore.google.com/detail/djnlaiohfaaifbibleebjggkghlmcpcj) · [Edge](https://microsoftedge.microsoft.com/addons/detail/kakgmllfpjldjhcnkghpplmlbnmcoflp) · [Firefox](https://addons.mozilla.org/zh-CN/firefox/addon/%E6%B5%81%E7%95%85%E9%98%85%E8%AF%BB/) · [Safari](../docs/maintainers/releases.md#本地打包) · [油猴脚本](https://greasyfork.org/zh-CN/scripts/482986) · [第三方集成（Obsidian / Zotero / Thunderbird）](../integrations/)
 
 1. 安装扩展并刷新需要翻译的网页。
-2. 打开 FluentRead，选择目标语言。源语言默认为自动检测，也可手动指定。
-3. 点击“翻译页面”。划词翻译及其他功能可在设置中开启。
+2. 打开流畅阅读，选择界面语言（支持含简繁中文在内的 8 种语言），可按需一键应用使用场景预设（学术科研、程序员、语言学习、追剧与漫画、跨境办公）。
+3. 点击“翻译页面”，或随时按 `Alt+K` 呼出全局命令面板快速操作。
 
 各浏览器商店的版本更新可能存在时间差。油猴脚本提供核心网页翻译能力；完整支持范围见[安装指南](https://read.thinkstu.com/guide/getting-started)。
 
+## 企业与项目赞助
+
+项目目前主要由个人支持，每月投入数百美元用于项目维护。我们相信，流畅阅读能为世界带来更多美好。
+
+感谢 [**哔哩哔哩 Index-Translate**](https://index-translate.bilibili.com/) 成为流畅阅读的首位赞助伙伴。
+
+[成为赞助伙伴](https://read.thinkstu.com/guide/support#sponsorship) · [邮件联系](mailto:a1914493943@gmail.com?subject=FluentRead%20sponsorship) · [添加微信](https://read.thinkstu.com/support/wechat-contact.jpg)
+
 ## 本地开发
 
-环境要求：Node.js 20 或以上、pnpm 9。
+按 `.nvmrc` 和 `package.json` 的 `packageManager` 字段分别安装 Node.js 和 pnpm。首次运行 `pnpm install --frozen-lockfile` 安装依赖。
 
-```sh
-pnpm install --frozen-lockfile
-pnpm dev
-```
+- `pnpm dev` 启动本地开发。
+- `pnpm zip` 构建并打包 Chrome 扩展。
 
-`pnpm build` 构建 Chrome 扩展，`pnpm compile` 执行类型检查，`pnpm docs:build` 构建官网。架构与测试约定见[架构说明](../docs/architecture.md)和[测试说明](../docs/testing.md)。
+[扩展源码](../src/) · [第三方集成](../integrations/) · [文档源码](../docs/) · [组件预览](../docs/development/storybook/) · [测试](../tests/)
+
+[其他浏览器打包](../docs/maintainers/releases.md#本地打包)
 
 ## 贡献与反馈
 
@@ -79,7 +85,7 @@ pnpm dev
 
 ## 支持项目
 
-FluentRead 是一个开源项目，其持续开发离不开社区的慷慨支持。可以通过微信赞赏或 Ko-fi 自愿赞赏。
+流畅阅读是一个开源项目，其持续开发离不开社区的慷慨支持。可以通过微信赞赏或 Ko-fi 自愿赞赏。
 
 <table>
 <tr><th>微信赞赏</th><th>Ko-fi · 国际支持</th></tr>
@@ -91,12 +97,12 @@ FluentRead 是一个开源项目，其持续开发离不开社区的慷慨支持
 
 ## 致谢
 
-FluentRead 的成长离不开开源社区。感谢以下项目及其贡献者的开放与分享：
+流畅阅读的成长离不开开源社区。感谢以下项目及其贡献者的开放与分享：
 
 - [陪读蛙](https://github.com/mengxi-ream/read-frog)
 - [简约翻译](https://github.com/fishjar/kiss-translator)
 - [Duo Translator](https://github.com/linuxscreen/duo-translator)
-- [InfoLens](https://github.com/dqy08/InfoLens) —— 智能高亮的设计参考了它的意外度热力图思路（Apache-2.0）
+- [InfoLens](https://github.com/dqy08/InfoLens) —— 智能高亮的设计参考了它的热力图阅读辅助思路（Apache-2.0）
 
 <!-- contributors:start -->
 <a href="https://github.com/FluentRead/FluentRead/graphs/contributors">
@@ -112,10 +118,16 @@ FluentRead 的成长离不开开源社区。感谢以下项目及其贡献者的
 </a>
 <!-- contributors:end -->
 
-感谢每一位为 FluentRead 做出贡献的朋友，包括许多未能在此一一列出的人；也感谢每一位用户包容这个仍不完美的产品。希望与你们一起，为这个世界带来更多美好。
+感谢每一位为流畅阅读做出贡献的朋友，包括许多未能在此一一列出的人；也感谢每一位用户包容这个仍不完美的产品。希望与你们一起，为这个世界带来更多美好。
 
 ## 许可证与隐私
 
-FluentRead 按 [GPL-3.0](../LICENSE) 开源发布，第三方组件的来源与许可见[第三方声明](../public/third-party-notices/)。
+流畅阅读按 [GPL-3.0](../LICENSE) 开源发布，第三方组件的来源与许可见[第三方声明](../public/third-party-notices/)。
 
-设置和学习记录默认保存在本机，云端翻译由所选服务处理。Google Drive 配置同步（Chrome 测试功能）可将完整配置（含服务凭据）备份到自己的云盘，不包含单词本、聊天记录和用量统计。权限、加密及删除方式见[隐私政策](https://read.thinkstu.com/guide/privacy)。
+设置和学习记录默认保存在本机，云端翻译由所选服务处理。云同步备份支持 Google Drive（Chrome 测试功能）与 WebDAV，可将完整配置（含服务凭据）加密备份到你自己的云盘或服务器，不包含单词本、聊天记录和用量统计。权限、加密及删除方式见[隐私政策](https://read.thinkstu.com/guide/privacy)。
+
+## Star 历史
+
+<table align="center"><tr><td>
+<a href="https://star-history.com/#FluentRead/FluentRead&amp;Date"><img src="https://api.star-history.com/svg?repos=FluentRead/FluentRead&amp;type=Date" alt="FluentRead Star 历史图表" width="600" /></a>
+</td></tr></table>

@@ -1,4 +1,5 @@
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi, type Mock} from 'vitest';
+import {createHash} from 'node:crypto';
 import {parseHTML} from 'linkedom';
 import {toRaw} from 'vue';
 
@@ -22,14 +23,19 @@ vi.mock('@/src/services/config/store', async () => {
 });
 import {createImageTranslationFailure} from '@/src/features/image-translation/failure';
 import {config as settings} from '@/src/services/config/store';
-import {mountImageTranslator, unmountImageTranslator, toggleContextMenuImage, toggleMangaTranslation, subscribeMangaTranslation} from '@/src/features/image-translation/content/runtime';
-import {registerAllUiLanguageBundles} from '@/src/core/i18n/bundles';
+import {mountImageTranslator, unmountImageTranslator, toggleContextMenuImage, toggleMangaTranslation, subscribeMangaTranslation, setMangaPeekOriginal, getMangaReadingCandidates, readMangaReadingCandidate, observeMangaReadingCandidate, registerMangaReadingOverlayHost} from '@/src/features/image-translation/content';
+import type {MangaTranslationStatus} from '@/src/features/image-translation/content/mangaSession';
+import {registerAllUiLanguageBundles} from './helpers/uiLanguageBundles';
 import * as controlsModule from '@/src/features/image-translation/content/controls';
+import {getImageData, registerMangaReadingOpener, retryFailedMangaTranslation} from '@/src/features/image-translation/content/runtime';
+import {importMangaModel,MANGA_OCR_CACHE,MANGA_TEXT_SEGMENTATION_ASSET} from '@/src/features/image-translation/services/mangaOcrAssets';
+import {createVirtualModelResponsePort,virtualModelBuffer} from './helpers/virtualModelResponse';
 
 // 本文件断言非中文界面文案；扩展运行时按需加载，测试中一次注册全部语言资源包。
 registerAllUiLanguageBundles();
 
 const result = {image: 'data:image/png;base64,translated', lines: [{text: '完整译文', bbox: {x0: 0, y0: 0, x1: 100, y1: 20}, backgroundColor: '#fff'}]};
+const segmentationFallback={image:'',imageUnchanged:true as const,retryWhenSegmentationReady:true as const,lines:[{text:'完整译文',sourceText:'SOURCE',renderSkipped:true as const,bbox:{x0:0,y0:0,x1:20,y1:10},backgroundColor:'transparent'}]};
 const deferred = <T>() => {
     let resolve!: (value: T) => void;
     let reject!: (reason: unknown) => void;
@@ -37,9 +43,13 @@ const deferred = <T>() => {
     return {promise, resolve, reject};
 };
 const flush = async () => { for (let turn = 0; turn < 20; turn++) await Promise.resolve(); };
+const restoreAnimationPorts: Array<() => void> = [];
 
 function setup(bitmapSize = {width:400,height:200}) {
     const {document, window: domWindow} = parseHTML('<html><head><title>Image fixture</title></head><body><div id="clip"><img src="https://example.test/source.png" srcset="https://example.test/source.png 1x" /></div></body></html>');
+    const prototype = domWindow.Element.prototype, animationPort = Object.getOwnPropertyDescriptor(prototype, 'getAnimations');
+    Object.defineProperty(prototype, 'getAnimations', {configurable: true, value: () => []});
+    restoreAnimationPorts.push(() => {if (animationPort) Object.defineProperty(prototype, 'getAnimations', animationPort);else Reflect.deleteProperty(prototype, 'getAnimations');});
     const originalCreate = document.createElement.bind(document);
     const image = document.querySelector('img') as HTMLImageElement;
     // linkedom 尚不实现 CSSStyleDeclaration priority；保留真实样式序列化并补足浏览器的单属性优先级语义。
@@ -102,7 +112,8 @@ function setup(bitmapSize = {width:400,height:200}) {
         if (tag === 'img') decorateStyle(element as HTMLElement);
         if (tag === 'canvas') {
             const canvas = element as HTMLCanvasElement;
-            canvas.getContext = vi.fn(() => ({drawImage: draw, getImageData: vi.fn()})) as never;
+            decorateStyle(canvas);
+            canvas.getContext = vi.fn(() => ({drawImage: draw, clearRect: vi.fn(), getImageData: vi.fn(() => ({data: new Uint8ClampedArray(8 * 8 * 4).fill(255)}))})) as never;
             canvas.toDataURL = () => 'data:image/png;base64,source';
             canvas.toBlob = vi.fn((callback: BlobCallback) => {
                 if (autoEncode) callback(new Blob(['source'])); else pendingPng.push(callback);
@@ -112,8 +123,11 @@ function setup(bitmapSize = {width:400,height:200}) {
         return element;
     }) as never);
     const roots: ShadowRoot[] = [];
-    const originalAttach = domWindow.Element.prototype.attachShadow;
-    vi.spyOn(domWindow.Element.prototype, 'attachShadow').mockImplementation(function (this: Element, init: ShadowRootInit) {
+    const elementPrototype = domWindow.Element.prototype;
+    const previousAttach = elementPrototype.attachShadow;
+    if (vi.isMockFunction(previousAttach)) previousAttach.mockRestore();
+    const originalAttach = elementPrototype.attachShadow;
+    vi.spyOn(elementPrototype, 'attachShadow').mockImplementation(function (this: Element, init: ShadowRootInit) {
         const root = originalAttach.call(this, init);
         roots.push(root);
         return root;
@@ -144,8 +158,8 @@ function setup(bitmapSize = {width:400,height:200}) {
         addEventListener: vi.fn((name: string, callback: EventListener) => windowHandlers.set(name, callback)),
         removeEventListener: vi.fn((name: string) => windowHandlers.delete(name)),
     };
-    const observers: Array<{callback: MutationCallback; disconnect: ReturnType<typeof vi.fn>; observe: ReturnType<typeof vi.fn>}> = [];
-    const resizeObservers: Array<{callback: ResizeObserverCallback; disconnect: ReturnType<typeof vi.fn>; observe: ReturnType<typeof vi.fn>; unobserve: ReturnType<typeof vi.fn>}> = [];
+    const observers: Array<{callback: MutationCallback; disconnect: Mock; observe: Mock}> = [];
+    const resizeObservers: Array<{callback: ResizeObserverCallback; disconnect: Mock; observe: Mock; unobserve: Mock}> = [];
     vi.stubGlobal('MutationObserver', class {
         disconnect = vi.fn(); observe = vi.fn();
         constructor(public callback: MutationCallback) {observers.push(this);}
@@ -204,22 +218,230 @@ beforeEach(() => {
     vi.useFakeTimers();
     settings.imageTranslationMangaEnabled = true; settings.imageTranslationHoverEnabled = true; settings.imageTranslationContextMenuEnabled = true;
     settings.imageTranslationMangaCachePages = 12;
-    settings.imageTranslationOcrEngine = 'tesseract';
+    settings.imageTranslationOcrEngine = 'paddle';
     settings.imageTranslationMangaDownloadConfirmed = false;
     settings.imageTranslationMangaSites = [];
     settings.from = 'auto';
     settings.uiLanguage = 'zh-CN';
     settings.on = true; settings.disableImageTranslator = false; settings.to = 'zh-Hans'; settings.useCache = true;
     settings.theme = 'auto'; settings.modelThinking = {}; settings.system_role = {}; settings.user_role = {};
-    settings.imageTranslationService = ''; settings.service = 'google'; settings.model = {}; settings.customModel = {}; settings.customBody = {}; settings.proxy = {}; settings.customOpenAIProviders = []; settings.token = {};
+    settings.imageTranslationService = ''; settings.service = 'google'; settings.model = {}; settings.customModel = {}; settings.customBody = {}; settings.proxy = {}; settings.customOpenAIProviders = []; settings.compositeTranslationProviders = []; settings.token = {};
     client.translate.mockReset().mockResolvedValue(result);
     client.prepare.mockReset().mockResolvedValue(undefined);
     client.fetch.mockReset();
     client.settings.mockReset().mockResolvedValue({success: true});
 });
-afterEach(() => {unmountImageTranslator(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers();});
+afterEach(() => {unmountImageTranslator();while (restoreAnimationPorts.length) restoreAnimationPorts.pop()!(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers();});
 
 describe('图片翻译前台交互与生命周期', () => {
+    it.each(['original','bitmap'] as const)('缺CTD的%s回退先零OCR复用，离线导入后同图显式操作才重入一次',async kind=>{
+        settings.imageTranslationOcrEngine='paddle';
+        const asset=MANGA_TEXT_SEGMENTATION_ASSET,cache=new Map<string,Response>(),network=vi.fn();
+        vi.stubGlobal('fetch',network);vi.stubGlobal('Response',createVirtualModelResponsePort(Response));
+        vi.stubGlobal('crypto',{subtle:{digest:vi.fn(async()=>Uint8Array.from(asset.sha256.match(/../gu)!,part=>parseInt(part,16)).buffer)}});
+        vi.stubGlobal('caches',{open:async(name:string)=>{expect(name).toBe(MANGA_OCR_CACHE);return{put:async(key:string,value:Response)=>{cache.set(key,value);}};}});
+        client.settings.mockImplementation(async()=>({success:true,ready:true,inpaintingReady:false,segmentationReady:cache.has(asset.url),bytes:cache.has(asset.url)?asset.bytes:0}));
+        const interim={...result,image:'data:image/png;base64,temporary',retryWhenSegmentationReady:true};
+        client.translate.mockResolvedValueOnce(kind==='original'?segmentationFallback:interim);
+        const env=setup();env.hover();env.click();await flush();
+        const temporaryBitmap=env.bitmap();
+        expect(Boolean(temporaryBitmap)).toBe(kind==='bitmap');
+        expect(env.image.style.opacity==='0').toBe(kind==='bitmap');expect(client.settings).not.toHaveBeenCalled();
+        env.click();env.click();await flush();expect(client.translate).toHaveBeenCalledOnce();
+        await importMangaModel({name:asset.file,size:asset.bytes,arrayBuffer:async()=>virtualModelBuffer(asset.bytes)} as File);
+        expect(cache.has(asset.url)).toBe(true);expect(client.translate).toHaveBeenCalledOnce();
+        env.click();env.click();await flush();expect(client.translate).toHaveBeenCalledTimes(2);
+        const bitmap=env.bitmap();expect(bitmap).toBeTruthy();expect(bitmap).not.toBe(temporaryBitmap);expect(env.image.style.opacity).toBe('0');
+        expect(client.settings).toHaveBeenCalledWith({type:'fluentReadMangaModelStatus'});
+        expect(client.settings).toHaveBeenCalledTimes(2);env.click();env.click();await flush();
+        expect(env.bitmap()).toBe(bitmap);expect(client.translate).toHaveBeenCalledTimes(2);expect(client.settings).toHaveBeenCalledTimes(2);
+        expect(network).not.toHaveBeenCalled();
+    });
+    it('分割资源状态读取失败时仍能切回已生成的临时译图',async()=>{
+        client.translate.mockResolvedValueOnce({...result,retryWhenSegmentationReady:true});
+        const env=setup();env.hover();env.click();await flush();
+        const bitmap=env.bitmap();
+        expect(bitmap).toBeTruthy();
+        client.settings.mockRejectedValueOnce(new Error('model status unavailable'));
+        env.click();env.click();await flush();
+        expect(client.settings).toHaveBeenCalledOnce();
+        expect(client.translate).toHaveBeenCalledOnce();
+        expect(env.bitmap()).toBe(bitmap);
+        expect(env.button().dataset.phase).toBe('translated');
+    });
+    it.each(['bitmap','safe-fallback','unchanged-text'] as const)('可选资源不探测或失效已完成%s结果',async kind=>{
+        client.translate.mockResolvedValueOnce(kind==='bitmap'?result:kind==='safe-fallback'?{...segmentationFallback,retryWhenSegmentationReady:undefined}:{image:'',imageUnchanged:true,lines:[{...segmentationFallback.lines[0],text:'SOURCE',renderSkipped:undefined}]});
+        const env=setup();env.hover();env.click();await flush();const bitmap=env.bitmap();
+        env.click();env.click();await flush();expect(client.translate).toHaveBeenCalledOnce();expect(client.settings).not.toHaveBeenCalled();expect(env.bitmap()).toBe(bitmap);
+    });
+    it.each([false,true])('缺CTD当前结果的重复准备共用一次探测，缓存=%s',async useCache=>{
+        settings.useCache=useCache;settings.imageTranslationOcrEngine='paddle';client.translate.mockResolvedValue(segmentationFallback);
+        const create=controlsModule.createImageControls,port=vi.spyOn(controlsModule,'createImageControls').mockImplementation(actions=>create(actions));
+        const env=setup();env.hover();env.click();await flush();const pending=deferred<unknown>();client.settings.mockReturnValueOnce(pending.promise);
+        const actions=port.mock.calls[0][0];actions.onPrepare();actions.onPrepare();await flush();expect(client.settings).toHaveBeenCalledOnce();
+        pending.resolve({success:true,segmentationReady:false});await flush();expect(client.translate).toHaveBeenCalledOnce();expect(env.button().dataset.phase).toBe('translated');
+    });
+    it.each(['restore','source','language','title','unmount'] as const)('缺CTD探测在%s后迟到就绪不能重入旧图',async action=>{
+        client.translate.mockResolvedValueOnce(segmentationFallback);const env=setup();env.hover();env.click();await flush();env.click();
+        const pending=deferred<unknown>();client.settings.mockReturnValueOnce(pending.promise);env.click();await flush();expect(client.settings).toHaveBeenCalledOnce();
+        expect(env.roots[0].querySelector('.fr-image-reader')!.textContent).toContain('完整译文');
+        if(action==='restore')env.click();
+        if(action==='source'){env.image.src='https://example.test/changed.png';env.notify();}
+        if(action==='language')settings.to='fr';
+        if(action==='title')document.title='Changed while probing';
+        if(action==='unmount')unmountImageTranslator();
+        pending.resolve({success:true,segmentationReady:true});await flush();
+        expect(client.translate).toHaveBeenCalledOnce();expect(env.bitmap()).toBeFalsy();expect(env.image.style.opacity).not.toBe('0');
+    });
+    it.each([['ordinary','ready'],['ordinary','absent'],['ordinary','error'],['global','ready'],['global','absent'],['global','error']] as const)('缺CTD探测期间关闭%s后迟到%s不启动或重显普通图结果',async(mode,reply)=>{
+        settings.imageTranslationMangaEnabled=true;client.translate.mockResolvedValueOnce(segmentationFallback);
+        const env=setup();env.hover();env.click();await flush();env.click();
+        const pending=deferred<unknown>();client.settings.mockReturnValueOnce(pending.promise);env.click();await flush();
+        if(mode==='ordinary')settings.disableImageTranslator=true;else settings.on=false;
+        await flush();
+        if(reply==='error')pending.reject(new Error('late status failed'));else pending.resolve({success:true,segmentationReady:reply==='ready'});
+        await flush();expect(client.translate).toHaveBeenCalledOnce();expect(env.image.style.opacity).not.toBe('0');expect(env.bitmap()).toBeFalsy();
+        expect(env.button().dataset.phase).toBe('idle');expect(env.roots[0].querySelector<HTMLElement>('.fr-image-reader')!.hidden).toBe(true);
+        if(mode==='ordinary')settings.disableImageTranslator=false;else settings.on=true;
+        client.settings.mockResolvedValueOnce({success:true,segmentationReady:false});env.click();await flush();
+        expect(env.button().dataset.phase).toBe('translated');expect(client.translate).toHaveBeenCalledOnce();
+    });
+    it('缺CTD探测等待和失败时完整阅读入口可点击且面板可见，恢复原图后关闭',async()=>{
+        client.translate.mockResolvedValueOnce(segmentationFallback);const env=setup();env.hover();env.click();await flush();env.click();
+        const pending=deferred<unknown>();client.settings.mockReturnValueOnce(pending.promise);env.click();await flush();
+        const inspect=()=>env.roots[0].querySelector<HTMLButtonElement>('[aria-label="查看完整译文"]')!;
+        const reader=env.roots[0].querySelector<HTMLElement>('.fr-image-reader')!;
+        const assertReachable=()=>{
+            const button=inspect();expect(button.isConnected).toBe(true);expect(button.hidden).toBe(false);
+            for(let parent=button.parentElement;parent;parent=parent.parentElement){expect(parent.hidden).not.toBe(true);if(parent.tagName==='DETAILS')expect((parent as HTMLDetailsElement).open).toBe(true);}
+        };
+        assertReachable();env.dispatch(inspect(),'click');expect(reader.hidden).toBe(false);expect(reader.textContent).toContain('完整译文');
+        pending.reject(new Error('disk status failed'));await flush();
+        expect(env.button().dataset.phase).toBe('error');assertReachable();expect(reader.hidden).toBe(false);
+        env.dispatch(inspect(),'click');expect(reader.hidden).toBe(true);env.dispatch(inspect(),'click');expect(reader.hidden).toBe(false);
+        client.settings.mockResolvedValueOnce({success:true,segmentationReady:false});env.click();await flush();
+        expect(env.button().dataset.phase).toBe('translated');env.click();expect(reader.hidden).toBe(true);expect(inspect().hidden).toBe(true);
+    });
+    it('缺CTD探测在关闭再启用后新动作拥有状态，旧就绪回复不抢占新检查',async()=>{
+        client.translate.mockResolvedValueOnce(segmentationFallback);const env=setup();env.hover();env.click();await flush();env.click();
+        const old=deferred<unknown>(),current=deferred<unknown>();client.settings.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+        env.click();await flush();settings.disableImageTranslator=true;await flush();settings.disableImageTranslator=false;
+        env.click();env.click();await flush();expect(client.settings).toHaveBeenCalledTimes(2);
+        old.resolve({success:true,segmentationReady:true});await flush();expect(client.translate).toHaveBeenCalledOnce();expect(env.button().dataset.phase).toBe('loading');
+        current.resolve({success:true,segmentationReady:false});await flush();expect(client.translate).toHaveBeenCalledOnce();expect(env.button().dataset.phase).toBe('translated');expect(env.bitmap()).toBeFalsy();
+    });
+    it.each(['reject','reject-value','response-error','empty-error','undefined','missing','malformed'] as const)('缺CTD探测%s保留首因和阅读译文，下一次显式重试仍可恢复缓存',async fault=>{
+        client.translate.mockResolvedValueOnce(segmentationFallback);const env=setup();env.hover();env.click();await flush();env.click();
+        if(fault==='reject')client.settings.mockRejectedValueOnce(new Error('disk status failed'));
+        else if(fault==='reject-value')client.settings.mockRejectedValueOnce('disk status failed');
+        else client.settings.mockResolvedValueOnce(fault==='response-error'?{success:false,error:'disk status failed'}:fault==='empty-error'?{success:false,error:''}:fault==='undefined'?undefined:fault==='missing'?{success:true}:{success:true,segmentationReady:'true'});
+        env.click();await flush();expect(client.translate).toHaveBeenCalledOnce();expect(env.button().dataset.phase).toBe('error');
+        expect(env.roots[0].querySelector('[role="status"]')!.textContent).toContain(fault==='reject'||fault==='reject-value'||fault==='response-error'?'disk status failed':fault==='empty-error'||fault==='undefined'?'状态读取失败':'状态无效');
+        expect(env.roots[0].querySelector('.fr-image-reader')!.textContent).toContain('完整译文');
+        client.settings.mockResolvedValueOnce({success:true,segmentationReady:false});env.click();await flush();
+        expect(env.button().dataset.phase).toBe('translated');expect(client.translate).toHaveBeenCalledOnce();expect(env.image.style.opacity).not.toBe('0');
+    });
+    it('缺CTD探测超时结束等待，迟到就绪不启动管线且可重试',async()=>{
+        client.translate.mockResolvedValueOnce(segmentationFallback);const env=setup();env.hover();env.click();await flush();env.click();
+        const pending=deferred<unknown>();client.settings.mockReturnValueOnce(pending.promise);env.click();await flush();
+        await vi.advanceTimersByTimeAsync(15_000);expect(env.button().dataset.phase).toBe('error');
+        expect(env.roots[0].querySelector('[role="status"]')!.textContent).toContain('图片分割模型状态读取超时');
+        pending.resolve({success:true,segmentationReady:true});await flush();expect(client.translate).toHaveBeenCalledOnce();expect(env.bitmap()).toBeFalsy();
+        client.settings.mockResolvedValueOnce({success:true,segmentationReady:false});env.click();await flush();expect(env.button().dataset.phase).toBe('translated');
+    });
+    it('缺CTD探测等待中被其他图片挤出的结果重入缓存仍遵守六张上限',async()=>{
+        client.translate.mockResolvedValueOnce(segmentationFallback);const env=setup();env.hover();env.click();await flush();env.click();
+        const pending=deferred<unknown>();client.settings.mockReturnValueOnce(pending.promise);env.click();await flush();
+        const others:HTMLImageElement[]=[];
+        const toggle=(image:HTMLImageElement)=>{env.dispatch(image,'contextmenu');expect(toggleContextMenuImage(image.src)).toBe(true);};
+        for(let index=0;index<6;index++){
+            const image=addSecondHoverImage(env,env.image.getBoundingClientRect);image.src+=`?${index}`;others.push(image);
+            toggle(image);await flush();toggle(image);
+        }
+        expect(client.translate).toHaveBeenCalledTimes(7);pending.resolve({success:true,segmentationReady:false});await flush();
+        toggle(others[0]);await flush();expect(client.translate).toHaveBeenCalledTimes(8);
+    });
+    it.each([false,true])('普通Paddle保留原图结果在同状态重复触发时直接复用，缓存=%s',async cache=>{
+        settings.useCache=cache;settings.imageTranslationOcrEngine='paddle';
+        const create=controlsModule.createImageControls;
+        const port=vi.spyOn(controlsModule,'createImageControls').mockImplementation(actions=>create(actions));
+        client.translate.mockResolvedValue({image:'',imageUnchanged:true,lines:[{text:'你好',sourceText:'Hello',renderSkipped:true,bbox:{x0:0,y0:0,x1:20,y1:10},backgroundColor:'transparent'}]});
+        const env=setup();env.hover();env.click();await flush();const actions=port.mock.calls[0][0];
+        for(let index=0;index<3;index++){actions.onPrepare();await flush();}
+        expect(client.translate).toHaveBeenCalledOnce();expect(client.prepare).not.toHaveBeenCalled();
+        expect(env.button().dataset.phase).toBe('translated');expect(env.image.style.opacity).not.toBe('0');expect(env.bitmap()).toBeFalsy();
+        env.image.src='https://example.test/new-source.png';env.dispatch(env.image,'load');actions.onPrepare();await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['source','configuration'] as const)('普通Paddle真正空识别显示中性说明并保留原图，恢复缓存零额外OCR且%s变化失效',async change=>{
+        settings.imageTranslationOcrEngine='paddle';
+        client.translate.mockResolvedValue({image:'',imageUnchanged:true,lines:[]});
+        const env=setup();env.hover();env.click();await flush();
+        const expectEmpty=()=>{
+            expect(env.button().dataset.phase).toBe('translated');
+            expect(env.roots[0].querySelector('.fr-image-status')!.textContent).toContain('未检测到文字，已保留原图');
+            expect(env.image.style.opacity).not.toBe('0');expect(env.bitmap()).toBeFalsy();expect(env.decoded).toHaveLength(0);
+            expect(env.roots[0].querySelector('.fr-image-warning-button')).toBeNull();
+        };
+        expectEmpty();expect(client.translate).toHaveBeenCalledOnce();expect(client.prepare).not.toHaveBeenCalled();
+        env.click();expect(env.button().dataset.phase).toBe('idle');expect(env.image.style.opacity).not.toBe('0');
+        env.click();await flush();expectEmpty();expect(client.translate).toHaveBeenCalledOnce();
+        env.click();
+        if(change==='source') {env.image.src='https://example.test/empty-new-source.png';env.dispatch(env.image,'load');}
+        else {settings.to='fr';await flush();}
+        env.hover();env.click();await flush();expectEmpty();expect(client.translate).toHaveBeenCalledTimes(2);
+        expect(client.prepare).not.toHaveBeenCalled();
+    });
+
+    it('大尺寸原图全部保留时不加载缩放译图，提示可阅读且缓存恢复不重译', async () => {
+        client.translate.mockResolvedValueOnce({image:'',imageUnchanged:true,lines:[{text:'你好',sourceText:'Hello',renderSkipped:true,bbox:{x0:0,y0:0,x1:20,y1:10},backgroundColor:'transparent'}]});
+        const env=setup();Object.defineProperties(env.image,{naturalWidth:{value:6000,configurable:true},naturalHeight:{value:4000,configurable:true}});
+        env.hover();env.click();await flush();
+        expect(env.button().dataset.phase).toBe('translated');expect(env.bitmap()).toBeFalsy();expect(env.image.style.opacity).not.toBe('0');expect(env.decoded).toHaveLength(0);
+        const warning=env.roots[0].querySelector<HTMLButtonElement>('.fr-image-warning-button')!;
+        expect(warning.textContent).toBe('文字');
+        expect(warning.getAttribute('aria-label')).toBe('已识别文字，原图未改动 · 查看图片文字');
+        expect(env.button().textContent).toBe('关闭');
+        expect(env.button().getAttribute('aria-label')).toContain('关闭图片翻译提示');
+        env.dispatch(warning,'click');const reader=env.roots[0].querySelector<HTMLElement>('.fr-image-reader')!;
+        expect(reader.hidden).toBe(false);expect(reader.textContent).toContain('为保留原文，此译文未绘制到图片');
+        env.click();expect(env.image.style.opacity).not.toBe('0');env.click();await flush();
+        expect(env.image.style.opacity).not.toBe('0');expect(env.bitmap()).toBeFalsy();expect(client.translate).toHaveBeenCalledOnce();
+    });
+    it('关闭缓存时保留原图的结果可恢复且再次翻译不会复用旧结果',async()=>{
+        settings.useCache=false;
+        client.translate.mockResolvedValue({image:'',imageUnchanged:true,lines:[{text:'你好',sourceText:'Hello',renderSkipped:true,bbox:{x0:0,y0:0,x1:20,y1:10},backgroundColor:'transparent'}]});
+        const env=setup();env.hover();env.click();await flush();expect(env.button().dataset.phase).toBe('translated');
+        env.click();expect(env.image.style.opacity).not.toBe('0');env.click();await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);expect(env.bitmap()).toBeFalsy();expect(env.image.style.opacity).not.toBe('0');
+    });
+    it('普通图片所有文字均未变化时仍提供触屏可达的文字入口',async()=>{
+        client.translate.mockResolvedValueOnce({image:'',imageUnchanged:true,lines:[{text:'KEEP',sourceText:'KEEP',bbox:{x0:0,y0:0,x1:20,y1:10},backgroundColor:'transparent'}]});
+        const env=setup();env.hover();env.click();await flush();env.dispatch(env.image,'pointerout');
+        const warning=env.roots[0].querySelector<HTMLButtonElement>('.fr-image-warning-button')!;
+        expect(warning.textContent).toBe('文字');expect(warning.title).toContain('已识别文字，原图未改动');expect(warning.getAttribute('aria-label')).toContain('查看图片文字');
+        env.dispatch(warning,'click',true,{pointerType:'touch'});const reader=env.roots[0].querySelector<HTMLElement>('.fr-image-reader')!;
+        expect(reader.hidden).toBe(false);expect(reader.textContent).toContain('KEEP');
+        env.dispatch(warning,'click',true,{pointerType:'touch'});expect(reader.hidden).toBe(false);expect(env.image.style.opacity).not.toBe('0');
+        expect(client.translate).toHaveBeenCalledOnce();
+    });
+    it('保留原图的缓存遇到同 URL 重载或语言变化仍失效',async()=>{
+        client.translate.mockResolvedValue({image:'',imageUnchanged:true,lines:[{text:'你好',sourceText:'Hello',renderSkipped:true,bbox:{x0:0,y0:0,x1:20,y1:10},backgroundColor:'transparent'}]});
+        const env=setup();env.hover();env.click();await flush();env.click();
+        env.dispatch(env.image,'pointerout');vi.advanceTimersByTime(200);env.dispatch(env.image,'load');env.hover();env.click();await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);expect(env.image.style.opacity).not.toBe('0');
+        env.click();settings.to='fr';env.click();await flush();expect(client.translate).toHaveBeenCalledTimes(3);
+        expect(env.image.style.opacity).not.toBe('0');expect(env.bitmap()).toBeFalsy();
+    });
+    it('保留原图的结果在取消后迟到时不显示提示或文字',async()=>{
+        const noPaint={image:'',imageUnchanged:true as const,lines:[{text:'你好',sourceText:'Hello',renderSkipped:true as const,bbox:{x0:0,y0:0,x1:20,y1:10},backgroundColor:'transparent'}]};
+        const pending=deferred<typeof noPaint>();client.translate.mockReturnValueOnce(pending.promise);
+        const env=setup();env.hover();env.click();await flush();env.click();
+        pending.resolve(noPaint);await flush();
+        expect(env.button().dataset.phase).toBe('idle');expect(env.image.style.opacity).not.toBe('0');expect(env.bitmap()).toBeFalsy();
+        expect(env.roots[0].querySelector('.fr-image-warning-button')).toBeNull();
+    });
     it('打开宿主大图后撤下被遮挡的缩略译图与文字面板，关闭后复用同一译图', async () => {
         const env = setup(); env.hover(); env.click(); await flush();
         const bitmap = env.bitmap()!;
@@ -241,6 +463,174 @@ describe('图片翻译前台交互与生命周期', () => {
         expect(overlay.style.display).toBe('block');
         expect(env.image.style.opacity).toBe('0');
         expect(env.bitmap()).toBe(bitmap);
+        expect(client.translate).toHaveBeenCalledOnce();
+    });
+
+    it('关闭缓存时仍将当前译图交给点击打开的同源大图，切图立即归还原图', async () => {
+        settings.useCache = false;
+        const env = setup(); env.hover(); env.click(); await flush();
+        const thumbnail = env.bitmap()!;
+        const dialog = document.createElement('div'); dialog.setAttribute('role', 'dialog');
+        const preview = addSecondHoverImage(env, () => ({left: 0, top: 0, right: 800, bottom: 400, width: 800, height: 400} as DOMRect));
+        preview.src = env.image.src;
+        dialog.getBoundingClientRect = preview.getBoundingClientRect;
+        env.dispatch(env.image, 'click', true, {button: 0});
+        dialog.append(preview); document.body.append(dialog);
+        Object.assign(document, {elementsFromPoint: () => [preview, dialog, env.image]});
+        env.notify('', 'childList'); await flush(); env.runFrames(); env.runFrames();
+        const bitmaps = () => Array.from(env.roots[0].querySelectorAll<HTMLImageElement>('.fluent-read-image-translation-bitmap'));
+        expect(bitmaps().map(bitmap => bitmap.src)).toEqual([result.image, result.image]);
+        expect(bitmaps()[0]).toBe(thumbnail);
+        expect(thumbnail.parentElement?.style.display).toBe('none');
+        expect(preview.style.opacity).toBe('0');
+
+        preview.src = 'https://example.test/next.png';
+        env.notify();
+        expect(bitmaps()).toEqual([thumbnail]);
+        expect(preview.style.opacity).not.toBe('0');
+        dialog.remove();
+        Object.assign(document, {elementsFromPoint: () => [env.image]});
+        env.notify('', 'childList'); env.runFrames();
+        expect(thumbnail.parentElement?.style.display).toBe('block');
+        expect(client.translate).toHaveBeenCalledOnce();
+    });
+
+    it('等待查看器开场动画后一次性交接，透明手势层和同图节点替换不撤销译图', async () => {
+        const env = setup(); env.hover(); env.click(); await flush();
+        const dialog = document.createElement('div'); dialog.setAttribute('role', 'dialog');
+        const preview = addSecondHoverImage(env, env.image.getBoundingClientRect);
+        preview.src = env.image.src;
+        dialog.getBoundingClientRect = preview.getBoundingClientRect;
+        const gesture = document.createElement('div');
+        env.extraStyles.set(gesture, {position: 'absolute', backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none'});
+        const finished = deferred<void>();
+        const animation = {playState: 'running', finished: finished.promise, effect: {getComputedTiming: () => ({endTime: 200})}};
+        vi.spyOn(dialog, 'getAnimations').mockReturnValue([animation as unknown as Animation]);
+        env.dispatch(env.image, 'click', true, {button: 0});
+        dialog.append(preview, gesture); document.body.append(dialog);
+        Object.assign(document, {elementsFromPoint: () => [gesture, preview, dialog, env.image]});
+        env.notify('', 'childList'); await flush(); env.runFrames();
+        const previewBitmaps = () => Array.from(env.roots[0].querySelectorAll('.fluent-read-image-translation-bitmap'));
+        expect(env.decoded).toHaveLength(2);
+        expect(previewBitmaps()).toHaveLength(1);
+        expect(preview.style.opacity).not.toBe('0');
+        animation.playState = 'finished'; finished.resolve(); await flush(); env.runFrames();
+        expect(preview.style.opacity).not.toBe('0');
+        env.dispatch(preview, 'load'); env.runFrames();
+        expect(previewBitmaps()).toHaveLength(2);
+        expect(preview.style.opacity).toBe('0');
+        const translated = previewBitmaps()[1];
+
+        const replacement = addSecondHoverImage(env, preview.getBoundingClientRect);
+        replacement.src = preview.src;
+        preview.replaceWith(replacement);
+        Object.assign(document, {elementsFromPoint: () => [gesture, replacement, dialog, env.image]});
+        env.notify('', 'childList'); env.dispatch(replacement, 'load');
+        expect(previewBitmaps()).toHaveLength(2);
+        expect(previewBitmaps()[1]).toBe(translated);
+        expect(replacement.style.opacity).toBe('0');
+        expect(client.translate).toHaveBeenCalledOnce();
+    });
+
+    it.each(['same aspect', 'cropped', 'load error'] as const)('大图切换同媒体地址时复核最终像素比例和加载结果（%s）', async outcome => {
+        const env = setup();
+        Object.defineProperty(document, 'location', {value: {hostname: 'x.com'}});
+        const small = 'https://pbs.twimg.com/media/sample?format=jpg&name=small';
+        const large = 'https://pbs.twimg.com/media/sample?format=jpg&name=large';
+        env.image.src = small; env.hover(); env.click(); await flush();
+        const dialog = document.createElement('div'); dialog.setAttribute('role', 'dialog');
+        const preview = document.createElement('img'); preview.src = small;
+        let complete = true, height = 400;
+        Object.defineProperties(preview, {currentSrc: {get: () => preview.src}, complete: {get: () => complete},
+            naturalWidth: {value: 800}, naturalHeight: {get: () => height}});
+        preview.getBoundingClientRect = dialog.getBoundingClientRect = env.image.getBoundingClientRect;
+        env.dispatch(env.image, 'click', true, {button: 0});
+        dialog.append(preview); document.body.append(dialog);
+        Object.assign(document, {elementsFromPoint: () => [preview, dialog]});
+        env.notify('', 'childList'); env.dispatch(preview, 'load'); await flush(); env.runFrames();
+        expect(preview.style.opacity).toBe('0');
+
+        complete = false; preview.src = large;
+        env.notify('src');
+        expect(preview.style.opacity).toBe('0');
+        complete = true; height = outcome === 'cropped' ? 800 : 400;
+        env.dispatch(preview, outcome === 'load error' ? 'error' : 'load');
+        if (outcome === 'same aspect') {
+            expect(preview.style.opacity).toBe('0');
+            // 同地址的下一次真正重载不能被当成上一轮尺寸升级。
+            env.dispatch(preview, 'load');
+        }
+        expect(preview.style.opacity).not.toBe('0');
+        expect(client.translate).toHaveBeenCalledOnce();
+    });
+
+    it('大图译图解码期间切换配置时保留查看器原图', async () => {
+        const env = setup(); env.hover(); env.click(); await flush();
+        const dialog = document.createElement('div'); dialog.setAttribute('role', 'dialog');
+        const preview = addSecondHoverImage(env, env.image.getBoundingClientRect);
+        preview.src = env.image.src;
+        dialog.getBoundingClientRect = preview.getBoundingClientRect;
+        env.setAutoDecode(false);
+        env.dispatch(env.image, 'click', true, {button: 0});
+        dialog.append(preview); document.body.append(dialog);
+        env.notify('', 'childList'); env.runFrames();
+        expect(env.decoded).toHaveLength(2);
+        settings.to = 'fr';
+        env.decoded[1].onload?.(new Event('load'));
+        await flush(); env.runFrames();
+        expect(env.roots[0].querySelectorAll('.fluent-read-image-translation-bitmap')).toHaveLength(1);
+        expect(preview.style.opacity).not.toBe('0');
+        expect(client.translate).toHaveBeenCalledOnce();
+    });
+
+    it('网页移除并复用缩略图节点时不把原译图交给另一张大图', async () => {
+        const env = setup(); env.hover(); env.click(); await flush();
+        const dialog = document.createElement('div'); dialog.setAttribute('role', 'dialog');
+        const preview = addSecondHoverImage(env, env.image.getBoundingClientRect);
+        dialog.getBoundingClientRect = preview.getBoundingClientRect;
+        env.dispatch(env.image, 'click', true, {button: 0});
+        env.image.remove();
+        env.image.src = preview.src;
+        dialog.append(preview); document.body.append(dialog);
+        env.notify('', 'childList'); await flush(); env.runFrames();
+        expect(env.bitmap()).toBeFalsy();
+        expect(preview.style.opacity).not.toBe('0');
+        expect(client.translate).toHaveBeenCalledOnce();
+    });
+
+    it.each([['opacity', '0'], ['clipPath', 'inset(50%)']])('查看器祖先通过 %s 隐藏时移除大图译层，原节点重开时复用译图', async (property, hiddenValue) => {
+        const env = setup(); env.hover(); env.click(); await flush();
+        const thumbnail = env.bitmap()!;
+        const wrapper = document.createElement('div');
+        const dialog = document.createElement('div'); dialog.setAttribute('role', 'dialog');
+        const preview = addSecondHoverImage(env, env.image.getBoundingClientRect);
+        preview.src = env.image.src;
+        dialog.getBoundingClientRect = preview.getBoundingClientRect;
+        wrapper.append(dialog); dialog.append(preview);
+        const wrapperStyle = {opacity: '1', clipPath: 'none'};
+        env.extraStyles.set(wrapper, wrapperStyle);
+        const bitmaps = () => Array.from(env.roots[0].querySelectorAll('.fluent-read-image-translation-bitmap'));
+        const setViewerVisible = (visible: boolean) => {
+            Object.assign(wrapperStyle, {opacity: '1', clipPath: 'none', ...(!visible && {[property]: hiddenValue})});
+            Object.assign(document, {elementsFromPoint: () => visible ? [preview, dialog, wrapper, document.body] : [document.body]});
+        };
+
+        env.dispatch(env.image, 'click', true, {button: 0});
+        document.body.append(wrapper);
+        setViewerVisible(true);
+        env.notify('style'); await flush(); env.runFrames(); env.runFrames();
+        expect(bitmaps()).toHaveLength(2);
+        setViewerVisible(false);
+        env.notify('style'); env.runFrames();
+        expect(bitmaps()).toEqual([thumbnail]);
+        expect(preview.style.opacity).not.toBe('0');
+        expect(thumbnail.parentElement?.style.display).toBe('block');
+
+        env.dispatch(env.image, 'click', true, {button: 0});
+        setViewerVisible(true);
+        env.notify('style'); await flush(); env.runFrames(); env.runFrames();
+        expect(bitmaps()).toHaveLength(2);
+        expect(preview.style.opacity).toBe('0');
         expect(client.translate).toHaveBeenCalledOnce();
     });
 
@@ -272,6 +662,169 @@ describe('图片翻译前台交互与生命周期', () => {
         expect(reader.hidden).toBe(false);
     });
 
+    it('译图随宿主容器挂载，遮挡时隐藏，布局不再匹配时用同一译图回退', async () => {
+        const env = setup();
+        const background = env.addBackground();
+        env.extraStyles.get(background)!.zIndex = '2';
+        Object.defineProperty(background, 'offsetParent', {value: env.parent});
+        let localBounds = background.getBoundingClientRect();
+        const createElement = vi.mocked(document.createElement);
+        const create = createElement.getMockImplementation()!;
+        createElement.mockImplementation(((name: string) => {
+            const element = create(name);
+            if (name === 'div') {
+                Object.defineProperty(element, 'offsetParent', {get: () => element.parentElement});
+                element.getBoundingClientRect = () => localBounds;
+            }
+            return element;
+        }) as typeof document.createElement);
+
+        env.hover();
+        const button = env.button();
+        env.dispatch(button, 'click');
+        await flush();
+        const host = env.parent.querySelector('[data-fluent-read-ui="image-translation-bitmap"]')!;
+        const bitmap = env.roots[1].querySelector<HTMLImageElement>('.fluent-read-image-translation-bitmap')!;
+        expect(host.parentElement).toBe(env.parent);
+        expect(background.nextElementSibling).toBe(host);
+        expect((host as HTMLElement).style.zIndex).toBe('2');
+        expect(env.roots[0].querySelector('.fluent-read-image-translation-bitmap')).toBeNull();
+        expect(background.style.opacity).toBe('0');
+
+        const originalBounds = localBounds;
+        localBounds = {...localBounds, top: -300, bottom: -100};
+        env.setRect(localBounds);
+        env.scroll(); env.runFrames();
+        expect(background.style.opacity).toBe('0');
+        expect(bitmap.style.visibility).toBe('visible');
+        expect(env.roots[0].querySelector<HTMLElement>('.fluent-read-image-translation-overlay')?.style.display).toBe('none');
+        localBounds = originalBounds;
+        env.setRect(originalBounds);
+        env.scroll(); env.runFrames();
+
+        const cover = document.createElement('div');
+        document.body.append(cover);
+        Object.assign(document, {elementsFromPoint: () => [cover, background]});
+        env.scroll(); env.runFrames();
+        expect(bitmap.style.visibility).toBe('hidden');
+        expect(background.style.opacity).not.toBe('0');
+        cover.remove();
+        Object.assign(document, {elementsFromPoint: () => [background]});
+        localBounds = {...localBounds, width: localBounds.width + 20};
+        env.scroll(); env.runFrames();
+        expect(host.isConnected).toBe(false);
+        expect(env.roots[0].querySelector('.fluent-read-image-translation-bitmap')).toBe(bitmap);
+        expect(bitmap.style.visibility).toBe('visible');
+        expect(background.style.opacity).toBe('0');
+        expect(client.translate).toHaveBeenCalledOnce();
+
+        env.dispatch(button, 'click');
+        expect(bitmap.isConnected).toBe(false);
+        expect(background.style.opacity).not.toBe('0');
+    });
+
+    it('变换译图复用原生参考盒，失败布局不反复插入，样式改变后恢复且仍使用同一译图', async () => {
+        const env = setup();
+        const style = env.imageStyle as unknown as Record<string, unknown>;
+        Object.assign(style, {transform: 'matrix(1, 0.1, 0, 1, 0, 0)', width: '380px', height: '184px', boxSizing: 'content-box',
+            transformOrigin: '200px 100px', transformBox: 'content-box', getPropertyValue: (property: string) =>
+                String(style[property.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] || '')});
+        const offsetParent = document.body;
+        const typed = vi.fn((property: string) => property === 'transform-origin' ? '50% 50%' : property.startsWith('border-') ? '2px' : undefined);
+        Object.defineProperties(env.image, {offsetParent: {value: offsetParent}, offsetLeft: {value: 20}, offsetTop: {value: 40},
+            computedStyleMap: {value: () => ({get: typed})}});
+        let matches = true;
+        const hosts: HTMLElement[] = [], createElement = vi.mocked(document.createElement), create = createElement.getMockImplementation()!;
+        createElement.mockImplementation(((name: string) => {
+            const element = create(name);
+            if (name === 'div') {
+                hosts.push(element);
+                Object.defineProperty(element, 'offsetParent', {get: () => offsetParent});
+                element.getBoundingClientRect = () => ({...env.image.getBoundingClientRect(), width: matches ? 400 : 420});
+            }
+            return element;
+        }) as typeof document.createElement);
+        env.hover(); const button = env.button(); env.dispatch(button, 'click'); await flush();
+        const host = env.parent.querySelector<HTMLElement>('[data-fluent-read-ui="image-translation-bitmap"]')!;
+        const bitmap = env.roots[1].querySelector<HTMLElement>('.fluent-read-image-translation-bitmap')!;
+        expect(host.style.getPropertyValue('transform-origin')).toBe('50% 50%');
+        expect(host.style.left).toBe('20px'); expect(host.style.top).toBe('40px');
+        expect(bitmap.style.getPropertyValue('border-left-width')).toBe('4.001px');
+        expect(env.image.style.opacity).toBe('0');
+        const cover = document.createElement('div'); document.body.append(cover);
+        Object.assign(document, {elementsFromPoint: () => [cover, env.image]});
+        env.scroll(); env.runFrames();
+        expect(bitmap.style.visibility).toBe('visible'); expect(env.image.style.opacity).toBe('0');
+        expect(env.roots[0].querySelector<HTMLElement>('.fluent-read-image-translation-overlay')!.style.display).toBe('none');
+        cover.remove(); Object.assign(document, {elementsFromPoint: () => [env.image]});
+        matches = false; env.notify('style'); env.runFrames();
+        expect(host.isConnected).toBe(false); expect(bitmap.style.visibility).toBe('hidden');
+        expect(env.image.style.opacity).not.toBe('0');
+        const failedCount = hosts.filter(node => node.dataset.fluentReadUi === 'image-translation-bitmap').length;
+        for (let frame = 0; frame < 5; frame++) {env.notify('class'); env.runFrames();}
+        expect(hosts.filter(node => node.dataset.fluentReadUi === 'image-translation-bitmap')).toHaveLength(failedCount);
+        const warning = env.roots[0].querySelector<HTMLElement>('.fr-image-warning-button')!;
+        expect(warning.title).toContain('当前布局无法覆盖'); env.dispatch(warning, 'click');
+        expect(env.roots[0].querySelector<HTMLElement>('.fr-image-reader')!.hidden).toBe(false);
+        expect(env.roots[0].querySelector('.fr-image-reader')!.textContent).toContain('完整译文');
+        matches = true; style.transform = 'matrix(1, 0.2, 0, 1, 0, 0)'; env.notify('style'); env.runFrames();
+        const replacement = env.parent.querySelector<HTMLElement>('[data-fluent-read-ui="image-translation-bitmap"]')!;
+        expect(replacement).not.toBe(host); expect(bitmap.style.visibility).toBe('visible'); expect(env.image.style.opacity).toBe('0');
+        expect(warning.hidden).toBe(true); expect(client.translate).toHaveBeenCalledOnce();
+        unmountImageTranslator(); expect(replacement.isConnected).toBe(false); expect(env.image.style.opacity).not.toBe('0');
+    });
+
+    it('静态裁切祖先阻止变换译图接管，定位容器恢复后沿用已有位图且可还原', async () => {
+        const env = setup();
+        const style = env.imageStyle as unknown as Record<string, unknown>;
+        Object.assign(style, {transform: 'matrix(1, 0.1, 0, 1, 0, 0)', width: '380px', height: '184px', boxSizing: 'content-box',
+            getPropertyValue: (property: string) => String(style[property.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] || '')});
+        let offsetParent = document.body;
+        Object.defineProperties(env.image, {offsetParent: {get: () => offsetParent}, offsetLeft: {value: 20}, offsetTop: {value: 40}});
+        env.parent.getBoundingClientRect = () => env.image.getBoundingClientRect();
+        Object.defineProperties(env.parent, {clientLeft: {value: 0}, clientWidth: {value: 400}, clientTop: {value: 0}, clientHeight: {value: 200}});
+        const createElement = vi.mocked(document.createElement), create = createElement.getMockImplementation()!;
+        createElement.mockImplementation(((name: string) => {
+            const element = create(name);
+            if (name === 'div') {
+                Object.defineProperty(element, 'offsetParent', {get: () => offsetParent});
+                element.getBoundingClientRect = () => env.image.getBoundingClientRect();
+            }
+            return element;
+        }) as typeof document.createElement);
+        env.hover(); const button = env.button(); env.dispatch(button, 'click'); await flush();
+        const host = env.parent.querySelector<HTMLElement>('[data-fluent-read-ui="image-translation-bitmap"]')!;
+        const bitmap = env.roots[1].querySelector<HTMLElement>('.fluent-read-image-translation-bitmap')!;
+        expect(host.isConnected).toBe(true); expect(env.image.style.opacity).toBe('0');
+        env.parentStyle.overflowX = 'hidden'; env.notify('style'); env.runFrames();
+        expect(host.isConnected).toBe(false); expect(bitmap.style.visibility).toBe('hidden');
+        expect(env.image.style.opacity).not.toBe('0');
+        const warning = env.roots[0].querySelector<HTMLElement>('.fr-image-warning-button')!;
+        expect(warning.hidden).toBe(false); env.dispatch(warning, 'click');
+        expect(env.roots[0].querySelector('.fr-image-reader')!.textContent).toContain('完整译文');
+        offsetParent = env.parent; env.notify('style'); env.runFrames();
+        const replacement = env.parent.querySelector<HTMLElement>('[data-fluent-read-ui="image-translation-bitmap"]')!;
+        expect(replacement.isConnected).toBe(true); expect(bitmap.style.visibility).toBe('visible');
+        expect(env.image.style.opacity).toBe('0'); expect(warning.hidden).toBe(true);
+        expect(client.translate).toHaveBeenCalledOnce();
+        env.dispatch(button, 'click');
+        expect(replacement.isConnected).toBe(false); expect(bitmap.isConnected).toBe(false);
+        expect(env.image.style.opacity).not.toBe('0');
+    });
+
+    it.each(['fixed', 'sticky'])('不支持的 %s 变换保留原图和译文入口，移除变换后直接恢复缓存译图', async position => {
+        const env = setup(); Object.assign(env.imageStyle, {position, transform: 'rotate(10deg)'});
+        Object.defineProperty(env.image, 'offsetParent', {value: env.parent});
+        env.hover(); env.click(); await flush();
+        const bitmap = env.bitmap() as HTMLElement;
+        expect(bitmap.style.visibility).toBe('hidden'); expect(env.image.style.opacity).not.toBe('0');
+        expect(env.roots[0].querySelector('.fr-image-warning-button')!.getAttribute('aria-label')).toContain('当前布局无法覆盖');
+        Object.assign(env.imageStyle, {transform: 'matrix(0.9, 0, 0, 0.9, 10, 20)'}); env.notify('style'); env.runFrames();
+        expect(bitmap.style.visibility).toBe('visible'); expect(env.image.style.opacity).toBe('0');
+        Object.assign(env.imageStyle, {transform: 'none'}); env.notify('style'); env.runFrames();
+        expect(bitmap.style.visibility).toBe('visible'); expect(env.image.style.opacity).toBe('0'); expect(client.translate).toHaveBeenCalledOnce();
+    });
+
     it('翻译后离开图片隐藏操作条，回到译图恢复入口且不重复翻译', async () => {
         const env = setup();env.hover();env.click();await flush();
         const controls = env.button().closest<HTMLElement>('.fr-image-controls')!;
@@ -280,8 +833,10 @@ describe('图片翻译前台交互与生命周期', () => {
         env.hover();expect(controls.hidden).toBe(false);
         env.dispatch(env.image,'pointerout');
         const host = document.getElementById('fluent-read-image-translation-root')!;
-        env.dispatch(host,'pointerover',true,{clientX:40,clientY:80});expect(controls.hidden).toBe(false);
-        env.dispatch(host,'pointermove',true,{clientX:40,clientY:80});env.runFrames();expect(controls.hidden).toBe(false);
+        env.dispatch(host,'pointerover',true,{clientX:40,clientY:220});expect(controls.hidden).toBe(false);
+        env.dispatch(host,'pointermove',true,{clientX:40,clientY:220});env.runFrames();expect(controls.hidden).toBe(false);
+        env.dispatch(host,'pointermove',true,{clientX:220,clientY:120});env.runFrames();expect(controls.hidden).toBe(true);
+        env.dispatch(host,'pointermove',true,{clientX:40,clientY:220});env.runFrames();expect(controls.hidden).toBe(false);
         env.dispatch(document.body,'pointerover');expect(controls.hidden).toBe(true);
         expect(client.translate).toHaveBeenCalledOnce();
     });
@@ -342,6 +897,16 @@ describe('图片翻译前台交互与生命周期', () => {
         expect(firstReader.textContent).toContain('完整译文');
     });
 
+    it('阅读入口替换后旧卸载不能撤销新入口，当前入口撤销后不再响应提示',()=>{
+        const create=controlsModule.createImageControls;
+        const port=vi.spyOn(controlsModule,'createImageControls').mockImplementation(actions=>create(actions));
+        const env=setup();env.hover();const warning=port.mock.calls[0][0].onWarning!;
+        const event={isTrusted:true} as MouseEvent,old=vi.fn(()=>true),current=vi.fn(()=>true);
+        warning(event);expect(old).not.toHaveBeenCalled();
+        const stopOld=registerMangaReadingOpener(old);warning(event);expect(old).toHaveBeenCalledWith(event);
+        const stopCurrent=registerMangaReadingOpener(current);stopOld();warning(event);expect(current).toHaveBeenCalledOnce();
+        stopCurrent();warning(event);expect(current).toHaveBeenCalledOnce();
+    });
     it('迟到控件回调在卸载后不能重建状态、启动识别或读取器', async () => {
         const create = controlsModule.createImageControls;
         const port = vi.spyOn(controlsModule, 'createImageControls').mockImplementation(actions => create(actions));
@@ -401,6 +966,17 @@ describe('图片翻译前台交互与生命周期', () => {
         expect(client.translate).not.toHaveBeenCalled(); expect(queries).not.toHaveBeenCalled();
     });
 
+    it.each(['on', 'disableImageTranslator'] as const)('通过 %s 关闭图片翻译时指针和右键不扫描候选', option => {
+        settings[option] = option === 'disableImageTranslator';
+        const env = setup();
+        env.dispatch(env.parent, 'pointerover', true, {clientX: 50, clientY: 80});
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 50, clientY: 80});
+        env.dispatch(env.parent, 'contextmenu', true, {clientX: 50, clientY: 80});
+        expect(env.windowObject.requestAnimationFrame).not.toHaveBeenCalled();
+        expect(env.imageQuery).not.toHaveBeenCalled();
+        expect(toggleContextMenuImage(env.image.src)).toBe(false);
+    });
+
     it('已有译图的入口切回时立即显示，不重复等待、请求或创建观察器', async () => {
         const env = setup(); env.hover(); env.click(); await flush(); const first = env.button();
         const second = addSecondHoverImage(env, env.image.getBoundingClientRect);
@@ -458,13 +1034,17 @@ describe('图片翻译前台交互与生命周期', () => {
     });
     it('通过配置仓库通知即时更新品牌提示，不依赖配置对象的 Vue 响应式代理', () => {
         const env = setup(); env.hover();
-        expect(env.button().title).toBe('FluentRead · 翻译图片');
+        expect(env.button().title).toBe('流畅阅读 · 翻译图片');
         toRaw(settings).uiLanguage = 'en-US';
         configNotifications.forEach(notify => notify());
         expect(env.button().title).toBe('FluentRead · Translate image');
         expect(env.button().getAttribute('aria-label')).toBe(env.button().title);
         configNotifications.forEach(notify => notify());
         expect(env.button().title).toBe('FluentRead · Translate image');
+        toRaw(settings).uiLanguage = 'zh-CN';
+        configNotifications.forEach(notify => notify());
+        expect(env.button().title).toBe('流畅阅读 · 翻译图片');
+        expect(env.button().getAttribute('aria-label')).toBe(env.button().title);
         unmountImageTranslator(); expect(configNotifications.size).toBe(0);
     });
 
@@ -563,7 +1143,7 @@ describe('图片翻译前台交互与生命周期', () => {
         const bitmap = env.bitmap() as HTMLImageElement;
         expect(env.image.style.opacity).toBe('0');
         expect(env.image.style.getPropertyPriority('opacity')).toBe('important');
-        expect(env.image.style.transition).toBe('none');
+        expect(env.image.style.getPropertyValue('transition-property')).toBe('none');
         expect(bitmap.style.opacity).toBe('0.65'); expect(bitmap.parentElement!.style.display).toBe('block');
         expect(bitmap.style.backgroundColor).toBe('rgb(255, 255, 255)'); expect(bitmap.style.borderLeftColor).toBe('rgb(255, 0, 0)');
         expect(bitmap.style.borderLeftStyle).toBe('solid');
@@ -594,6 +1174,48 @@ describe('图片翻译前台交互与生命周期', () => {
         expect(env.image.style.getPropertyValue('transition-property')).toBe('opacity');
         expect(env.image.style.getPropertyPriority('transition-property')).toBe('important');
         expect(env.image.style.getPropertyValue('transition-duration')).toBe('2s');
+    });
+
+    it.each([null, '', 'border-radius:6px', 'opacity:.65!important;transition:opacity 2s ease'])(
+        '原始行内样式未被网站更新时按原始属性恢复（%s）', async original => {
+            const env = setup();
+            if (original === null) env.image.removeAttribute('style');
+            else env.image.setAttribute('style', original);
+            env.hover(); env.click(); await flush();
+            expect(env.image.style.opacity).toBe('0');
+            env.click();
+            expect(env.image.getAttribute('style')).toBe(original);
+        },
+    );
+
+    it('还原原图时保留网站更新的过渡时长及其他行内样式', async () => {
+        const env = setup();
+        env.image.style.setProperty('opacity', '0.65', 'important');
+        env.image.style.setProperty('transition-property', 'opacity');
+        env.image.style.setProperty('transition-duration', '2s');
+        env.hover(); env.click(); await flush();
+        expect(env.image.style.opacity).toBe('0');
+        env.image.style.setProperty('transition-duration', '900ms', 'important');
+        env.image.style.setProperty('color', 'blue');
+        env.click();
+        expect(env.image.style.getPropertyValue('opacity')).toBe('0.65');
+        expect(env.image.style.getPropertyPriority('opacity')).toBe('important');
+        expect(env.image.style.getPropertyValue('transition-property')).toBe('opacity');
+        expect(env.image.style.getPropertyValue('transition-duration')).toBe('900ms');
+        expect(env.image.style.getPropertyPriority('transition-duration')).toBe('important');
+        expect(env.image.style.color).toBe('blue');
+    });
+
+    it('网站接管过渡属性时只归还仍由扩展持有的透明度', async () => {
+        const env = setup();
+        env.image.style.opacity = '0.75';
+        env.hover(); env.click(); await flush();
+        expect(env.image.style.opacity).toBe('0');
+        env.image.style.setProperty('transition-property', 'transform', 'important');
+        env.click();
+        expect(env.image.style.opacity).toBe('0.75');
+        expect(env.image.style.getPropertyValue('transition-property')).toBe('transform');
+        expect(env.image.style.getPropertyPriority('transition-property')).toBe('important');
     });
 
     it('宿主修改 opacity 或 transition 时只归还仍属于自己的属性，不覆盖新样式', async () => {
@@ -647,15 +1269,14 @@ describe('图片翻译前台交互与生命周期', () => {
         expect(client.translate).toHaveBeenCalledTimes(3);
     });
 
-    it('切换单图识别方式使旧译图缓存失效，PaddleOCR 结果保留普通图片控件', async () => {
-        const env = setup(); env.hover(); env.click(); await flush(); env.click();
-        settings.imageTranslationOcrEngine = 'paddle'; env.click(); await flush();
-        expect(client.translate).toHaveBeenCalledTimes(2);
+    it('单图统一走 PaddleOCR 结果保留普通图片控件，切换源语言使旧译图缓存失效', async () => {
+        const env = setup(); env.hover(); env.click(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(1);
         expect(client.translate.mock.calls.at(-1)?.[3]).not.toHaveProperty('manga');
         expect(env.button().dataset.phase).toBe('translated');
         expect(env.button().closest<HTMLElement>('.fr-image-controls')?.hidden).toBe(false);
-        env.click();settings.imageTranslationOcrEngine = 'tesseract';env.click();await flush();
-        expect(client.translate).toHaveBeenCalledTimes(3);
+        env.click(); settings.from = 'ja'; env.click(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
     });
 
     it('同 URL 重新加载与目标语言变更都使已恢复的缓存失效' , async () => {
@@ -677,6 +1298,22 @@ describe('图片翻译前台交互与生命周期', () => {
         expect(env.roots[0].querySelector('[role="status"]')!.textContent).toContain('翻译设置已更改');
     });
 
+    it('图片服务变更立即取消旧识别，旧端口不响应时仍可按新配置重试', async () => {
+        const pending = deferred<typeof result>(); client.translate.mockReturnValueOnce(pending.promise);
+        const env = setup(); env.hover(); env.click(); await flush();
+        const signal = client.translate.mock.calls[0][3].signal as AbortSignal;
+        settings.to = 'de';
+        expect(signal.aborted).toBe(true);
+        expect(env.button().dataset.phase).toBe('error');
+        expect(env.roots[0].querySelector('[role="status"]')!.textContent).toContain('翻译设置已更改');
+        env.click(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        expect(env.button().dataset.phase).toBe('translated');
+        pending.resolve({...result, image: 'data:image/png;base64,old'}); await flush();
+        expect(env.button().dataset.phase).toBe('translated');
+        expect(env.bitmap()?.getAttribute('src')).not.toBe('data:image/png;base64,old');
+    });
+
     it('自定义服务也能立即复用译图，只有模型、端点或请求体改变才清空缓存', async () => {
         settings.service = 'custom:fixture';
         settings.model[settings.service] = 'fixture-model';
@@ -692,6 +1329,26 @@ describe('图片翻译前台交互与生命周期', () => {
             env.click(); mutate(); env.click(); await flush();
         }
         expect(client.translate).toHaveBeenCalledTimes(4);
+        expect(env.button().dataset.phase).toBe('translated');
+    });
+
+    it('组合成员变化清空图片结果，未选服务修改仍可复用当前译图', async () => {
+        settings.service = 'composite:image';
+        settings.compositeTranslationProviders = [{id: settings.service, name: '图片组合', strategy: 'sequential', services: ['google', 'custom:fixture'], timeoutMs: 12_000}];
+        settings.customOpenAIProviders = [{id: 'custom:fixture', name: 'Fixture', endpoint: 'https://api.example.test/v1', models: ['fixture']}];
+        settings.token['custom:fixture'] = 'synthetic-private-member';
+        const env = setup(); env.hover(); env.click(); await flush(); env.click();
+        settings.token.openai = 'unrelated'; env.click(); await flush();
+        expect(client.translate).toHaveBeenCalledOnce();
+        for (const mutate of [
+            () => {settings.customOpenAIProviders[0].endpoint += '/changed';},
+            () => {settings.model.google = 'changed-model';},
+            () => {settings.token['custom:fixture'] = 'changed-key';},
+            () => {settings.compositeTranslationProviders[0].strategy = 'smart';},
+        ]) {
+            env.click(); mutate(); env.click(); await flush();
+        }
+        expect(client.translate).toHaveBeenCalledTimes(5);
         expect(env.button().dataset.phase).toBe('translated');
     });
 
@@ -808,57 +1465,92 @@ describe('图片翻译前台交互与生命周期', () => {
         expect(env.roots[0].querySelector('.fr-image-controls')).not.toBeNull();
     });
 
-    it('语言包准备从当前图片原地继续，并展示后台真实进度', async () => {
-        client.translate.mockRejectedValueOnce(new Error('请先下载语言包'));
+    it.each(['ru-RU','ko-KR','ar','he'])('单图语言 %s 统一直接走 PaddleOCR，不触发 Tesseract 语言包准备',async sourceLanguage=>{
+        settings.from=sourceLanguage;
+        const env=setup();env.hover();env.click();await flush();
+        expect(client.prepare).not.toHaveBeenCalled();
+        expect(client.translate.mock.calls.map(call=>call[1])).toEqual([sourceLanguage]);
+        expect(env.button().dataset.phase).toBe('translated');
+    });
+
+    it('常规翻译保持稳定简短文案并平滑推进进度条', async () => {
         const env = setup(); env.hover(); env.click(); await flush();
-        const prepare = Array.from(env.roots[0].querySelectorAll('button')).find(button => button.textContent === '下载语言包并翻译')!;
-        expect(prepare.hidden).toBe(false);
-        expect(env.roots[0].querySelector('[role="status"]')!.textContent).toBe('首次使用需准备识别语言包，下载后自动继续');
-        env.dispatch(prepare, 'click'); await flush(); expect(client.prepare).toHaveBeenCalledWith('auto', expect.any(AbortSignal), expect.any(Function));
+        expect(client.prepare).not.toHaveBeenCalled();
         expect(env.button().dataset.phase).toBe('translated');
         env.click(); settings.useCache = false; const pending = deferred<typeof result>(); client.translate.mockReturnValueOnce(pending.promise);
         env.click(); await flush();
+        const status = () => env.roots[0].querySelector('[role="status"]')!.textContent;
+        const bar = () => env.roots[0].querySelector<HTMLElement>('[role="progressbar"]')!;
+        const feedback = () => env.roots[0].querySelector<HTMLElement>('.fr-image-feedback')!;
+        expect(status()).toBe('翻译中…');
+        expect(feedback().dataset.compact).toBe('true');
+        expect(feedback().style.left).toBe('200px');
+        expect(feedback().style.top).toBe('100px');
+        client.translate.mock.calls.at(-1)![3].onProgress('preparing', 31);
+        expect(status()).toBe('翻译中…');
+        client.translate.mock.calls.at(-1)![3].onProgress('initializing');
+        expect(status()).toBe('翻译中…');
+        expect(bar().getAttribute('aria-valuenow')).toBe('22');
         client.translate.mock.calls.at(-1)![3].onProgress('recognizing', 37);
-        expect(env.roots[0].querySelector('[role="status"]')!.textContent).toBe('正在识别图片文字… 37%');
+        expect(status()).toBe('翻译中…');
+        expect(bar().getAttribute('aria-valuenow')).toBe('41');
         client.translate.mock.calls.at(-1)![3].onProgress('translating');
-        expect(env.roots[0].querySelector('[role="status"]')!.textContent).toBe('正在翻译文字…');
+        expect(status()).toBe('翻译中…');
+        expect(bar().getAttribute('aria-valuenow')).toBe('72');
         pending.resolve(result); await flush();
     });
 
-    it('准备语言包期间操作条显示真实下载百分比，完成后迟到的进度不再改写图片状态', async () => {
-        client.translate.mockRejectedValueOnce(new Error('请先下载语言包'));
+    it('首次下载模型超过防闪烁阈值后显露准备进度，进入下一阶段即回到稳定翻译文案', async () => {
+        const pending = deferred<typeof result>();
+        client.translate.mockReturnValueOnce(pending.promise);
         const env = setup(); env.hover(); env.click(); await flush();
-        const prepare = env.roots[0].querySelector('.fr-image-prepare') as HTMLButtonElement;
-        const wait = deferred<void>(); client.prepare.mockReturnValueOnce(wait.promise);
-        env.dispatch(prepare, 'click'); await flush();
         const status = () => env.roots[0].querySelector('[role="status"]')!.textContent;
-        expect(status()).toBe('正在准备识别语言包…');
-        const report = client.prepare.mock.calls.at(-1)![2] as (percent: number) => void;
-        report(43);
-        expect(status()).toBe('正在准备识别语言包… 43%');
-        report(80);
-        expect(status()).toBe('正在准备识别语言包… 80%');
-        wait.resolve(); await flush();
-        expect(env.button().dataset.phase).toBe('translated');
-        report(99);
-        expect(env.button().dataset.phase).toBe('translated');
+        const bar = () => env.roots[0].querySelector<HTMLElement>('[role="progressbar"]')!;
+        const report = client.translate.mock.calls.at(-1)![3].onProgress;
+        report('preparing', 14);
+        expect(status()).toBe('翻译中…');
+        vi.advanceTimersByTime(450);
+        expect(status()).toBe('首次准备中… 14%');
+        expect(bar().getAttribute('aria-valuenow')).toBe('14');
+        report('preparing', 68);
+        expect(status()).toBe('首次准备中… 68%');
+        expect(bar().getAttribute('aria-valuenow')).toBe('68');
+        report('initializing');
+        expect(status()).toBe('翻译中…');
+        expect(bar().getAttribute('aria-valuenow')).toBe('22');
+        pending.resolve(result); await flush();
     });
 
-    it('下载失败可再次准备，下载成功后的翻译失败直接重试而不重复下载', async () => {
-        client.translate.mockRejectedValueOnce(new Error('请先下载语言包'));
+    it('准备模型期间操作条显示真实下载百分比，完成后迟到的进度不再改写图片状态', async () => {
+        const wait = deferred<typeof result>(); client.translate.mockReturnValueOnce(wait.promise);
+        const env = setup(); env.hover(); env.click(); await flush();
+        const status = () => env.roots[0].querySelector('[role="status"]')!.textContent;
+        const report = client.translate.mock.calls.at(-1)![3].onProgress as (stage: string, percent?: number) => void;
+        report('preparing', 43);
+        vi.advanceTimersByTime(450);
+        expect(status()).toBe('首次准备中… 43%');
+        report('preparing', 80);
+        expect(status()).toBe('首次准备中… 80%');
+        wait.resolve(result); await flush();
+        expect(env.button().dataset.phase).toBe('translated');
+        report('preparing', 99);
+        expect(env.button().dataset.phase).toBe('translated');
+        expect(client.prepare).not.toHaveBeenCalled();
+    });
+
+    it('单图识别或翻译失败后直接通过重试按钮恢复，不触发语言包准备', async () => {
+        client.translate.mockRejectedValueOnce(new Error('下载中断')).mockRejectedValueOnce(new Error('翻译服务暂不可用'));
         const env = setup(); env.hover(); env.click(); await flush();
         const prepare = env.roots[0].querySelector('.fr-image-prepare') as HTMLButtonElement;
-        client.prepare.mockRejectedValueOnce(new Error('下载中断'));
-        env.dispatch(prepare, 'click'); await flush();
-        expect(prepare.hidden).toBe(false);
-        expect(env.roots[0].querySelector('[role="status"]')!.textContent).toContain('下载中断');
-        client.translate.mockRejectedValueOnce(new Error('翻译服务暂不可用'));
-        env.dispatch(prepare, 'click'); await flush();
         expect(prepare.hidden).toBe(true);
         expect(env.button().textContent).toBe('重试');
-        const preparations = client.prepare.mock.calls.length;
+        expect(env.roots[0].querySelector('[role="status"]')!.textContent).toContain('下载中断');
         env.click(); await flush();
-        expect(client.prepare).toHaveBeenCalledTimes(preparations);
+        expect(prepare.hidden).toBe(true);
+        expect(env.button().textContent).toBe('重试');
+        expect(env.roots[0].querySelector('[role="status"]')!.textContent).toContain('翻译服务暂不可用');
+        env.click(); await flush();
+        expect(client.prepare).not.toHaveBeenCalled();
         expect(env.button().dataset.phase).toBe('translated');
     });
 
@@ -874,6 +1566,14 @@ describe('图片翻译前台交互与生命周期', () => {
         expect(bitmap.parentElement!.style.top).toBe('10px');
         env.imageStyle.objectFit = 'none'; env.resizeObservers[0].callback([], {} as ResizeObserver); env.runFrames();
         expect(bitmap.style.objectFit).toBe('none'); expect(env.draw).toHaveBeenCalledOnce();
+        Object.assign(env.imageStyle,{clipPath:'inset(10% round 20px)',imageRendering:'pixelated'});
+        env.notify('style');env.runFrames();
+        expect(bitmap.style.clipPath).toBe('inset(10% round 20px)');
+        expect(bitmap.style.imageRendering).toBe('pixelated');
+        Object.assign(env.imageStyle,{clipPath:'none',imageRendering:'auto'});
+        env.notify('style');env.runFrames();
+        expect(bitmap.style.clipPath).toBe('none');
+        expect(client.translate).toHaveBeenCalledOnce();
     });
 
     it('祖先滚动裁切、隐藏、图片移除与卸载完整清理，未完成响应不能重新挂载', async () => {
@@ -908,7 +1608,7 @@ describe('图片入口独立开关与右键身份', () => {
         env.extraStyles.set(cover, {position: 'absolute', opacity: '1', backgroundImage: 'none', backgroundColor: 'rgba(0, 0, 0, 0)'});
         const hostMarkup = env.parent.innerHTML;
         Object.assign(document, {elementsFromPoint: () => [cover, env.parent]});
-        env.dispatch(cover, 'pointermove', true, {clientX: 100, clientY: 100}); env.runFrames(); vi.advanceTimersByTime(600);
+        env.dispatch(cover, 'pointermove', true, {clientX: 40, clientY: 220}); env.runFrames(); vi.advanceTimersByTime(600);
         const overlay = env.button().closest<HTMLElement>('.fluent-read-image-translation-overlay')!;
         expect(overlay.style.display).toBe('block');
         env.click(); await flush(); const bitmap = env.bitmap();
@@ -922,10 +1622,92 @@ describe('图片入口独立开关与右键身份', () => {
         env.click(); await flush(); expect(env.bitmap()).toBeTruthy(); expect(client.translate).toHaveBeenCalledOnce();
     });
 
-    it('同一目标且仍在当前图片内时不重复扫描，跨相邻图片、pointerout 和卸载后仍重新定位', () => {
+    it.each([
+        {name: '指针未覆盖图片', point: {clientX: 600, clientY: 300}, hidden: false},
+        {name: '图片覆盖指针但不可见', point: {clientX: 100, clientY: 100}, hidden: true},
+    ])('$name 时四层嵌套容器每张图片只读取一次几何与必要样式', ({point, hidden}) => {
         const env = setup();
-        env.dispatch(env.parent, 'pointermove', true, {clientX: 100, clientY: 100});
-        env.dispatch(env.parent, 'pointermove', true, {clientX: 110, clientY: 110});
+        let scope: Element = env.parent;
+        for (let depth = 0; depth < 3; depth++) {
+            const wrapper = document.createElement('div');
+            scope.parentNode!.insertBefore(wrapper, scope);
+            wrapper.append(scope);
+            scope = wrapper;
+        }
+        const imageRect = env.image.getBoundingClientRect;
+        const rectReads = [vi.spyOn(env.image, 'getBoundingClientRect')];
+        for (let index = 1; index < 64; index++) {
+            const image = document.createElement('img') as HTMLImageElement;
+            const readRect = vi.fn(imageRect);
+            image.getBoundingClientRect = readRect;
+            rectReads.push(readRect);
+            env.parent.append(image);
+            if (hidden) env.extraStyles.set(image, {visibility: 'hidden', display: 'block'});
+        }
+        if (hidden) env.imageStyle.visibility = 'hidden';
+        const styleReads = vi.fn(globalThis.getComputedStyle);
+        vi.stubGlobal('getComputedStyle', styleReads);
+        env.dispatch(env.parent, 'pointermove', true, point); env.runFrames();
+        expect(rectReads.reduce((total, read) => total + read.mock.calls.length, 0)).toBe(64);
+        expect(styleReads).toHaveBeenCalledTimes(hidden ? 64 : 0);
+        vi.advanceTimersByTime(600);
+        expect(env.roots).toHaveLength(0);
+    });
+
+    it('命中缓存只属于一次检查，下一帧重新读取位置和显隐变化', () => {
+        const env = setup();
+        const wrapper = document.createElement('div');
+        env.parent.parentNode!.insertBefore(wrapper, env.parent); wrapper.append(env.parent);
+        const rectReads = vi.spyOn(env.image, 'getBoundingClientRect');
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 600, clientY: 100}); env.runFrames();
+        expect(rectReads).toHaveBeenCalledOnce();
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 600, clientY: 100}); env.runFrames();
+        expect(rectReads).toHaveBeenCalledTimes(2);
+        env.setRect({left: 500, top: 40, width: 400, height: 200, right: 900, bottom: 240});
+        env.imageStyle.visibility = 'hidden';
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 600, clientY: 100}); env.runFrames();
+        expect(rectReads).toHaveBeenCalledTimes(3);
+        env.imageStyle.visibility = 'visible';
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 540, clientY: 220}); env.runFrames();
+        vi.advanceTimersByTime(600);
+        expect(env.button()).toBeTruthy();
+    });
+
+    it('多图重叠时第二个命中立即停止几何和样式读取，保持不显示入口', () => {
+        const env = setup();
+        const imageRect = env.image.getBoundingClientRect;
+        const rectReads = [vi.spyOn(env.image, 'getBoundingClientRect')];
+        for (let index = 1; index < 64; index++) {
+            const readRect = vi.fn(imageRect);
+            addSecondHoverImage(env, readRect);
+            rectReads.push(readRect);
+        }
+        const styleReads = vi.fn(globalThis.getComputedStyle);
+        vi.stubGlobal('getComputedStyle', styleReads);
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 100, clientY: 100}); env.runFrames();
+        expect(rectReads.reduce((total, read) => total + read.mock.calls.length, 0)).toBe(2);
+        expect(styleReads).toHaveBeenCalledTimes(2);
+        vi.advanceTimersByTime(600);
+        expect(env.roots).toHaveLength(0);
+    });
+
+    it('同一目标下一帧新增重叠图片时取消入口，解除歧义后重新显示', () => {
+        const env = setup();
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 40, clientY: 220}); env.runFrames();
+        const overlapping = addSecondHoverImage(env, env.image.getBoundingClientRect);
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 40, clientY: 220}); env.runFrames();
+        vi.advanceTimersByTime(600);
+        expect(env.roots).toHaveLength(0);
+        overlapping.remove();
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 40, clientY: 220}); env.runFrames();
+        vi.advanceTimersByTime(600);
+        expect(env.button()).toBeTruthy();
+    });
+
+    it('同一帧的指针事件合并扫描，跨相邻图片、pointerout 和卸载后重新定位', () => {
+        const env = setup();
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 40, clientY: 220});
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 50, clientY: 225});
         expect(env.windowObject.requestAnimationFrame).toHaveBeenCalledOnce();
         expect(env.imageQuery).not.toHaveBeenCalled();
         env.runFrames();
@@ -940,26 +1722,26 @@ describe('图片入口独立开关与右键身份', () => {
         });
         adjacent.getBoundingClientRect = () => ({left: 500, top: 40, width: 400, height: 200, right: 900, bottom: 240}) as DOMRect;
         env.parent.append(adjacent);
-        env.dispatch(env.parent, 'pointermove', true, {clientX: 600, clientY: 100});
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 540, clientY: 220});
         env.runFrames();
         expect(env.imageQuery).toHaveBeenCalledTimes(firstScanCount + 1);
         vi.advanceTimersByTime(600);
         expect(env.roots.at(-1)?.querySelector('.fluent-read-image-translation-button')).toBeTruthy();
 
         env.dispatch(env.parent, 'pointerout');
-        env.dispatch(env.parent, 'pointermove', true, {clientX: 100, clientY: 100});
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 40, clientY: 220});
         env.runFrames();
         expect(env.imageQuery).toHaveBeenCalledTimes(firstScanCount + 2);
 
         const newTarget = env.image.ownerDocument.createElement('div');
         env.parent.append(newTarget);
-        env.dispatch(newTarget, 'pointermove', true, {clientX: 100, clientY: 100});
+        env.dispatch(newTarget, 'pointermove', true, {clientX: 40, clientY: 220});
         env.runFrames();
         expect(env.imageQuery).toHaveBeenCalledTimes(firstScanCount + 3);
 
         unmountImageTranslator();
         mountImageTranslator();
-        env.dispatch(env.parent, 'pointermove', true, {clientX: 100, clientY: 100});
+        env.dispatch(env.parent, 'pointermove', true, {clientX: 40, clientY: 220});
         env.runFrames();
         expect(env.imageQuery).toHaveBeenCalledTimes(firstScanCount + 4);
     });
@@ -982,11 +1764,26 @@ describe('图片入口独立开关与右键身份', () => {
     it('覆盖层上的可信指针命中局部图片，移出后收起', () => {
         const env = setup();
         const cover = document.createElement('div'); env.parent.append(cover);
-        env.dispatch(cover, 'pointermove', true, {clientX: 100, clientY: 100});
+        env.dispatch(cover, 'pointermove', true, {clientX: 40, clientY: 220});
         env.runFrames();
         vi.advanceTimersByTime(600);
         expect(env.button()).toBeTruthy();
         env.dispatch(cover, 'pointerout'); vi.advanceTimersByTime(500);
+        expect(env.roots.at(-1)?.querySelector('.fr-image-controls')).toBeNull();
+    });
+    it('仅鼠标移入图片左下角热区时才显示悬浮入口，浏览图片主体不弹出干扰', () => {
+        const env = setup();
+        env.dispatch(env.image, 'pointerover', true, {clientX: 220, clientY: 120});
+        vi.advanceTimersByTime(600);
+        expect(env.roots).toHaveLength(0);
+        env.dispatch(env.image, 'pointermove', true, {clientX: 380, clientY: 60});
+        env.runFrames(); vi.advanceTimersByTime(600);
+        expect(env.roots).toHaveLength(0);
+        env.dispatch(env.image, 'pointermove', true, {clientX: 40, clientY: 220});
+        env.runFrames(); vi.advanceTimersByTime(600);
+        expect(env.button()).toBeTruthy();
+        env.dispatch(env.image, 'pointermove', true, {clientX: 220, clientY: 120});
+        env.runFrames(); vi.advanceTimersByTime(200);
         expect(env.roots.at(-1)?.querySelector('.fr-image-controls')).toBeNull();
     });
     it('只启用右键时悬浮不创建入口，右键支持翻译、恢复和缓存重显', async () => {
@@ -1053,7 +1850,7 @@ describe('X 透明 img 与可见背景层的图片翻译', () => {
     });
     it('实际背景层承载入口、译图与还原，透明原 img 保持不变', async () => {
         const env = setup(); const background = env.addBackground(); const original = background.getAttribute('style');
-        env.dispatch(background, 'pointerover', true, {clientX: 100, clientY: 100});
+        env.dispatch(background, 'pointerover', true, {clientX: 40, clientY: 220});
         vi.advanceTimersByTime(600);
         expect((env.button().closest('.fluent-read-image-translation-overlay') as HTMLElement).style.display).toBe('block');
         env.click(); await flush();
@@ -1088,15 +1885,14 @@ describe('X 透明 img 与可见背景层的图片翻译', () => {
         env.hover(); env.click(); await flush(); background.style.backgroundImage = 'url("https://example.test/replaced.png")';
         request.resolve(result); await flush(); expect(env.bitmap()).toBeNull(); expect(background.style.opacity).toBeUndefined();
     });
-    it('仅右键且缺模型时留下可见准备提示，下载完成继续翻译', async () => {
+    it('仅右键且识别失败时留下可见恢复提示，重试后继续翻译', async () => {
         const env = setup(); const background = env.addBackground(); settings.imageTranslationHoverEnabled = false;
-        client.translate.mockRejectedValueOnce(new Error('图片文字识别需要先下载简体中文、繁体中文、英语语言包'));
+        client.translate.mockRejectedValueOnce(new Error('本地识别模型下载中断'));
         env.dispatch(background, 'contextmenu', true, {clientX: 100, clientY: 100}); expect(toggleContextMenuImage(env.image.src)).toBe(true);
         await flush(); env.dispatch(background, 'pointerout'); vi.advanceTimersByTime(1000);
         expect((env.roots[0].querySelector('.fr-image-feedback') as HTMLElement).hidden).toBe(false);
-        expect(env.button().textContent).toBe('关闭');
-        const download = Array.from(env.roots[0].querySelectorAll('button')).find(b => b.textContent === '下载语言包并翻译')!;
-        env.dispatch(download, 'click'); await flush(); expect(client.prepare).toHaveBeenCalledOnce(); expect(env.bitmap()).toBeTruthy();
+        expect(env.button().textContent).toBe('重试');
+        env.click(); await flush(); expect(client.prepare).not.toHaveBeenCalled(); expect(env.bitmap()).toBeTruthy();
     });
 });
 
@@ -1123,7 +1919,7 @@ it('已有译图时无关 DOM 更新不取消另一张仍在指针下的图片�
     const env = setup();
     env.hover(); env.click(); await flush();
     const second = addSecondHoverImage(env, () => ({left: 500, top: 40, right: 900, bottom: 240, width: 400, height: 200}) as DOMRect);
-    env.dispatch(second, 'pointerover', true, {clientX: 600, clientY: 100});
+    env.dispatch(second, 'pointerover', true, {clientX: 540, clientY: 220});
     vi.advanceTimersByTime(300);
     const unrelated = env.image.ownerDocument.createElement('span');
     env.observers[0].callback([{type: 'childList', target: env.parent, addedNodes: [unrelated], removedNodes: []} as unknown as MutationRecord], {} as MutationObserver);
@@ -1136,14 +1932,14 @@ it('DOM 更新使待显示的图片移出指针或变成头像时不显示入口
     env.hover(); env.click(); await flush();
     let rect = {left: 500, top: 40, right: 900, bottom: 240, width: 400, height: 200} as DOMRect;
     const second = addSecondHoverImage(env, () => rect);
-    env.dispatch(second, 'pointerover', true, {clientX: 600, clientY: 100});
+    env.dispatch(second, 'pointerover', true, {clientX: 540, clientY: 220});
     rect = {left: 100, top: 300, right: 500, bottom: 500, width: 400, height: 200} as DOMRect;
     env.observers[0].callback([{type: 'childList', target: env.parent, addedNodes: [], removedNodes: []} as unknown as MutationRecord], {} as MutationObserver);
     vi.advanceTimersByTime(600);
     expect(env.roots.at(-1)?.querySelectorAll('.fr-image-controls')).toHaveLength(1);
 
     rect = {left: 500, top: 40, right: 900, bottom: 240, width: 400, height: 200} as DOMRect;
-    env.dispatch(second, 'pointerover', true, {clientX: 600, clientY: 100});
+    env.dispatch(second, 'pointerover', true, {clientX: 540, clientY: 220});
     second.className = 'avatar';
     env.observers[0].callback([{type: 'attributes', attributeName: 'class', target: second} as unknown as MutationRecord], {} as MutationObserver);
     vi.advanceTimersByTime(600);
@@ -1155,10 +1951,10 @@ it('等待期间指针在图片内移动后以最新位置判断入口', async (
     env.hover(); env.click(); await flush();
     let rect = {left: 500, top: 40, right: 900, bottom: 240, width: 400, height: 200} as DOMRect;
     const second = addSecondHoverImage(env, () => rect);
-    env.dispatch(second, 'pointerover', true, {clientX: 600, clientY: 100});
-    env.dispatch(second, 'pointermove', true, {clientX: 800, clientY: 100});
+    env.dispatch(second, 'pointerover', true, {clientX: 540, clientY: 220});
+    env.dispatch(second, 'pointermove', true, {clientX: 600, clientY: 220});
     env.runFrames();
-    rect = {left: 700, top: 40, right: 1100, bottom: 240, width: 400, height: 200} as DOMRect;
+    rect = {left: 560, top: 40, right: 960, bottom: 240, width: 400, height: 200} as DOMRect;
     vi.advanceTimersByTime(600);
     expect(env.roots.at(-1)?.querySelectorAll('.fr-image-controls')).toHaveLength(2);
 });
@@ -1367,6 +2163,123 @@ describe('视频预览不自动显示图片翻译', () => {
         env.image.className = 'zao-image'; env.parent.className = 'zao-image-container';
         return env;
     }
+    it('同屏排队图片显示处理中，完成后可读取且不额外启动翻译', async () => {
+        const env=readerPage(),first=deferred<typeof result>(),secondResult=deferred<typeof result>(),thirdResult=deferred<typeof result>();
+        const second=addSecondHoverImage(env,()=>({left:20,right:420,top:260,bottom:460,width:400,height:200} as DOMRect));
+        second.className='zao-image';
+        const third=addSecondHoverImage(env,()=>({left:20,right:420,top:480,bottom:680,width:400,height:200} as DOMRect));
+        third.className='zao-image';
+        Object.assign(document,{elementsFromPoint:(_x:number,y:number)=>[y<250?env.image:y<470?second:third,env.parent,document.body]});
+        client.translate.mockReturnValueOnce(first.promise).mockReturnValueOnce(secondResult.promise).mockReturnValueOnce(thirdResult.promise);
+        mountImageTranslator();toggleMangaTranslation();await flush();env.runFrames();await flush();
+        const list=getMangaReadingCandidates();expect(list.status).toBe('ready');if(list.status!=='ready')throw Error('no candidates');
+        expect(list.items).toHaveLength(3);expect(client.translate).toHaveBeenCalledTimes(2);
+        const token=list.items[2].token,signal=new AbortController().signal;
+        expect(await readMangaReadingCandidate(token,signal)).toEqual({status:'pending'});
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        const cancelled=new AbortController();cancelled.abort();
+        expect(await readMangaReadingCandidate(token,cancelled.signal)).toEqual({status:'cancelled'});
+        first.resolve(result);await flush();expect(client.translate).toHaveBeenCalledTimes(3);
+        expect(await readMangaReadingCandidate(token,signal)).toEqual({status:'pending'});
+        secondResult.resolve(result);thirdResult.resolve(result);await flush();
+        expect(await readMangaReadingCandidate(token,signal)).toMatchObject({status:'ready',lines:[{text:'完整译文'}]});
+        expect(client.translate).toHaveBeenCalledTimes(3);
+    });
+    it.each(['source','removed','hidden','route','close','unmount'] as const)('排队图片在 %s 后不能继续报告处理中',async change=>{
+        const env=readerPage(),first=deferred<typeof result>(),secondResult=deferred<typeof result>();
+        const second=addSecondHoverImage(env,()=>({left:20,right:420,top:260,bottom:460,width:400,height:200} as DOMRect));second.className='zao-image';
+        const third=addSecondHoverImage(env,()=>({left:20,right:420,top:480,bottom:680,width:400,height:200} as DOMRect));third.className='zao-image';
+        Object.assign(document,{elementsFromPoint:(_x:number,y:number)=>[y<250?env.image:y<470?second:third,env.parent,document.body]});
+        client.translate.mockReturnValueOnce(first.promise).mockReturnValueOnce(secondResult.promise);
+        mountImageTranslator();toggleMangaTranslation();await flush();env.runFrames();await flush();
+        const list=getMangaReadingCandidates();if(list.status!=='ready')throw Error('no candidates');
+        const token=list.items[2].token,signal=new AbortController().signal;
+        expect(await readMangaReadingCandidate(token,signal)).toEqual({status:'pending'});
+        if(change==='source')third.src='https://example.test/changed.png';
+        if(change==='removed')third.remove();
+        if(change==='hidden')env.extraStyles.set(third,{display:'none',visibility:'visible',opacity:'1'});
+        if(change==='route')Object.assign(env.windowObject,{location:{href:'https://mangaplus.shueisha.co.jp/viewer/changed'}});
+        if(change==='close')toggleMangaTranslation();
+        if(change==='unmount')unmountImageTranslator();
+        expect((await readMangaReadingCandidate(token,signal)).status).toBe(change==='unmount'?'unavailable':'stale');
+        first.resolve(result);secondResult.resolve(result);await flush();
+    });
+    it('排队页开始失败后返回错误状态',async()=>{
+        const env=readerPage(),first=deferred<typeof result>(),secondResult=deferred<typeof result>();
+        const second=addSecondHoverImage(env,()=>({left:20,right:420,top:260,bottom:460,width:400,height:200} as DOMRect));second.className='zao-image';
+        Object.assign(document,{elementsFromPoint:(_x:number,y:number)=>[y<250?env.image:second,env.parent,document.body]});
+        client.translate.mockReturnValueOnce(first.promise).mockReturnValueOnce(secondResult.promise);
+        mountImageTranslator();toggleMangaTranslation();await flush();env.runFrames();await flush();
+        const list=getMangaReadingCandidates();if(list.status!=='ready')throw Error('no candidates');
+        const token=list.items[1].token,signal=new AbortController().signal;
+        first.resolve(result);await flush();secondResult.reject(new Error('translation failed'));await flush();
+        expect(await readMangaReadingCandidate(token,signal)).toEqual({status:'error'});
+    });
+    it('按需读取已显示图片，换源后拒绝旧令牌且不启动翻译', async () => {
+        const env=readerPage();Object.assign(document,{elementsFromPoint:()=>[env.image,env.parent,document.body]});
+        mountImageTranslator();expect(toggleMangaTranslation()).toBe(true);await flush();env.runFrames();await flush();
+        const list=getMangaReadingCandidates();expect(list.status).toBe('ready');
+        if(list.status!=='ready')throw new Error('no candidates');
+        expect(list.items).toHaveLength(1);expect(list.items[0].kind).toBe('image');
+        const calls=client.translate.mock.calls.length;
+        expect(await readMangaReadingCandidate(list.items[0].token,new AbortController().signal)).toMatchObject({status:'ready',lines:[{text:'完整译文'}]});
+        const invalid=vi.fn(),stop=observeMangaReadingCandidate(list.items[0].token,invalid);expect(stop).toBeTypeOf('function');
+        for(const [name,listener] of env.windowObject.addEventListener.mock.calls)if(name==='scroll')(listener as EventListener)(new Event('scroll'));
+        expect(invalid).not.toHaveBeenCalled();
+        env.image.src='https://example.test/changed.png';
+        expect(await readMangaReadingCandidate(list.items[0].token,new AbortController().signal)).toEqual({status:'stale'});
+        for(const [name,listener] of env.windowObject.addEventListener.mock.calls)if(name==='scroll')(listener as EventListener)(new Event('scroll'));
+        env.runFrames();
+        expect(invalid).toHaveBeenCalledOnce();stop!();
+        expect(client.translate).toHaveBeenCalledTimes(calls);
+    });
+    it.each(['scroll','route','configuration','unmount'] as const)('按需图片令牌在 %s 后失效，重挂不能复活旧身份',async change=>{
+        const env=readerPage();settings.useCache=false;Object.assign(document,{elementsFromPoint:()=>[env.image,env.parent,document.body]});
+        mountImageTranslator();toggleMangaTranslation();await flush();env.runFrames();await flush();
+        const list=getMangaReadingCandidates();if(list.status!=='ready'||!list.items.length)throw Error('missing image');
+        const token=list.items[0].token;
+        if(change==='scroll')for(const [name,listener] of env.windowObject.addEventListener.mock.calls)if(name==='scroll')(listener as EventListener)(new Event('scroll'));
+        if(change==='route')Object.assign(env.windowObject,{location:{href:'https://mangaplus.shueisha.co.jp/viewer/999'}});
+        if(change==='configuration'){settings.to='en';await flush();}
+        if(change==='unmount'){unmountImageTranslator();mountImageTranslator();toggleMangaTranslation();await flush();}
+        expect((await readMangaReadingCandidate(token,new AbortController().signal)).status).not.toBe('ready');
+    });
+    it('按需遮挡只忽略扩展持有的面板，不相信网页伪造标记',async()=>{
+        const env=readerPage(),owned=document.createElement('aside'),fake=document.createElement('aside');
+        fake.setAttribute('data-fluent-read-ui','');document.body.append(owned,fake);
+        let front=owned;Object.assign(document,{elementsFromPoint:()=>[front,env.image,env.parent,document.body]});
+        const release=registerMangaReadingOverlayHost(owned);mountImageTranslator();toggleMangaTranslation();await flush();env.runFrames();await flush();
+        const list=getMangaReadingCandidates();if(list.status!=='ready'||!list.items.length)throw Error('missing image');
+        expect((await readMangaReadingCandidate(list.items[0].token,new AbortController().signal)).status).toBe('ready');
+        const releaseCurrent=registerMangaReadingOverlayHost(owned);release();
+        expect((await readMangaReadingCandidate(list.items[0].token,new AbortController().signal)).status).toBe('ready');
+        front=fake;expect(await readMangaReadingCandidate(list.items[0].token,new AbortController().signal)).toEqual({status:'stale'});
+        releaseCurrent();owned.remove();fake.remove();
+    });
+    it('网页预置伪造标记的兄弟层变为前景时关闭已读快照',async()=>{
+        const env=readerPage(),fake=document.createElement('aside');fake.setAttribute('data-fluent-read-ui','');document.body.append(fake);
+        let covered=false;Object.assign(document,{elementsFromPoint:()=>covered?[fake,env.image,env.parent,document.body]:[env.image,env.parent,document.body]});
+        toggleMangaTranslation();await flush();env.runFrames();await flush();
+        const list=getMangaReadingCandidates();if(list.status!=='ready'||!list.items.length)throw Error('missing image');
+        expect((await readMangaReadingCandidate(list.items[0].token,new AbortController().signal)).status).toBe('ready');
+        const invalid=vi.fn(),release=observeMangaReadingCandidate(list.items[0].token,invalid);expect(release).toBeTypeOf('function');
+        const reader=env.observers.find(observer=>observer.observe.mock.calls[0]?.[1]?.attributeFilter?.includes('data-manga-reader'))!;
+        covered=true;reader.callback([{target:fake,type:'attributes',attributeName:'style'} as unknown as MutationRecord],{} as MutationObserver);
+        env.runFrames();expect(invalid).toHaveBeenCalledOnce();release!();fake.remove();
+    });
+    it.each(['hide','source'] as const)('网页标记祖先后 %s 仍立即关闭已读快照',async change=>{
+        const env=readerPage();Object.assign(document,{elementsFromPoint:()=>[env.image,env.parent,document.body]});
+        toggleMangaTranslation();await flush();env.runFrames();await flush();
+        const list=getMangaReadingCandidates();if(list.status!=='ready'||!list.items.length)throw Error('missing image');
+        expect((await readMangaReadingCandidate(list.items[0].token,new AbortController().signal)).status).toBe('ready');
+        const invalid=vi.fn(),release=observeMangaReadingCandidate(list.items[0].token,invalid);expect(release).toBeTypeOf('function');
+        env.parent.setAttribute('data-fluent-read-ui','');
+        if(change==='hide')env.extraStyles.set(env.parent,{display:'none',visibility:'visible',opacity:'1'});
+        else env.image.src='https://example.test/changed.png';
+        const reader=env.observers.find(observer=>observer.observe.mock.calls[0]?.[1]?.attributeFilter?.includes('data-manga-reader'))!;
+        reader.callback([{target:change==='hide'?env.parent:env.image,type:'attributes',attributeName:change==='hide'?'style':'src'} as unknown as MutationRecord],{} as MutationObserver);
+        expect(invalid).toHaveBeenCalledOnce();release!();
+    });
     function cacheChapter(env: ReturnType<typeof readerPage>, count: number) {
         let current = 0, nearby = -1;
         const rect = (index: number) => ({left:20,right:420,top:current===index?40:nearby===index?900:5000,
@@ -1375,24 +2288,211 @@ describe('视频预览不自动显示图片翻译', () => {
         const pages=[env.image];
         for(let i=1;i<count;i++){const image=addSecondHoverImage(env,()=>rect(i));image.src+=`?${i}`;image.className='zao-image';pages.push(image);}
         const scroll=()=>{for(const [name,callback] of env.windowObject.addEventListener.mock.calls)if(name==='scroll')(callback as EventListener)(new Event('scroll'));env.runFrames();};
-        return {pages, visit:async(index:number,near=-1)=>{current=index;nearby=near;scroll();await flush();env.runFrames();await flush();}, near:(index:number)=>{nearby=index;scroll();}};
+        const arrive = async (index: number, near = -1) => {current=index;nearby=near;scroll();await flush();env.runFrames();await flush();};
+        // visit 表示到达后停稳；同检查点返页与附近预合成仍使用 arrive/near，不推进阅读器的停留窗口。
+        return {pages, arrive, visit:async(index:number,near=-1)=>{
+            await arrive(index,near);vi.advanceTimersByTime(180);env.runFrames();await flush();
+        }, near:(index:number)=>{nearby=index;scroll();}};
     }
+    function canvasChapter() {
+        const env = readerPage();
+        // 该 DOM 夹具以微任务驱动编码；原生摘要需要宿主事件循环，故仅在此控制异步端口。
+        // 仍对完整 BufferSource 求真实 SHA-256，并保留子视图范围及独立的 32 字节结果。
+        vi.stubGlobal('crypto', {subtle: {digest: vi.fn(async (algorithm: AlgorithmIdentifier, data: BufferSource) => {
+            expect(algorithm).toBe('SHA-256');
+            const bytes = ArrayBuffer.isView(data)
+                ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+                : new Uint8Array(data);
+            return Uint8Array.from(createHash('sha256').update(bytes).digest()).buffer;
+        })}});
+        Object.assign(env.windowObject, {location: {href: 'https://manga.bilibili.com/mc123/456', origin: 'https://manga.bilibili.com'}});
+        env.parent.innerHTML = '<div class="images-container"><div class="view-container"><div class="image-container"><div class="bullet-screen"><div class="bullet-container"></div></div></div></div></div>';
+        const page = document.createElement('canvas'); page.width = 400; page.height = 200; page.getBoundingClientRect = env.image.getBoundingClientRect;
+        env.parent.querySelector('.image-container')!.prepend(page);
+        const interaction = env.parent.querySelector('.bullet-container')!;
+        Object.assign(document, {elementFromPoint: () => interaction});
+        vi.stubGlobal('createImageBitmap', vi.fn(async () => ({width: 10, height: 20, close: vi.fn()})));
+        return {...env, page, interaction};
+    }
+    it.each(['canvas','background','segment'] as const)('漫画 %s 处理中可按需查看状态，来源改变后失效',async surface=>{
+        const env=surface==='canvas'?canvasChapter():readerPage(), pending=deferred<typeof result>(), pendingSecond=deferred<typeof result>();
+        vi.stubGlobal('DOMRect',class {constructor(public x:number,public y:number,public width:number,public height:number){}get left(){return this.x;}get top(){return this.y;}get right(){return this.x+this.width;}get bottom(){return this.y+this.height;}});
+        let changeSource:()=>void;
+        if(surface==='canvas') {
+            const makeCanvas = (top: number) => {
+                const canvas=document.createElement('canvas');canvas.width=400;canvas.height=200;
+                canvas.getBoundingClientRect=()=>({left:20,right:420,top,bottom:top+200,width:400,height:200} as DOMRect);
+                const container=document.createElement('div');container.className='image-container';container.append(canvas);
+                const bullet=document.createElement('div');bullet.className='bullet-screen';const interaction=document.createElement('div');interaction.className='bullet-container';bullet.append(interaction);container.append(bullet);
+                env.parent.querySelector('.view-container')!.append(container);
+                return {canvas, interaction};
+            };
+            const second=makeCanvas(260), third=makeCanvas(480);
+            Object.assign(document,{elementFromPoint:(_x:number,y:number)=>y<250?(env as ReturnType<typeof canvasChapter>).interaction:y<470?second.interaction:third.interaction});
+            changeSource=()=>{third.canvas.width=401;};
+        } else if(surface==='background') {
+            Object.assign(env.windowObject,{location:{href:'https://comic.pixiv.net/viewer/stories/123',origin:'https://comic.pixiv.net'}});
+            env.image.remove();
+            const makeBg = (id: string, slug: string, top: number) => {
+                const page=document.createElement('div');page.id=id;page.style.backgroundImage=`url("blob:https://comic.pixiv.net/${slug}")`;
+                page.getBoundingClientRect=()=>({left:20,right:420,top,bottom:top+200,width:400,height:200} as DOMRect);env.parent.append(page);
+                env.extraStyles.set(page,{display:'block',visibility:'visible',opacity:'1',backgroundImage:page.style.backgroundImage,backgroundSize:'contain',backgroundRepeat:'no-repeat',backgroundOrigin:'padding-box',backgroundPosition:'50% 50%'});
+                return page;
+            };
+            const page=makeBg('page-1','waiting',40), second=makeBg('page-2','waiting2',260), third=makeBg('page-3','waiting3',480);
+            Object.assign(document,{elementFromPoint:(_x:number,y:number)=>y<250?page:y<470?second:third});
+            toggleMangaTranslation();
+            for(let step=0;step<4;step++){await flush();env.runFrames();await flush();}
+            changeSource=()=>{third.style.backgroundImage='url("blob:https://comic.pixiv.net/changed")';};
+        } else {
+            Object.defineProperty(env.image,'naturalHeight',{value:6000});env.setRect({left:20,top:-1800,width:400,height:6000,right:420,bottom:4200});
+            Object.assign(env.imageStyle,{paddingTop:'0px',paddingRight:'0px',paddingBottom:'0px',paddingLeft:'0px',borderTopWidth:'0px',borderRightWidth:'0px',borderBottomWidth:'0px',borderLeftWidth:'0px',objectFit:'fill'});
+            Object.assign(document,{elementFromPoint:()=>env.image});
+            changeSource=()=>{env.image.src='https://example.test/changed.png';};
+        }
+        client.translate.mockReturnValueOnce(pending.promise).mockReturnValueOnce(pendingSecond.promise);
+        expect(toggleMangaTranslation()).toBe(true);await flush();env.runFrames();await flush();
+        const list=getMangaReadingCandidates();if(list.status!=='ready')throw Error('no candidates');
+        const matching=list.items.filter(candidate=>candidate.kind===surface);expect(matching.length).toBeGreaterThanOrEqual(2);
+        const item=matching.at(-1);
+        const token=item!.token,signal=new AbortController().signal,count=client.translate.mock.calls.length;
+        expect(count).toBe(2);expect(await readMangaReadingCandidate(token,signal)).toEqual({status:'pending'});
+        expect(client.translate).toHaveBeenCalledTimes(count);
+        changeSource();expect(await readMangaReadingCandidate(token,signal)).toEqual({status:'stale'});
+        pending.resolve(result);pendingSecond.resolve(result);await flush();
+    });
+    it('取消后的原生编码迟迟不回调，重挂也不能开始下一次读取',async()=>{
+        const env=canvasChapter();client.translate.mockResolvedValue({...result,image:'',mangaPatches:{width:400,height:200,patches:[]}});
+        toggleMangaTranslation();await flush();env.runFrames();await flush();
+        let list=getMangaReadingCandidates();if(list.status!=='ready'||!list.items.length)throw Error('missing canvas');
+        env.setAutoEncode(false);const abort=new AbortController(),pending=readMangaReadingCandidate(list.items[0].token,abort.signal);
+        try {
+            await flush();expect(env.pendingPng).toHaveLength(1);abort.abort();expect(await pending).toEqual({status:'cancelled'});
+            for(let attempt=0;attempt<3;attempt++){
+                unmountImageTranslator();mountImageTranslator();env.setAutoEncode(true);toggleMangaTranslation();await flush();env.runFrames();await flush();
+                list=getMangaReadingCandidates();if(list.status!=='ready'||!list.items.length)throw Error('missing remounted canvas');
+                expect(await readMangaReadingCandidate(list.items[0].token,new AbortController().signal)).toEqual({status:'unavailable'});
+                expect(env.pendingPng).toHaveLength(1);
+            }
+            env.pendingPng[0](new Blob(['late']));await flush();
+            expect((await readMangaReadingCandidate(list.items[0].token,new AbortController().signal)).status).toBe('ready');
+        } finally {abort.abort();env.pendingPng[0]?.(new Blob(['cleanup']));}
+    });
+    it('完整入口把画布准备、阶段进度、交互遮罩和缓存复用接到同一漫画会话', async () => {
+        const env = canvasChapter(), statuses: MangaTranslationStatus[] = [];
+        const stop = subscribeMangaTranslation(status => statuses.push(status));
+        settings.from = 'ko'; settings.imageTranslationMangaDownloadConfirmed = true;
+        const packet = {...result, image: '', mangaPatches: {width: 400, height: 200, patches: [{x: 0, y: 0, width: 10, height: 20, image: 'data:image/png;base64,AQID'}]}};
+        client.translate.mockImplementation(async (_image, _source, _title, options) => {
+            options.onProgress('preparing', 20);
+            options.onProgress('recognizing', 50);
+            return packet;
+        });
+        expect(toggleMangaTranslation()).toBe(true); await flush(); env.runFrames(); await flush();
+        expect(client.prepare).not.toHaveBeenCalled();
+        expect(client.translate).toHaveBeenCalledWith(expect.any(String), 'ko', 'Image fixture', expect.objectContaining({manga: true, timeoutMs: 300_000}));
+        expect(statuses).toContainEqual(expect.objectContaining({stage: 'preparing', progress: 20}));
+        expect(statuses).toContainEqual(expect.objectContaining({stage: 'recognizing', progress: 50}));
+        const surface = env.roots.at(-1)!.querySelector('canvas')!;
+        expect(surface.style.display).toBe('block'); expect(env.page.width).toBe(400);
+        const candidates=getMangaReadingCandidates();expect(candidates.status).toBe('ready');
+        if(candidates.status!=='ready')throw Error('missing canvas');
+        expect(candidates.items[0].kind).toBe('canvas');
+        expect(await readMangaReadingCandidate(candidates.items[0].token,new AbortController().signal)).toMatchObject({status:'ready',lines:[{text:'完整译文'}]});
+        toggleMangaTranslation(); await flush(); expect(surface.style.display).toBe('none');
+        toggleMangaTranslation(); await flush(); expect(surface.style.display).toBe('block'); expect(client.translate).toHaveBeenCalledOnce();
+        Object.assign(document, {elementFromPoint: () => document.createElement('aside')});
+        for (const [name, listener] of env.windowObject.addEventListener.mock.calls) if (name === 'scroll') (listener as EventListener)(new Event('scroll'));
+        env.runFrames(); await flush();
+        expect(surface.style.display).toBe('none');
+        stop(); unmountImageTranslator(); expect(surface).toMatchObject({width: 0, height: 0});
+    });
+    it('漫画画布在准备进度期间暂停后拒绝迟到进度和结果绘制', async () => {
+        const env = canvasChapter(), pending = deferred<typeof result>(), statuses: MangaTranslationStatus[] = [];
+        const stop = subscribeMangaTranslation(status => statuses.push(status));
+        settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        client.translate.mockReturnValue(pending.promise);
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); expect(client.translate).toHaveBeenCalledOnce();
+        const {signal, onProgress} = client.translate.mock.calls[0][3] as {signal: AbortSignal; onProgress: (stage: string, progress?: number) => void};
+        toggleMangaTranslation(); await flush(); const count = statuses.length;
+        expect(signal.aborted).toBe(true); onProgress('preparing', 99); pending.resolve(result); await flush();
+        expect(statuses.slice(count).every(status => !status.active && status.progress !== 99)).toBe(true);
+        expect(client.prepare).not.toHaveBeenCalled();
+        expect(env.page).toMatchObject({width: 400, height: 200}); stop();
+    });
+    it('完整入口探测同源背景漫画并在快照识别后复用页面缓存', async () => {
+        const env = readerPage();
+        Object.assign(env.windowObject, {location: {href: 'https://comic.pixiv.net/viewer/stories/123', origin: 'https://comic.pixiv.net'}});
+        vi.stubGlobal('DOMRect', class {constructor(public x: number, public y: number, public width: number, public height: number) {} get left() {return this.x;} get top() {return this.y;} get right() {return this.x + this.width;} get bottom() {return this.y + this.height;}});
+        env.image.remove(); const page = document.createElement('div'); page.id = 'page-1'; page.style.backgroundImage = 'url("blob:https://comic.pixiv.net/fixture")'; page.getBoundingClientRect = env.image.getBoundingClientRect; env.parent.append(page);
+        env.extraStyles.set(page, {display: 'block', visibility: 'visible', opacity: '1', backgroundImage: page.style.backgroundImage, backgroundSize: 'contain', backgroundRepeat: 'no-repeat', backgroundOrigin: 'padding-box', backgroundPosition: '50% 50%'});
+        Object.assign(document, {elementFromPoint: () => page});
+        client.translate.mockResolvedValue({...result, lines: []});
+        // The first discovery starts the image probe; its ready callback schedules the actual reader entry.
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        expect(toggleMangaTranslation()).toBe(true); await flush(); env.runFrames(); await flush();
+        expect(client.translate).toHaveBeenCalledWith(expect.any(String), 'auto', 'Image fixture', expect.objectContaining({manga: true}));
+        const candidates=getMangaReadingCandidates();expect(candidates.status).toBe('ready');
+        if(candidates.status!=='ready')throw Error('missing background');
+        expect(candidates.items[0].kind).toBe('background');
+        expect(await readMangaReadingCandidate(candidates.items[0].token,new AbortController().signal)).toEqual({status:'empty'});
+        toggleMangaTranslation(); await flush(); toggleMangaTranslation(); await flush(); expect(client.translate).toHaveBeenCalledOnce();
+        expect(page.style.backgroundImage).toContain('blob:https://comic.pixiv.net/fixture');
+        unmountImageTranslator(); expect(env.canvases.every(canvas => canvas.width === 0 && canvas.height === 0)).toBe(true);
+    });
+    it.each(['canvas','background','segment'] as const)('漫画 %s 失败复用紧凑恢复条，单页重试进入会话且暂停/卸载清理', async surface => {
+        const env=surface==='canvas'?canvasChapter():readerPage(),statuses:MangaTranslationStatus[]=[];
+        const stop=subscribeMangaTranslation(status=>statuses.push(status));settings.imageTranslationMangaPrefetchPages=0;
+        vi.stubGlobal('DOMRect',class {constructor(public x:number,public y:number,public width:number,public height:number){}get left(){return this.x;}get top(){return this.y;}get right(){return this.x+this.width;}get bottom(){return this.y+this.height;}});
+        if(surface==='background') {
+            Object.assign(env.windowObject,{location:{href:'https://comic.pixiv.net/viewer/stories/123',origin:'https://comic.pixiv.net'}});
+            env.image.remove();const page=document.createElement('div');page.id='page-1';page.style.backgroundImage='url("blob:https://comic.pixiv.net/recovery")';page.getBoundingClientRect=env.image.getBoundingClientRect;env.parent.append(page);
+            env.extraStyles.set(page,{display:'block',visibility:'visible',opacity:'1',backgroundImage:page.style.backgroundImage,backgroundSize:'contain',backgroundRepeat:'no-repeat',backgroundOrigin:'padding-box',backgroundPosition:'50% 50%'});
+            Object.assign(document,{elementFromPoint:()=>page});
+            toggleMangaTranslation();await flush();env.runFrames();await flush();
+        }
+        if(surface==='segment') {
+            Object.defineProperty(env.image,'naturalHeight',{value:6000});env.setRect({left:20,top:40,width:400,height:6000,right:420,bottom:6040});
+            Object.assign(env.imageStyle,{paddingTop:'0px',paddingRight:'0px',paddingBottom:'0px',paddingLeft:'0px',borderTopWidth:'0px',borderRightWidth:'0px',borderBottomWidth:'0px',borderLeftWidth:'0px',objectFit:'fill'});
+            Object.assign(document,{elementFromPoint:()=>env.image});
+        }
+        client.translate.mockRejectedValueOnce(createImageTranslationFailure('provider error detail',{errorCode:'language'}));
+        expect(toggleMangaTranslation()).toBe(true);await flush();env.runFrames();await flush();
+        const list=getMangaReadingCandidates();if(list.status!=='ready')throw Error('no candidates');
+        const candidate=list.items.find(item=>item.kind===surface);expect(candidate).toBeDefined();
+        expect(await readMangaReadingCandidate(candidate!.token,new AbortController().signal)).toEqual({status:'error'});
+        const feedback=env.roots.at(-1)!.querySelector<HTMLElement>('.fr-image-feedback')!;
+        expect(feedback.hidden).toBe(false);expect(feedback.querySelector('.fr-image-error-details')!.textContent).toContain('provider error detail');
+        expect(statuses.at(-1)).toMatchObject({errors:1,pending:false});
+        env.dispatch(feedback.querySelector('.fr-image-model-settings')!,'click');await flush();
+        expect(client.settings).toHaveBeenLastCalledWith({type:'openOptionsPage',section:'settings-services',service:'localTranslation'});
+        settings.uiLanguage='en-US';await flush();expect(feedback.querySelector('.fluent-read-image-translation-button')!.textContent).toBe('Retry');
+        const pending=deferred<typeof result>();client.translate.mockReturnValueOnce(pending.promise);
+        env.dispatch(feedback.querySelector('.fluent-read-image-translation-button')!,'click');await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);expect(statuses.at(-1)).toMatchObject({pending:true,errors:0});expect(feedback.isConnected).toBe(false);
+        pending.resolve({...result,lines:[]});await flush();env.runFrames();await flush();
+        expect(statuses.at(-1)).toMatchObject({pending:false,errors:0,completed:1});
+        toggleMangaTranslation();await flush();expect(env.roots.at(-1)!.querySelector('.fr-image-feedback')).toBeNull();
+        const originalCanvas=surface==='canvas'?(env as ReturnType<typeof canvasChapter>).page:undefined;
+        unmountImageTranslator();expect(env.canvases.filter(canvas=>canvas!==originalCanvas).every(canvas=>canvas.width===0 && canvas.height===0)).toBe(true);
+        if(originalCanvas)expect(originalCanvas).toMatchObject({width:400,height:200});stop();
+    });
     it.each([
         ['https://mangalib.me/ru/1--title/read/v22/c129?p=2','ru','<div data-reader-mode="vertical"><main data-reader-info-visible="true"><div><div data-page="2" data-target></div></div></main></div>'],
         ['https://mangahub.ru/read/123?page=2','ru','<reader-viewer><reader-scan class="reader-viewer-scan" data-target></reader-scan></reader-viewer>'],
         ['https://comic.naver.com/webtoon/detail?titleId=855297&no=1','ko','<div id="sectionContWide" data-target></div>'],
-    ])('自动漫画路径 %s 在下载确认后使用 %s，缓存复用并尊重手动源语言', async (href,source,markup) => {
+    ])('自动漫画路径 %s 统一走 PaddleOCR 并使用 %s，缓存复用并尊重手动源语言', async (href,source,markup) => {
         const env=readerPage();Object.assign(env.windowObject,{location:{href}});env.parent.innerHTML=markup;
         env.parent.querySelector('[data-target]')!.appendChild(env.image);env.image.className='reader-viewer-img';env.image.id='content_image_0';
         settings.from='auto';settings.imageTranslationMangaDownloadConfirmed=true;settings.imageTranslationOcrEngine='paddle';
-        toggleMangaTranslation();await flush();
-        expect(client.prepare).toHaveBeenCalledWith(source,expect.any(AbortSignal),expect.any(Function));
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();
+        expect(client.prepare).not.toHaveBeenCalled();
         expect(client.translate).toHaveBeenCalledWith(expect.any(String),source,expect.any(String),expect.objectContaining({manga:true}));
         expect(settings.from).toBe('auto');expect(env.bitmap()).not.toBeNull();
         toggleMangaTranslation();await flush();expect(env.bitmap()).toBeNull();toggleMangaTranslation();await flush();
-        expect(client.translate).toHaveBeenCalledOnce();expect(client.prepare).toHaveBeenCalledOnce();
+        expect(client.translate).toHaveBeenCalledOnce();expect(client.prepare).not.toHaveBeenCalled();
         settings.from='en';await flush();env.runFrames();await flush();
-        expect(client.translate.mock.calls.at(-1)?.[1]).toBe('en');expect(client.prepare).toHaveBeenCalledOnce();
+        expect(client.translate.mock.calls.at(-1)?.[1]).toBe('en');expect(client.prepare).not.toHaveBeenCalled();
     });
     it('已知俄语漫画页的普通图片翻译仍遵循全局自动源语言', async () => {
         const env=readerPage();Object.assign(env.windowObject,{location:{href:'https://mangalib.me/ru/1--title/read/v22/c129'}});
@@ -1403,11 +2503,11 @@ describe('视频预览不自动显示图片翻译', () => {
         const env=readerPage(),href='https://mangalib.me/ru/1--title/read/v22/c129';Object.assign(env.windowObject,{location:{href}});
         env.parent.innerHTML='<div data-reader-mode="vertical"><main data-reader-info-visible="true"><div><div data-page="1" data-target></div></div></main></div>';
         env.parent.querySelector('[data-target]')!.appendChild(env.image);settings.imageTranslationMangaDownloadConfirmed=true;
-        toggleMangaTranslation();await flush();expect(client.translate.mock.calls.at(-1)?.[1]).toBe('ru');
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();expect(client.translate.mock.calls.at(-1)?.[1]).toBe('ru');
         settings.imageTranslationMangaSites=[{hostname:'mangalib.me',pathPrefix:'/ru/1--title/read/v22/c129',selector:'.zao-image'}];
         await flush();env.runFrames();await flush();
         expect(client.translate).toHaveBeenCalledTimes(2);expect(client.translate.mock.calls.at(-1)?.[1]).toBe('auto');
-        expect(settings.from).toBe('auto');expect(client.prepare).toHaveBeenCalledOnce();
+        expect(settings.from).toBe('auto');expect(client.prepare).not.toHaveBeenCalled();
     });
     it('自动韩语漫画的长图分段快照共用有效语言，原图尺寸保留', async () => {
         vi.stubGlobal('DOMRect',class {constructor(public x:number,public y:number,public width:number,public height:number){}get left(){return this.x;}get top(){return this.y;}get right(){return this.x+this.width;}get bottom(){return this.y+this.height;}});
@@ -1416,50 +2516,447 @@ describe('视频预览不自动显示图片翻译', () => {
         Object.assign(env.imageStyle,{paddingTop:'0px',paddingRight:'0px',paddingBottom:'0px',paddingLeft:'0px',borderTopWidth:'0px',borderRightWidth:'0px',borderBottomWidth:'0px',borderLeftWidth:'0px',objectFit:'fill'});
         env.setRect({left:20,top:40,width:400,height:6000,right:420,bottom:6040});
         settings.from='auto';settings.imageTranslationMangaDownloadConfirmed=true;settings.imageTranslationMangaPrefetchPages=0;
-        client.translate.mockResolvedValue({...result,lines:[]});toggleMangaTranslation();await flush();
-        expect(client.prepare).toHaveBeenCalledWith('ko',expect.any(AbortSignal),expect.any(Function));
-        expect(client.translate).toHaveBeenCalledWith(expect.any(String),'ko',expect.any(String),expect.objectContaining({manga:true}));
+        client.translate.mockResolvedValue({...result,lines:[]});toggleMangaTranslation();await flush(); env.runFrames(); await flush();
+        expect(client.prepare).not.toHaveBeenCalled();
+        expect(client.translate).toHaveBeenCalledWith(expect.any(String),'ko',expect.any(String),expect.objectContaining({manga:true,mangaViewport:{x:0,y:0,width:400,height:2048}}));
         expect(settings.from).toBe('auto');expect(env.image.naturalHeight).toBe(6000);
+        Object.assign(document,{elementFromPoint:()=>env.image});env.runFrames();await flush();
+        const candidates=getMangaReadingCandidates();expect(candidates.status).toBe('ready');
+        if(candidates.status!=='ready')throw Error('missing segment');
+        expect(candidates.items[0]).toMatchObject({kind:'segment',segment:{top:0}});
+        expect(await readMangaReadingCandidate(candidates.items[0].token,new AbortController().signal)).toEqual({status:'empty'});
         unmountImageTranslator();expect(env.image.style.opacity).not.toBe('0');
     });
-    it.each(['ru', 'ko-KR'])('漫画 %s 已确认后准备语言包，暂停再开复用译图，单图引擎不影响准备', async source => {
+    it.each(['ru', 'ko-KR', 'ar', 'he'])('漫画 %s 统一走 PaddleOCR，暂停再开复用译图且不准备 Tesseract 语言包', async source => {
         const env = readerPage();settings.from = source;settings.imageTranslationOcrEngine = 'paddle';settings.imageTranslationMangaDownloadConfirmed = true;
-        toggleMangaTranslation();await flush();
-        expect(client.prepare).toHaveBeenCalledWith(source, expect.any(AbortSignal), expect.any(Function));
-        expect(client.prepare.mock.invocationCallOrder[0]).toBeLessThan(client.translate.mock.invocationCallOrder[0]);
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();
+        expect(client.prepare).not.toHaveBeenCalled();
         expect(client.translate).toHaveBeenCalledWith(expect.any(String), source, expect.any(String), expect.objectContaining({manga: true}));
         expect(env.bitmap()).not.toBeNull();toggleMangaTranslation();await flush();expect(env.bitmap()).toBeNull();
         toggleMangaTranslation();await flush();expect(env.bitmap()).not.toBeNull();
-        expect(client.prepare).toHaveBeenCalledOnce();expect(client.translate).toHaveBeenCalledOnce();
+        expect(client.prepare).not.toHaveBeenCalled();expect(client.translate).toHaveBeenCalledOnce();
     });
-    it('漫画未确认下载时不自动准备俄语包，失败保留原图与重试能力', async () => {
-        const env = readerPage();settings.from = 'ru';client.translate.mockRejectedValueOnce(new Error('请先下载语言包'));
+    it('漫画配置变化后的刷新帧前不发起旧请求，帧后按当前配置开始', async () => {
+        const env=readerPage();settings.from='ru';settings.imageTranslationMangaDownloadConfirmed=true;
+        expect(toggleMangaTranslation()).toBe(true);await flush();
+        expect(client.prepare).not.toHaveBeenCalled();expect(client.translate).not.toHaveBeenCalled();
+        env.runFrames();await flush();
+        expect(client.prepare).not.toHaveBeenCalled();
+        expect(client.translate).toHaveBeenCalledWith(expect.any(String),'ru',expect.any(String),expect.objectContaining({manga:true}));
+    });
+    it('漫画识别失败保留原图与重试能力，重新开启会话可恢复', async () => {
+        const env = readerPage();settings.from = 'ru';client.translate.mockRejectedValueOnce(new Error('模型加载失败'));
         const listener = vi.fn(), stop = subscribeMangaTranslation(listener);
-        toggleMangaTranslation();await flush();expect(client.prepare).not.toHaveBeenCalled();
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();expect(client.prepare).not.toHaveBeenCalled();
         expect(env.bitmap()).toBeNull();expect(env.image.style.opacity).not.toBe('0');
         expect(listener).toHaveBeenLastCalledWith(expect.objectContaining({errors: 1}));
-        settings.imageTranslationMangaDownloadConfirmed = true;
         toggleMangaTranslation();await flush();toggleMangaTranslation();await flush();
-        expect(client.prepare).toHaveBeenCalledWith('ru', expect.any(AbortSignal), expect.any(Function));expect(env.bitmap()).not.toBeNull();stop();
+        expect(client.prepare).not.toHaveBeenCalled();expect(client.translate).toHaveBeenCalledTimes(2);expect(env.bitmap()).not.toBeNull();stop();
     });
-    it.each(['pause', 'language', 'unmount'])('准备漫画语言包期间 %s 后不发起旧识别、不改原图', async action => {
+    it.each(['pause', 'language', 'unmount'])('漫画识别在途 %s 后不写入旧结果、不改原图', async action => {
         const env = readerPage();settings.from = 'ko';settings.imageTranslationMangaDownloadConfirmed = true;
-        const wait = deferred<void>();client.prepare.mockReturnValueOnce(wait.promise);
-        toggleMangaTranslation();await flush();expect(client.prepare).toHaveBeenCalledOnce();expect(client.translate).not.toHaveBeenCalled();
-        const signal = client.prepare.mock.calls[0][1] as AbortSignal;
+        const wait = deferred<typeof result>();client.translate.mockReturnValueOnce(wait.promise);
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();expect(client.translate).toHaveBeenCalledOnce();
+        const signal = client.translate.mock.calls[0][3].signal as AbortSignal;
         if (action === 'pause') toggleMangaTranslation();
-        if (action === 'language') settings.from = 'ru';
+        if (action === 'language') {client.translate.mockReturnValueOnce(deferred<typeof result>().promise); settings.from = 'ru';}
         if (action === 'unmount') unmountImageTranslator();
-        await flush();wait.resolve();await flush();
-        expect(client.translate).not.toHaveBeenCalled();expect(env.bitmap()).toBeNull();expect(env.image.style.opacity).not.toBe('0');
-        if (action !== 'language') expect(signal.aborted).toBe(true);
+        await flush();wait.resolve(result);await flush();
+        expect(client.prepare).not.toHaveBeenCalled();expect(env.bitmap()).toBeNull();expect(env.image.style.opacity).not.toBe('0');
+        expect(signal.aborted).toBe(true);
     });
-    it('漫画语言包准备失败后暂停再开可以重试，已确认状态不丢失', async () => {
+    it('漫画识别失败后通过会话重试，失败与成功同步更新页面状态', async () => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        client.translate.mockRejectedValueOnce(new Error('first failed')).mockRejectedValueOnce(new Error('retry failed'));
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        expect(statuses.at(-1)).toMatchObject({active: true, errors: 1, completed: 0, pending: false});
+        const retry = env.roots.at(-1)!.querySelector('.fluent-read-image-translation-button') as HTMLButtonElement;
+        expect(retry.hidden).toBe(false); env.dispatch(retry, 'click'); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        expect(statuses.at(-1)).toMatchObject({active: true, errors: 1, completed: 0, pending: false});
+        expect(retry.hidden).toBe(false); env.dispatch(retry, 'click'); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3); expect(client.prepare).not.toHaveBeenCalled();
+        expect(env.bitmap()).not.toBeNull();
+        expect(statuses.at(-1)).toMatchObject({active: true, errors: 0, completed: 1, pending: false});
+        stop();
+    });
+    it('漫画失败重试等待并发槽位空闲后排队执行', async () => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        const second = addSecondHoverImage(env, () => env.image.getBoundingClientRect()); second.className = 'zao-image';
+        const third = addSecondHoverImage(env, () => env.image.getBoundingClientRect()); third.className = 'zao-image';
+        const waitingSecond = deferred<typeof result>(), waitingThird = deferred<typeof result>();
+        client.translate.mockRejectedValueOnce(new Error('first failed')).mockReturnValueOnce(waitingSecond.promise).mockReturnValueOnce(waitingThird.promise);
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3);
+        expect(statuses.at(-1)).toMatchObject({active: true, errors: 1, pending: true});
+        const retry = Array.from(env.roots.at(-1)!.querySelectorAll('.fluent-read-image-translation-button')).find(button => (button as HTMLButtonElement).dataset.phase === 'error') as HTMLButtonElement;
+        expect(retry).toBeTruthy(); env.dispatch(retry, 'click'); await flush();
+        env.dispatch(retry, 'click'); env.dispatch(retry, 'click'); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3);
+        waitingSecond.resolve(result); waitingThird.resolve(result); await flush(); await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(4); expect(client.prepare).not.toHaveBeenCalled();
+        expect(statuses.at(-1)).toMatchObject({active: true, errors: 0, completed: 3, pending: false});
+        stop();
+    });
+    it('漫画失败重试排队后暂停不会启动旧页', async () => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        const second = addSecondHoverImage(env, () => env.image.getBoundingClientRect()); second.className = 'zao-image';
+        const third = addSecondHoverImage(env, () => env.image.getBoundingClientRect()); third.className = 'zao-image';
+        const waitingSecond = deferred<typeof result>(), waitingThird = deferred<typeof result>();
+        client.translate.mockRejectedValueOnce(new Error('first failed')).mockReturnValueOnce(waitingSecond.promise).mockReturnValueOnce(waitingThird.promise);
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        const signal = client.translate.mock.calls[1][3].signal as AbortSignal;
+        const retry = Array.from(env.roots.at(-1)!.querySelectorAll('.fluent-read-image-translation-button')).find(button => (button as HTMLButtonElement).dataset.phase === 'error') as HTMLButtonElement;
+        env.dispatch(retry, 'click'); await flush(); expect(client.translate).toHaveBeenCalledTimes(3);
+        toggleMangaTranslation(); expect(signal.aborted).toBe(true); waitingSecond.resolve(result); waitingThird.resolve(result); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3); expect(client.prepare).not.toHaveBeenCalled();
+    });
+
+    it('漫画失败重试排队后切换语言，使用新语言开始处理', async () => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        const second = addSecondHoverImage(env, () => env.image.getBoundingClientRect()); second.className = 'zao-image';
+        const third = addSecondHoverImage(env, () => env.image.getBoundingClientRect()); third.className = 'zao-image';
+        const waitingSecond = deferred<typeof result>(), waitingThird = deferred<typeof result>();
+        client.translate.mockRejectedValueOnce(new Error('first failed')).mockReturnValueOnce(waitingSecond.promise).mockReturnValueOnce(waitingThird.promise);
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        const retry = Array.from(env.roots.at(-1)!.querySelectorAll('.fluent-read-image-translation-button')).find(button => (button as HTMLButtonElement).dataset.phase === 'error') as HTMLButtonElement;
+        env.dispatch(retry, 'click'); await flush(); expect(client.translate).toHaveBeenCalledTimes(3);
+        const signal = client.translate.mock.calls[1][3].signal as AbortSignal;
+        settings.from = 'en'; await flush(); env.runFrames(); await flush();
+        waitingSecond.resolve(result); waitingThird.resolve(result); await flush(); await flush();
+        expect(signal.aborted).toBe(true); expect(client.prepare).not.toHaveBeenCalled();
+        expect(client.translate.mock.calls.slice(3).length).toBeGreaterThan(0);
+        expect(client.translate.mock.calls.slice(3).every(call => call[1] === 'en')).toBe(true);
+    });
+    it('漫画页面隐藏时拒绝失败重试，恢复可见后仍可重试', async () => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        client.translate.mockRejectedValueOnce(new Error('first failed')); toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        const retry = env.roots.at(-1)!.querySelector('.fluent-read-image-translation-button') as HTMLButtonElement;
+        Object.defineProperty(document, 'hidden', {configurable: true, value: true});
+        env.dispatch(retry, 'click'); await flush(); expect(client.translate).toHaveBeenCalledTimes(1);
+        expect(retry.hidden).toBe(false);
+        Object.defineProperty(document, 'hidden', {configurable: true, value: false});
+        env.dispatch(retry, 'click'); await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2); expect(client.prepare).not.toHaveBeenCalled();
+        expect(env.bitmap()).not.toBeNull();
+    });
+    it('卸载后失效的漫画重试按钮不再发起请求', async () => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        client.translate.mockRejectedValueOnce(new Error('first failed')); toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        const retry = env.roots.at(-1)!.querySelector('.fluent-read-image-translation-button') as HTMLButtonElement;
+        unmountImageTranslator(); env.dispatch(retry, 'click'); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(1); expect(client.prepare).not.toHaveBeenCalled();
+    });
+    it('漫画暂停后右键单页失败，重试按钮仍可恢复翻译', async () => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        client.translate.mockRejectedValueOnce(new Error('first failed')).mockRejectedValueOnce(new Error('second failed'));
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); expect(client.translate).toHaveBeenCalledTimes(1);
+        toggleMangaTranslation(); expect(statuses.at(-1)).toMatchObject({active: false});
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        const retry = env.roots.at(-1)!.querySelector('.fluent-read-image-translation-button') as HTMLButtonElement;
+        expect(retry.hidden).toBe(false); env.dispatch(retry, 'click'); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3); expect(client.prepare).not.toHaveBeenCalled();
+        expect(env.bitmap()).not.toBeNull(); expect(statuses.at(-1)).toMatchObject({active: false});
+        stop();
+    });
+    it('漫画暂停后右键失败，再切换识别语言时按新语言重新翻译', async () => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        client.translate.mockRejectedValueOnce(new Error('first failed')).mockRejectedValueOnce(new Error('second failed'));
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); toggleMangaTranslation();
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        const retry = env.roots.at(-1)!.querySelector('.fluent-read-image-translation-button') as HTMLButtonElement;
+        expect(retry.hidden).toBe(false); settings.from = 'en'; await flush();
+        env.dispatch(retry, 'click'); await flush();
+        expect(client.prepare).not.toHaveBeenCalled(); expect(client.translate).toHaveBeenCalledTimes(3);
+        expect(client.translate.mock.calls[2][1]).toBe('en'); expect(env.bitmap()).not.toBeNull();
+    });
+    it.each(['success', 'failure'] as const)('暂停后右键任务在途重开漫画会话，%s 与会话状态同步', async outcome => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        client.translate.mockRejectedValueOnce(new Error('first failed'));
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); toggleMangaTranslation();
+        const pending = deferred<typeof result>(); client.translate.mockReturnValueOnce(pending.promise);
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        toggleMangaTranslation(); await flush();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: true, errors: 0, completed: 0});
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        if (outcome === 'success') pending.resolve(result); else pending.reject(new Error('second failed'));
+        await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2); expect(client.prepare).not.toHaveBeenCalled();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: false, errors: outcome === 'success' ? 0 : 1, completed: outcome === 'success' ? 1 : 0});
+        if (outcome === 'success') expect(env.bitmap()).not.toBeNull();
+        else expect((env.roots.at(-1)!.querySelector('.fluent-read-image-translation-button') as HTMLButtonElement).hidden).toBe(false);
+        stop();
+    });
+    async function queuedPausedManga() {
         const env = readerPage();settings.from = 'ru';settings.imageTranslationMangaDownloadConfirmed = true;
-        client.prepare.mockRejectedValueOnce(new Error('download failed'));
-        toggleMangaTranslation();await flush();expect(client.translate).not.toHaveBeenCalled();expect(env.bitmap()).toBeNull();
+        client.translate.mockRejectedValueOnce(new Error('first failed'));
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();toggleMangaTranslation();
+        const old = deferred<typeof result>();client.translate.mockReturnValueOnce(old.promise);
+        env.dispatch(env.image, 'contextmenu');expect(toggleContextMenuImage(env.image.src)).toBe(true);await flush();
+        toggleMangaTranslation();await flush();toggleMangaTranslation();
+        env.dispatch(env.image, 'contextmenu');expect(toggleContextMenuImage(env.image.src)).toBe(true);await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        const feedback = env.roots.at(-1)!.querySelector('.fr-image-feedback') as HTMLElement;
+        return {env, old, feedback};
+    }
+    it('暂停后右键单页等待旧任务结束时展示可取消的排队反馈', async () => {
+        const {old, feedback} = await queuedPausedManga();
+        expect(feedback.hidden).toBe(false);
+        expect(feedback.textContent).toMatch(/等待|排队/);
+        expect(Array.from(feedback.querySelectorAll('button')).some(button => !button.hidden && /取消/.test(button.textContent || ''))).toBe(true);
+        old.resolve(result);await flush();await flush();
+        expect(client.prepare).not.toHaveBeenCalled();expect(client.translate).toHaveBeenCalledTimes(3);
+    });
+    it.each(['resolve', 'reject'] as const)('取消暂停单页排队，旧任务迟到 %s 不启动待处理任务', async late => {
+        const {env, old, feedback} = await queuedPausedManga();
+        const cancel = Array.from(feedback.querySelectorAll('button')).find(button => !button.hidden && /取消/.test(button.textContent || ''));
+        expect(cancel).toBeTruthy();env.dispatch(cancel!, 'click');await flush();
+        expect(feedback.hidden).toBe(true);
+        if (late === 'resolve') old.resolve(result);else old.reject(new Error('late failure'));
+        await flush();await flush();env.runFrames();await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);expect(env.bitmap()).toBeNull();
+    });
+    it.each(['resolve', 'reject'] as const)('取消排队后再次右键，旧任务迟到 %s 只启动新等待一次', async late => {
+        const {env, old, feedback} = await queuedPausedManga();
+        const cancel = Array.from(feedback.querySelectorAll('button')).find(button => !button.hidden && /取消/.test(button.textContent || ''));
+        expect(cancel).toBeTruthy();env.dispatch(cancel!, 'click');await flush();
+        const next = deferred<typeof result>();client.translate.mockReturnValueOnce(next.promise);
+        env.dispatch(env.image, 'contextmenu');expect(toggleContextMenuImage(env.image.src)).toBe(true);await flush();
+        expect(feedback.hidden).toBe(false);expect(feedback.textContent).toMatch(/等待|排队/);
+        if (late === 'resolve') old.resolve(result);else old.reject(new Error('late failure'));
+        await flush();await flush();expect(client.translate).toHaveBeenCalledTimes(3);expect(env.bitmap()).toBeNull();
+        next.resolve(result);await flush();await flush();expect(client.translate).toHaveBeenCalledTimes(3);expect(env.bitmap()).not.toBeNull();
+    });
+    it.each([['source', 'resolve'], ['source', 'reject'], ['config', 'resolve'], ['config', 'reject'], ['unmount', 'resolve'], ['unmount', 'reject']] as const)(
+        '暂停单页排队期间 %s，旧任务迟到 %s 不启动待处理任务', async (change, late) => {
+            const {env, old} = await queuedPausedManga();
+            if (change === 'source') {env.image.src = 'https://example.test/changed-page.png';env.notify();env.runFrames();}
+            if (change === 'config') settings.from = 'en';
+            if (change === 'unmount') unmountImageTranslator();
+            await flush();
+            if (late === 'resolve') old.resolve(result);else old.reject(new Error('late failure'));
+            await flush();await flush();env.runFrames();await flush();
+            expect(client.translate).toHaveBeenCalledTimes(2);expect(env.bitmap()).toBeNull();
+        });
+    it.each(['resolve', 'reject'] as const)('暂停单页排队后来源先变化而布局帧未运行，旧任务迟到 %s 也清除等待提示', async late => {
+        const {env, old, feedback} = await queuedPausedManga();
+        expect(feedback.hidden).toBe(false);env.image.src = 'https://example.test/changed-before-layout.png';
+        if (late === 'resolve') old.resolve(result);else old.reject(new Error('late failure'));
+        await flush();await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        expect(feedback.hidden).toBe(true);expect(env.bitmap()).toBeNull();
+    });
+    it.each(['resolve', 'reject'] as const)('暂停单页排队后重开漫画，旧任务迟到 %s 只启动会话拥有的任务', async late => {
+        const {env, old, feedback} = await queuedPausedManga();
+        const next = deferred<typeof result>();client.translate.mockReturnValueOnce(next.promise);
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        toggleMangaTranslation();await flush();expect(statuses.at(-1)).toMatchObject({active: true, pending: true});
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        if (late === 'resolve') old.resolve(result);else old.reject(new Error('late failure'));
+        await flush();await flush();env.runFrames();await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3);expect(env.bitmap()).toBeNull();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: true});
+        expect(feedback.textContent).not.toMatch(/排队/);
+        next.resolve(result);await flush();await flush();expect(client.translate).toHaveBeenCalledTimes(3);
+        expect(env.bitmap()).not.toBeNull();stop();
+    });
+    it('接管右键任务后暂停取消，旧任务迟到不清除新的单页任务', async () => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        client.translate.mockRejectedValueOnce(new Error('first failed'));
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); toggleMangaTranslation();
+        const old = deferred<typeof result>(), current = deferred<typeof result>();
+        let inFlight = 0, maximum = 0;
+        const track = (promise: Promise<typeof result>) => {inFlight++; maximum = Math.max(maximum, inFlight);return promise.finally(() => {inFlight--;});};
+        client.translate.mockImplementationOnce(() => track(old.promise)).mockImplementationOnce(() => track(current.promise));
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        const oldSignal = client.translate.mock.calls[1][3].signal as AbortSignal;
+        toggleMangaTranslation(); await flush(); expect(statuses.at(-1)).toMatchObject({active: true, pending: true});
+        toggleMangaTranslation(); expect(oldSignal.aborted).toBe(true);
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2); expect(inFlight).toBe(1);
+        old.resolve(result); await flush(); await flush(); expect(env.bitmap()).toBeNull();
+        expect(client.translate).toHaveBeenCalledTimes(3); expect(maximum).toBe(1);
+        toggleMangaTranslation(); await flush();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: true, errors: 0, completed: 0});
+        expect(client.translate).toHaveBeenCalledTimes(3);
+        current.resolve(result); await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3); expect(env.bitmap()).not.toBeNull();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: false, errors: 0, completed: 1});
+        stop();
+    });
+    it('接管的任务忽略取消时，暂停重开须等待旧请求结束再启动新任务', async () => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        client.translate.mockRejectedValueOnce(new Error('first failed'));
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); toggleMangaTranslation();
+        const old = deferred<typeof result>(), next = deferred<typeof result>();
+        let inFlight = 0, maximum = 0;
+        const track = (promise: Promise<typeof result>) => {inFlight++; maximum = Math.max(maximum, inFlight);return promise.finally(() => {inFlight--;});};
+        client.translate.mockImplementationOnce(() => track(old.promise)).mockImplementationOnce(() => track(next.promise));
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        const signal = client.translate.mock.calls[1][3].signal as AbortSignal;
+        toggleMangaTranslation(); await flush(); expect(statuses.at(-1)).toMatchObject({active: true, pending: true});
+        toggleMangaTranslation(); expect(signal.aborted).toBe(true); toggleMangaTranslation(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2); expect(inFlight).toBe(1);
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: true, errors: 0, completed: 0});
+        old.resolve(result); await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3); expect(maximum).toBe(1);
+        expect(env.bitmap()).toBeNull();
+        next.resolve(result); await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3); expect(env.bitmap()).not.toBeNull();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: false, errors: 0, completed: 1});
+        stop();
+    });
+    it.each(['resolve', 'reject'] as const)('普通单图在途时开启漫画取消旧请求，迟到 %s 不覆盖漫画结果', async late => {
+        const env = readerPage(); settings.from = 'en';
+        const old = deferred<typeof result>(), current = deferred<typeof result>();
+        let inFlight = 0, maximum = 0;
+        const track = (promise: Promise<typeof result>) => {inFlight++; maximum = Math.max(maximum, inFlight);return promise.finally(() => {inFlight--;});};
+        client.translate.mockImplementationOnce(() => track(old.promise)).mockImplementationOnce(() => track(current.promise));
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        expect(client.translate).toHaveBeenCalledOnce();
+        const firstOptions = client.translate.mock.calls[0][3], oldSignal = firstOptions.signal as AbortSignal;
+        expect(firstOptions.manga).toBeUndefined();
+        toggleMangaTranslation(); await flush();
+        expect(oldSignal.aborted).toBe(true); expect(client.translate).toHaveBeenCalledOnce(); expect(inFlight).toBe(1);
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: true, errors: 0, completed: 0});
+        if (late === 'resolve') old.resolve(result); else old.reject(new Error('late ordinary image failure'));
+        await flush(); await flush(); expect(client.translate).toHaveBeenCalledOnce();
+        env.runFrames(); await flush(); await flush(); expect(client.translate).toHaveBeenCalledTimes(2); expect(maximum).toBe(1);
+        expect(client.translate.mock.calls[1][3].manga).toBe(true);
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: true, errors: 0, completed: 0});
+        current.resolve(result); await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2); expect(env.bitmap()).not.toBeNull();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: false, errors: 0, completed: 1});
+        stop();
+    });
+    it('开启漫画时先撤下已完成的普通译图，漫画无可绘结果时保留原图', async () => {
+        const env = readerPage();
+        env.dispatch(env.image, 'contextmenu');
+        expect(toggleContextMenuImage(env.image.src)).toBe(true);
+        await flush();
+        const ordinary = env.bitmap()!;
+        expect(ordinary.isConnected).toBe(true);
+        const manga = deferred<typeof result>();
+        client.translate.mockReturnValueOnce(manga.promise);
+
+        toggleMangaTranslation(); await flush();
+        expect(client.translate.mock.calls[1][3].manga).toBe(true);
+        expect(ordinary.isConnected).toBe(false);
+        expect(env.image.style.opacity).not.toBe('0');
+        manga.resolve({...result, lines: []}); await flush();
+        expect(env.bitmap()).toBeNull();
+        expect(env.image.style.opacity).not.toBe('0');
+    });
+    it.each(['hidden', 'scroll'] as const)('普通单图交接等待期间进入 %s，旧任务结束后仍等待可调度', async pause => {
+        const env = readerPage(); settings.from = 'en';
+        const old = deferred<typeof result>(), current = deferred<typeof result>(); client.translate.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        const signal = client.translate.mock.calls[0][3].signal as AbortSignal;
+        toggleMangaTranslation(); await flush(); expect(signal.aborted).toBe(true);
+        if (pause === 'hidden') {
+            Object.defineProperty(document, 'hidden', {configurable: true, value: true});
+            document.dispatchEvent(new document.defaultView!.Event('visibilitychange'));
+        } else for (const [name, callback] of env.windowObject.addEventListener.mock.calls) {
+            if (name === 'scroll') (callback as EventListener)(new Event('scroll'));
+        }
+        env.runFrames(); await flush(); old.resolve(result); await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledOnce(); expect(env.bitmap()).toBeNull();
+        if (pause === 'hidden') {
+            Object.defineProperty(document, 'hidden', {configurable: true, value: false});
+            document.dispatchEvent(new document.defaultView!.Event('visibilitychange'));
+        } else vi.advanceTimersByTime(180);
+        env.runFrames(); await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2); expect(client.translate.mock.calls[1][3].manga).toBe(true);
+        current.resolve(result); await flush(); await flush(); expect(env.bitmap()).not.toBeNull();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: false, errors: 0, completed: 1});
+        stop();
+    });
+    it.each(['source', 'route'] as const)('交接等待结束后发现帧之前改变 %s，不使用旧页面身份', async change => {
+        const env = readerPage(); settings.from = 'en';
+        const old = deferred<typeof result>(), current = deferred<typeof result>(); client.translate.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        toggleMangaTranslation(); await flush();
+        old.resolve(result); await flush(); await flush();
+        expect(client.translate).toHaveBeenCalledOnce(); expect(env.bitmap()).toBeNull();
+        if (change === 'source') {env.image.src = 'https://example.test/new-page.png'; env.notify();}
+        else {
+            (env.windowObject as typeof env.windowObject & {location: {href: string}}).location.href = 'https://mangaplus.shueisha.co.jp/viewer/1024051';
+            document.dispatchEvent(new document.defaultView!.Event('fluentread-route-change'));
+        }
+        env.runFrames(); await flush(); await flush();
+        if (change === 'route') {
+            expect(client.translate).toHaveBeenCalledOnce(); expect(env.bitmap()).toBeNull();
+            expect(statuses.at(-1)).toMatchObject({active: false, pending: false});
+        } else {
+            expect(env.image.src).toBe('https://example.test/new-page.png');
+            expect(client.translate).toHaveBeenCalledTimes(2); expect(client.translate.mock.calls[1][3].manga).toBe(true);
+            current.resolve(result); await flush(); await flush(); expect(env.bitmap()).not.toBeNull();
+            expect(statuses.at(-1)).toMatchObject({active: true, pending: false, errors: 0, completed: 1});
+        }
+        stop();
+    });
+    it.each(['resolve', 'reject'] as const)('交接等待期间卸载重挂载，旧任务迟到 %s 不触发新 reader', async late => {
+        const env = readerPage(); settings.from = 'en';
+        const old = deferred<typeof result>(), current = deferred<typeof result>(); client.translate.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        toggleMangaTranslation(); await flush(); expect(client.translate).toHaveBeenCalledOnce();
+        unmountImageTranslator(); mountImageTranslator(); toggleMangaTranslation(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: true, errors: 0, completed: 0});
+        env.windowObject.requestAnimationFrame.mockClear();
+        if (late === 'resolve') old.resolve(result); else old.reject(new Error('late ordinary image failure'));
+        await flush(); await flush();
+        expect(env.windowObject.requestAnimationFrame).not.toHaveBeenCalled();
+        expect(client.translate).toHaveBeenCalledTimes(2); expect(env.bitmap()).toBeNull();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: true, errors: 0, completed: 0});
+        current.resolve(result); await flush(); await flush(); expect(env.bitmap()).not.toBeNull();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: false, errors: 0, completed: 1});
+        stop();
+    });
+    it.each([['source', 'resolve'], ['source', 'reject'], ['language', 'resolve'], ['language', 'reject']] as const)('接管的任务在途时改变 %s，旧请求迟到 %s 不覆盖新页面', async (change, late) => {
+        const env = readerPage(); settings.from = 'ru'; settings.imageTranslationMangaDownloadConfirmed = true;
+        client.translate.mockRejectedValueOnce(new Error('first failed'));
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); toggleMangaTranslation();
+        const pending = deferred<typeof result>(); client.translate.mockReturnValueOnce(pending.promise);
+        env.dispatch(env.image, 'contextmenu'); expect(toggleContextMenuImage(env.image.src)).toBe(true); await flush();
+        const oldSignal = client.translate.mock.calls[1][3].signal as AbortSignal;
+        toggleMangaTranslation(); await flush(); expect(statuses.at(-1)).toMatchObject({active: true, pending: true});
+        if (change === 'source') {env.image.src = 'https://example.test/new-page.png'; env.notify(); env.runFrames();}
+        else settings.from = 'en';
+        await flush(); expect(oldSignal.aborted).toBe(true);
+        if (late === 'resolve') pending.resolve(result); else pending.reject(new Error('old request failed'));
+        await flush(); env.runFrames(); await flush();
+        expect(client.prepare).not.toHaveBeenCalled();
+        if (change === 'language') {
+            expect(client.translate).toHaveBeenCalledTimes(3); expect(client.translate.mock.calls[2][1]).toBe('en');
+        } else {
+            expect(env.image.src).toBe('https://example.test/new-page.png');
+            expect(client.translate).toHaveBeenCalledTimes(3);
+        }
+        expect(env.bitmap()).not.toBeNull();
+        expect(statuses.at(-1)).toMatchObject({active: true, pending: false, errors: 0, completed: 1});
+        stop();
+    });
+    it('漫画识别失败后暂停再开可以重试，已确认状态不丢失', async () => {
+        const env = readerPage();settings.from = 'ru';settings.imageTranslationMangaDownloadConfirmed = true;
+        client.translate.mockRejectedValueOnce(new Error('download failed'));
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();expect(env.bitmap()).toBeNull();
         toggleMangaTranslation();await flush();toggleMangaTranslation();await flush();
-        expect(client.prepare).toHaveBeenCalledTimes(2);expect(env.bitmap()).not.toBeNull();
+        expect(client.prepare).not.toHaveBeenCalled();expect(client.translate).toHaveBeenCalledTimes(2);expect(env.bitmap()).not.toBeNull();
     });
 
     it('漫画右键恢复只卸下显示层，缓存画布保留；来源失效时才释放旧画布', async () => {
@@ -1484,7 +2981,7 @@ describe('视频预览不自动显示图片翻译', () => {
         const chapter = cacheChapter(env, 10), decode = vi.fn(async () => ({width: 10, height: 20, close: vi.fn()}));
         vi.stubGlobal('createImageBitmap', decode);
         client.translate.mockResolvedValue({...result, image: '', mangaPatches: {width: 400, height: 200, patches: [{x: 0, y: 0, width: 10, height: 20, image: 'data:image/png;base64,AQID'}]}});
-        toggleMangaTranslation(); await flush(); await chapter.visit(3); await chapter.visit(6); await chapter.visit(9);
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); await chapter.visit(3); await chapter.visit(6); await chapter.visit(9);
         decode.mockRejectedValueOnce(failure); const count = decode.mock.calls.length;
         await chapter.visit(9, 0); expect(decode).toHaveBeenCalledTimes(count + 1);
         for (let index = 0; index < 3; index++) {await chapter.visit(9, 0);}
@@ -1520,9 +3017,9 @@ describe('视频预览不自动显示图片翻译', () => {
             if (status.stage === 'recognizing' && !stopNested) stopNested = subscribeMangaTranslation(nested);
         });
         try {
-            client.translate.mock.calls[0][3].onProgress('recognizing', 0.42);
+            client.translate.mock.calls[0][3].onProgress('recognizing', 42);
             expect(nested).toHaveBeenCalledOnce();
-            expect(nested).toHaveBeenLastCalledWith(expect.objectContaining({stage: 'recognizing', progress: 0.42}));
+            expect(nested).toHaveBeenLastCalledWith(expect.objectContaining({stage: 'recognizing', progress: 42}));
         } finally {stop(); stopNested?.(); pending.resolve(result); await flush();}
         expect(env.bitmap()).not.toBeNull();
     });
@@ -1554,8 +3051,8 @@ describe('视频预览不自动显示图片翻译', () => {
         const stopMutator = subscribeMangaTranslation(status => {status.active = false; status.stage = 'preparing'; status.progress = -99;});
         const healthy = vi.fn(), stopHealthy = subscribeMangaTranslation(healthy);
         try {
-            client.translate.mock.calls[0][3].onProgress('cleaning', 0.5);
-            expect(healthy).toHaveBeenLastCalledWith(expect.objectContaining({active: true, stage: 'cleaning', progress: 0.5}));
+            client.translate.mock.calls[0][3].onProgress('cleaning', 50);
+            expect(healthy).toHaveBeenLastCalledWith(expect.objectContaining({active: true, stage: 'cleaning', progress: 83}));
         } finally {stopMutator(); stopHealthy(); pending.resolve(result); await flush();}
         expect(env.image.style.opacity).toBe('0');
     });
@@ -1570,7 +3067,7 @@ describe('视频预览不自动显示图片翻译', () => {
         const env=readerPage();settings.imageTranslationMangaPrefetchPages=0;settings.imageTranslationMangaCachePages=1;
         const chapter=cacheChapter(env,7),decode=vi.fn().mockImplementation(async()=>({width:10,height:20,close:vi.fn()}));vi.stubGlobal('createImageBitmap',decode);
         client.translate.mockResolvedValue({...result,image:'',mangaPatches:{width:400,height:200,patches:[{x:0,y:0,width:10,height:20,image:'data:image/png;base64,AQID'}]}});
-        toggleMangaTranslation();await flush();expect(env.bitmap()?.tagName).toBe('CANVAS');expect(env.decoded).toHaveLength(0);
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();expect(env.bitmap()?.tagName).toBe('CANVAS');expect(env.decoded).toHaveLength(0);
         await chapter.visit(3);await chapter.visit(6);expect(client.translate).toHaveBeenCalledTimes(3);
         const before=decode.mock.calls.length;await chapter.visit(0);expect(decode).toHaveBeenCalledTimes(before+1);expect(client.translate).toHaveBeenCalledTimes(3);
         expect(env.bitmap()?.tagName).toBe('CANVAS');expect(chapter.pages[0].style.opacity).toBe('0');
@@ -1580,23 +3077,23 @@ describe('视频预览不自动显示图片翻译', () => {
         const env=readerPage();settings.imageTranslationMangaPrefetchPages=0;settings.imageTranslationMangaCachePages=1;
         const chapter=cacheChapter(env,4),decode=vi.fn().mockImplementation(async()=>({width:10,height:20,close:vi.fn()}));vi.stubGlobal('createImageBitmap',decode);
         const translated={...result,image:'',mangaPatches:{width:400,height:200,patches:[{x:0,y:0,width:10,height:20,image:'data:image/png;base64,AQID'}]}};
-        const next=deferred<typeof translated>(),third=deferred<typeof translated>();
-        client.translate.mockResolvedValueOnce(translated).mockReturnValueOnce(next.promise).mockReturnValueOnce(third.promise);
-        settings.imageTranslationMangaPrefetchPages=3;toggleMangaTranslation();await flush();
+        const next=deferred<typeof translated>(),third=deferred<typeof translated>(),fourth=deferred<typeof translated>();
+        client.translate.mockResolvedValueOnce(translated).mockReturnValueOnce(next.promise).mockReturnValueOnce(third.promise).mockReturnValueOnce(fourth.promise);
+        settings.imageTranslationMangaPrefetchPages=3;toggleMangaTranslation();await flush(); env.runFrames(); await flush();
         expect(chapter.pages[0].style.opacity).toBe('0');
         next.resolve(translated);await flush();
         const displayed=env.roots.at(-1)!.querySelector('.fluent-read-image-translation-bitmap');
         for(let i=0;i<3;i++){env.scroll();env.runFrames();await flush();env.runFrames();await flush();expect(chapter.pages[0].style.opacity).toBe('0');}
-        expect(displayed!.isConnected).toBe(true);expect(client.translate).toHaveBeenCalledTimes(3);
+        expect(displayed!.isConnected).toBe(true);expect(client.translate).toHaveBeenCalledTimes(4);
         toggleMangaTranslation();expect(chapter.pages[0].style.opacity).not.toBe('0');
-        toggleMangaTranslation();expect(chapter.pages[0].style.opacity).toBe('0');expect(client.translate).toHaveBeenCalledTimes(3);
-        third.resolve(translated);await flush();
+        toggleMangaTranslation();expect(chapter.pages[0].style.opacity).toBe('0');expect(client.translate).toHaveBeenCalledTimes(4);
+        third.resolve(translated);fourth.resolve(translated);await flush();
     });
     it('接近视口时预合成历史页，即使关闭预译也不会额外调用翻译服务',async()=>{
         const env=readerPage();settings.imageTranslationMangaPrefetchPages=0;settings.imageTranslationMangaCachePages=2;
         const chapter=cacheChapter(env,10),decode=vi.fn().mockImplementation(async()=>({width:10,height:20,close:vi.fn()}));vi.stubGlobal('createImageBitmap',decode);
         client.translate.mockResolvedValue({...result,image:'',mangaPatches:{width:400,height:200,patches:[{x:0,y:0,width:10,height:20,image:'data:image/png;base64,AQID'}]}});
-        toggleMangaTranslation();await flush();await chapter.visit(3);await chapter.visit(6);await chapter.visit(9);
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();await chapter.visit(3);await chapter.visit(6);await chapter.visit(9);
         const before=decode.mock.calls.length;await chapter.visit(9,0);expect(decode).toHaveBeenCalledTimes(before+1);expect(chapter.pages[0].style.opacity).not.toBe('0');
         await chapter.visit(0);expect(decode).toHaveBeenCalledTimes(before+1);expect(client.translate).toHaveBeenCalledTimes(4);expect(chapter.pages[0].style.opacity).toBe('0');
     });
@@ -1605,10 +3102,10 @@ describe('视频预览不自动显示图片翻译', () => {
         const chapter = cacheChapter(env, 10), decode = vi.fn(async () => ({width: 10, height: 20, close: vi.fn()}));
         vi.stubGlobal('createImageBitmap', decode);
         client.translate.mockResolvedValue({...result, image: '', mangaPatches: {width: 400, height: 200, patches: [{x: 0, y: 0, width: 10, height: 20, image: 'data:image/png;base64,AQID'}]}});
-        toggleMangaTranslation(); await flush(); await chapter.visit(3); await chapter.visit(6); await chapter.visit(9);
-        const pending = deferred<{width: number; height: number; close: ReturnType<typeof vi.fn>}>(); decode.mockReturnValueOnce(pending.promise);
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); await chapter.visit(3); await chapter.visit(6); await chapter.visit(9);
+        const pending = deferred<{width: number; height: number; close: Mock<() => void>}>(); decode.mockReturnValueOnce(pending.promise);
         chapter.near(0); await flush(); const before = decode.mock.calls.length;
-        chapter.near(-1); const returned = chapter.visit(0); await returned;
+        chapter.near(-1); const returned = chapter.arrive(0); await returned;
         const late = {width: 10, height: 20, close: vi.fn()}; pending.resolve(late); await flush();
         expect(chapter.pages[0].style.opacity).toBe('0'); expect(decode).toHaveBeenCalledTimes(before + 1);
         expect(client.translate).toHaveBeenCalledTimes(4);
@@ -1621,8 +3118,8 @@ describe('视频预览不自动显示图片翻译', () => {
         const chapter = cacheChapter(env, 10), decode = vi.fn(async () => ({width: 10, height: 20, close: vi.fn()}));
         vi.stubGlobal('createImageBitmap', decode);
         client.translate.mockResolvedValue({...result, image: '', mangaPatches: {width: 400, height: 200, patches: [{x: 0, y: 0, width: 10, height: 20, image: 'data:image/png;base64,AQID'}]}});
-        toggleMangaTranslation(); await flush(); await chapter.visit(3); await chapter.visit(6); await chapter.visit(9);
-        const old = deferred<{width: number; height: number; close: ReturnType<typeof vi.fn>}>(), current = deferred<{width: number; height: number; close: ReturnType<typeof vi.fn>}>();
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush(); await chapter.visit(3); await chapter.visit(6); await chapter.visit(9);
+        const old = deferred<{width: number; height: number; close: Mock<() => void>}>(), current = deferred<{width: number; height: number; close: Mock<() => void>}>();
         decode.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
         chapter.near(0); await flush(); const before = decode.mock.calls.length;
         chapter.near(-1); chapter.near(0); await flush();
@@ -1637,8 +3134,8 @@ describe('视频预览不自动显示图片翻译', () => {
         const env=readerPage();settings.imageTranslationMangaPrefetchPages=0;settings.imageTranslationMangaCachePages=2;
         const chapter=cacheChapter(env,10),decode=vi.fn().mockImplementation(async()=>({width:10,height:20,close:vi.fn()}));vi.stubGlobal('createImageBitmap',decode);
         client.translate.mockResolvedValue({...result,image:'',mangaPatches:{width:400,height:200,patches:[{x:0,y:0,width:10,height:20,image:'data:image/png;base64,AQID'}]}});
-        toggleMangaTranslation();await flush();await chapter.visit(3);await chapter.visit(6);await chapter.visit(9);
-        const pending=deferred<{width:number;height:number;close:ReturnType<typeof vi.fn>}>();decode.mockReturnValueOnce(pending.promise);
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();await chapter.visit(3);await chapter.visit(6);await chapter.visit(9);
+        const pending=deferred<{width:number;height:number;close:Mock<() => void>}>();decode.mockReturnValueOnce(pending.promise);
         chapter.near(0);await flush();
         if(change==='pause')toggleMangaTranslation();
         if(change==='source'){chapter.pages[0].src+='?new';env.scroll();env.runFrames();}
@@ -1672,6 +3169,7 @@ describe('视频预览不自动显示图片翻译', () => {
         const scroll=()=>{for(const [name,callback] of env.windowObject.addEventListener.mock.calls)if(name==='scroll')(callback as EventListener)(new Event('scroll'));env.runFrames();};
         toggleMangaTranslation();await flush();expect(env.bitmap()).toBeNull();
         env.setRect({left:-600,right:-200,top:40,bottom:240,width:400,height:200});secondLeft=20;scroll();await flush();
+        expect(client.translate).toHaveBeenCalledOnce();vi.advanceTimersByTime(180);env.runFrames();await flush();
         env.setRect({left:20,right:420,top:40,bottom:240,width:400,height:200});secondLeft=1400;scroll();await flush();
         expect(client.translate).toHaveBeenCalledTimes(2);expect(env.bitmap()).toBeNull();
         expect(env.image.style.opacity).not.toBe('0');
@@ -1703,9 +3201,13 @@ describe('视频预览不自动显示图片翻译', () => {
         let secondTop=1000;
         const second=addSecondHoverImage(env,()=>({left:20,right:420,top:secondTop,bottom:secondTop+200,width:400,height:200}) as DOMRect);second.className='zao-image';
         const scroll=()=>{for(const [name,callback] of env.windowObject.addEventListener.mock.calls) if(name==='scroll') (callback as EventListener)(new Event('scroll'));env.runFrames();};
-        toggleMangaTranslation();await flush();expect(env.image.style.opacity).toBe('0');
+        toggleMangaTranslation();await flush(); env.runFrames(); await flush();expect(env.image.style.opacity).toBe('0');
         const pending=deferred<typeof result>();client.translate.mockReturnValueOnce(pending.promise);
+        const decodedBeforeScroll=env.decoded.length;
         env.setRect({left:20,right:420,top:-300,bottom:-100,width:400,height:200});secondTop=40;scroll();await flush();
+        vi.advanceTimersByTime(179);env.runFrames();await flush();
+        expect(client.translate).toHaveBeenCalledOnce();expect(env.decoded).toHaveLength(decodedBeforeScroll);
+        vi.advanceTimersByTime(1);env.runFrames();await flush();
         expect(client.translate).toHaveBeenCalledTimes(2);
         for(const stage of ['preparing','recognizing','translating','cleaning','rendering'] as const) {
             env.setRect({left:20,right:420,top:40,bottom:240,width:400,height:200});secondTop=1000;scroll();await flush();
@@ -1724,6 +3226,7 @@ describe('视频预览不自动显示图片翻译', () => {
         toggleMangaTranslation();await flush();const bitmap=env.bitmap();
         const pending=deferred<typeof result>();client.translate.mockReturnValueOnce(pending.promise);
         env.setRect({left:20,right:420,top:-300,bottom:-100,width:400,height:200});secondTop=40;scroll();await flush();
+        expect(client.translate).toHaveBeenCalledOnce();vi.advanceTimersByTime(180);env.runFrames();await flush();
         expect(client.translate).toHaveBeenCalledTimes(2);
         env.setRect({left:20,right:420,top:40,bottom:240,width:400,height:200});secondTop=1000;scroll();await flush();
         expect(env.image.style.opacity).toBe('0');expect(env.bitmap()).toBe(bitmap);expect(client.translate).toHaveBeenCalledTimes(2);
@@ -1737,6 +3240,7 @@ describe('视频预览不自动显示图片翻译', () => {
         toggleMangaTranslation();await flush();
         const pending=deferred<typeof result>(),fresh=deferred<typeof result>();client.translate.mockReturnValueOnce(pending.promise).mockReturnValue(fresh.promise);
         env.setRect({left:20,right:420,top:-300,bottom:-100,width:400,height:200});secondTop=40;scroll();await flush();
+        expect(client.translate).toHaveBeenCalledOnce();vi.advanceTimersByTime(180);env.runFrames();await flush();
         if(change==='source')env.image.src+='?new-source';
         if(change==='language')settings.to='en';
         if(change==='cache')settings.useCache=false;
@@ -1745,39 +3249,70 @@ describe('视频预览不自动显示图片翻译', () => {
         expect(env.image.style.opacity).not.toBe('0');expect(env.bitmap()).toBeNull();
         unmountImageTranslator();pending.resolve(result);fresh.resolve(result);await flush();expect(env.bitmap()).toBeNull();
     });
-    it('漫画每个处理阶段保持原图可见，提示真实进度且无操作弹窗，暂停即清除', async () => {
+    it('漫画每个处理阶段保持原图可见，提示单调平滑进度且无操作弹窗，暂停即清除', async () => {
         const env = readerPage();const pending = deferred<typeof result>();client.translate.mockReturnValueOnce(pending.promise);
         const listener=vi.fn(),stop=subscribeMangaTranslation(listener);
         toggleMangaTranslation();await flush();
         const feedback=env.roots[0].querySelector('.fr-image-feedback') as HTMLElement;
         const controls=env.roots[0].querySelector('.fr-image-controls') as HTMLElement;
+        const expectedProgress = {preparing: '12', recognizing: '42', translating: '72', cleaning: '82', rendering: '94'} as const;
         for (const stage of ['preparing','recognizing','translating','cleaning','rendering'] as const) {
             client.translate.mock.calls[0][3].onProgress(stage,42);await flush();
             expect(feedback.hidden).toBe(false);expect(controls.hidden).toBe(true);expect(env.image.style.opacity).not.toBe('0');
             expect(feedback.querySelector('button')).toBeNull();
-            expect(feedback.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')).toBe(['preparing','recognizing','cleaning'].includes(stage)?'42':null);
+            expect(feedback.querySelector('[role=status]')!.textContent).toBe('翻译中…');
+            expect(feedback.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')).toBe(expectedProgress[stage]);
             expect(listener).toHaveBeenLastCalledWith(expect.objectContaining({pending:true,stage}));
         }
         toggleMangaTranslation();pending.resolve(result);await flush();
         expect(env.bitmap()).toBeNull();expect(feedback.hidden).toBe(true);expect(env.image.style.opacity).not.toBe('0');stop();
     });
+    it('连续漫画进度不反复读取布局，异步失败无需滚动或额外DOM变化即可定位边缘恢复条', async () => {
+        const env=readerPage(),pending=deferred<typeof result>();client.translate.mockReturnValueOnce(pending.promise);
+        toggleMangaTranslation();await flush();env.runFrames();
+        const bounds=vi.spyOn(env.image,'getBoundingClientRect');
+        for(let index=0;index<100;index++)client.translate.mock.calls[0][3].onProgress('recognizing',index);
+        expect(bounds).not.toHaveBeenCalled();
+        pending.reject(new Error('translation unavailable'));await flush();
+        expect(bounds).toHaveBeenCalledOnce();
+        const feedback=env.roots[0].querySelector<HTMLElement>('.fr-image-feedback')!;
+        expect(feedback.hidden).toBe(false);expect(feedback.style.left).toBe('8px');expect(feedback.style.top).toBe('8px');
+        expect(env.image.style.opacity).not.toBe('0');
+    });
     it.each(['button','contextmenu'] as const)('漫画失败保持原图可读，%s 重试进入会话并清除错误', async action => {
         const env=readerPage();client.translate.mockRejectedValueOnce(new Error('翻译服务暂时不可用'));
         const listener=vi.fn(),stop=subscribeMangaTranslation(listener);toggleMangaTranslation();await flush();
-        expect((env.roots[0].querySelector('.fr-image-feedback') as HTMLElement).hidden).toBe(true);
+        const feedback = env.roots[0].querySelector('.fr-image-feedback') as HTMLElement;
+        env.runFrames();
+        expect(feedback.hidden).toBe(false);expect(feedback.style.left).toBe('8px');expect(feedback.style.top).toBe('8px');
+        expect(feedback.contains(env.button())).toBe(true);
         expect(env.image.style.opacity).not.toBe('0');expect(env.button().textContent).toBe('重试');
         expect(listener).toHaveBeenLastCalledWith(expect.objectContaining({errors:1,pending:false}));
         const pending=deferred<typeof result>();client.translate.mockReturnValueOnce(pending.promise);
         if(action==='button') env.click();
         else {env.dispatch(env.image,'contextmenu');expect(toggleContextMenuImage(env.image.src)).toBe(true);}
         await flush();expect(listener).toHaveBeenLastCalledWith(expect.objectContaining({errors:0,pending:true}));
+        expect(feedback.querySelector('button')).toBeNull();
         pending.resolve(result);await flush();env.runFrames();await flush();expect(env.bitmap()).not.toBeNull();
+        expect(feedback.hidden).toBe(true);
         expect(listener).toHaveBeenLastCalledWith(expect.objectContaining({errors:0,pending:false}));stop();
+    });
+    it.each(['pause','dismiss'] as const)('漫画失败提示跟随可见边缘，%s 后撤下且不自动重复请求', async action => {
+        const env=readerPage();client.translate.mockRejectedValueOnce(new Error('翻译服务暂时不可用'));
+        toggleMangaTranslation();await flush();
+        const feedback=env.roots[0].querySelector('.fr-image-feedback') as HTMLElement;
+        env.setRect({left:-40,right:360,top:-80,bottom:120,width:400,height:200});env.scroll();env.runFrames();
+        expect(feedback.style.left).toBe('48px');expect(feedback.style.top).toBe('88px');
+        expect(feedback.hidden).toBe(false);expect(env.image.style.opacity).not.toBe('0');
+        if(action==='pause') {toggleMangaTranslation();expect(feedback.hidden).toBe(true);}
+        else {env.dispatch(feedback.querySelector('.fr-image-dismiss')!,'click');expect(feedback.isConnected).toBe(false);}
+        env.runFrames();vi.advanceTimersByTime(1000);await flush();expect(client.translate).toHaveBeenCalledOnce();
+        expect(env.bitmap()).toBeNull();expect(env.image.style.opacity).not.toBe('0');
     });
     it('一次开启、原图暂停、重新开启复用已解码结果，即使持久缓存关闭', async () => {
         const env = readerPage(); settings.useCache = false;
         const listener = vi.fn(); const stop = subscribeMangaTranslation(listener);
-        expect(toggleMangaTranslation()).toBe(true); await flush();
+        expect(toggleMangaTranslation()).toBe(true); await flush(); env.runFrames(); await flush();
         expect(client.translate).toHaveBeenCalledTimes(1); expect(env.bitmap()).not.toBeNull();
         expect(env.image.style.opacity).toBe('0');
         toggleMangaTranslation(); await flush();
@@ -1810,4 +3345,474 @@ describe('视频预览不自动显示图片翻译', () => {
         toggleMangaTranslation(); await flush(); toggleMangaTranslation(); pending.resolve(result); await flush();
         expect(env.bitmap()).toBeNull(); expect(env.image.style.opacity).not.toBe('0');
     });
+    it('按住对照原图跨图片与画布载体无损隐藏译层并保持宿主样式租约，暂停或停用自动复位', async () => {
+        const env = readerPage();
+        settings.animations = true;
+        env.image.setAttribute('style', 'border-radius: 4px;');
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        const bitmap = env.bitmap() as HTMLElement;
+        expect(bitmap).not.toBeNull();
+        expect(bitmap.style.visibility).toBe('visible');
+        expect(bitmap.dataset.animations).toBe('true');
+        expect(env.image.style.opacity).toBe('0');
+        expect(env.roots[0].querySelector('style')!.textContent).toContain('fr-image-bitmap-reveal');
+
+        setMangaPeekOriginal(true);
+        expect(bitmap.style.visibility).toBe('hidden');
+        expect(env.image.getAttribute('style')).toBe('border-radius: 4px;');
+        expect(client.translate).toHaveBeenCalledOnce();
+
+        setMangaPeekOriginal(false);
+        expect(bitmap.style.visibility).toBe('visible');
+        expect(env.image.style.opacity).toBe('0');
+        expect(client.translate).toHaveBeenCalledOnce();
+
+        // 暂停或关闭漫画时自动复位对照态，重新开启后立即正常显示译图。
+        setMangaPeekOriginal(true);
+        expect(env.image.getAttribute('style')).toBe('border-radius: 4px;');
+        toggleMangaTranslation(); await flush();
+        toggleMangaTranslation(); await flush();
+        expect((env.bitmap() as HTMLElement).style.visibility).toBe('visible');
+        expect(env.image.style.opacity).toBe('0');
+        expect(client.translate).toHaveBeenCalledOnce();
+
+        // 画布载体同步响应 setMangaPeekOriginal。
+        unmountImageTranslator();
+        const canvasEnv = canvasChapter();
+        const packet = {...result, image: '', mangaPatches: {width: 400, height: 200, patches: [{x: 0, y: 0, width: 10, height: 20, image: 'data:image/png;base64,AQID'}]}};
+        client.translate.mockResolvedValueOnce(packet);
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        const surface = canvasEnv.roots.at(-1)!.querySelector('canvas')!;
+        expect(surface.style.display).toBe('block');
+        setMangaPeekOriginal(true);
+        expect(surface.style.display).toBe('none');
+        setMangaPeekOriginal(false);
+        expect(surface.style.display).toBe('block');
+    });
+    it('漫画阅读页支持双路并发流水，第三页在任一槽位释放后接续', async () => {
+        const env = readerPage();
+        const p1 = deferred<typeof result>(), p2 = deferred<typeof result>(), p3 = deferred<typeof result>();
+        const second = addSecondHoverImage(env, () => ({left: 20, right: 420, top: 260, bottom: 460, width: 400, height: 200} as DOMRect));
+        second.className = 'zao-image';
+        const third = addSecondHoverImage(env, () => ({left: 20, right: 420, top: 480, bottom: 680, width: 400, height: 200} as DOMRect));
+        third.className = 'zao-image';
+        client.translate.mockReturnValueOnce(p1.promise).mockReturnValueOnce(p2.promise).mockReturnValueOnce(p3.promise);
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        p1.resolve(result); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3);
+        p2.resolve(result); p3.resolve(result); await flush();
+    });
+    it('关闭普通图片翻译时，漫画阅读页仍支持右键单图翻译，非漫画页保持拒绝', async () => {
+        const env = readerPage();
+        settings.disableImageTranslator = true;
+        settings.imageTranslationMangaEnabled = true;
+        env.dispatch(env.image, 'contextmenu');
+        expect(toggleContextMenuImage(env.image.src)).toBe(true);
+        await flush();
+        expect(client.translate).toHaveBeenCalledWith(expect.any(String), 'auto', expect.any(String), expect.objectContaining({manga: true}));
+        expect(env.bitmap()).not.toBeNull();
+
+        // 非漫画页关闭普通图片翻译时拒绝右键。
+        unmountImageTranslator();
+        const ordinary = setup();
+        settings.disableImageTranslator = true;
+        settings.imageTranslationMangaEnabled = true;
+        ordinary.dispatch(ordinary.image, 'contextmenu');
+        expect(toggleContextMenuImage(ordinary.image.src)).toBe(false);
+    });
+    it('已完成漫画页默认隐藏操作条，悬停显现单页原图切换与重译，且不暂停整章会话', async () => {
+        const env = readerPage();
+        settings.disableImageTranslator = true;
+        settings.imageTranslationHoverEnabled = false;
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        const controls = env.roots[0].querySelector<HTMLElement>('.fr-image-controls')!;
+        expect(controls.dataset.mangaActions).toBe('true');
+        expect(controls.hidden).toBe(true);
+
+        // 悬停左下角显现微胶囊，移开立即隐藏。
+        env.dispatch(env.image, 'pointerover', true, {clientX: 40, clientY: 220});
+        expect(controls.hidden).toBe(false);
+        const toggleBtn = env.button();
+        const retranslateBtn = controls.querySelector<HTMLButtonElement>('.fr-image-retranslate')!;
+        expect(toggleBtn.textContent).toBe('原图');
+        expect(retranslateBtn.textContent).toBe('重新翻译');
+
+        // 点击单页原图只切换本页，不暂停漫画会话也不重新请求。
+        env.dispatch(toggleBtn, 'click');
+        expect((env.bitmap() as HTMLElement).style.visibility).toBe('hidden');
+        expect(env.image.style.opacity).not.toBe('0');
+        expect(toggleBtn.textContent).toBe('译图');
+        expect(statuses.at(-1)?.active).toBe(true);
+
+        // 再次点击切回译图，零重译。
+        env.dispatch(toggleBtn, 'click');
+        expect((env.bitmap() as HTMLElement).style.visibility).toBe('visible');
+        expect(env.image.style.opacity).toBe('0');
+        expect(client.translate).toHaveBeenCalledOnce();
+
+        // 点击重译只清本页缓存并重新翻译本页。
+        env.dispatch(retranslateBtn, 'click');
+        await flush(); env.runFrames(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+        expect(env.bitmap()).not.toBeNull();
+        expect(statuses.at(-1)?.active).toBe(true);
+
+        // 离开图片区域后隐藏微胶囊。
+        env.dispatch(env.image, 'pointermove', true, {clientX: 250, clientY: 120});
+        env.runFrames();
+        expect(controls.hidden).toBe(true);
+        stop();
+    });
+    it('宽双按钮漫画微胶囊在 Shadow DOM 重定向目标时保持可见，且重译排队立即显示加载态', async () => {
+        const env = readerPage();
+        settings.disableImageTranslator = true;
+        settings.imageTranslationHoverEnabled = false;
+        let secondTop = 2000, thirdTop = 2400;
+        const second = addSecondHoverImage(env, () => ({left: 20, right: 420, top: secondTop, bottom: secondTop + 200, width: 400, height: 200}) as DOMRect);
+        second.className = 'zao-image';
+        const third = addSecondHoverImage(env, () => ({left: 20, right: 420, top: thirdTop, bottom: thirdTop + 200, width: 400, height: 200}) as DOMRect);
+        third.className = 'zao-image';
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        const controls = env.roots[0].querySelector<HTMLElement>('.fr-image-controls')!;
+        const host = document.getElementById('fluent-read-image-translation-root')!;
+        // 悬停左下角后，模拟宽微胶囊超出 136px 热区（右边界到 210px），移动至“重新翻译”按钮坐标时目标被重定向到 Shadow host。
+        env.dispatch(env.image, 'pointerover', true, {clientX: 40, clientY: 220});
+        expect(controls.hidden).toBe(false);
+        controls.getBoundingClientRect = () => ({left: 28, top: 204, width: 182, height: 28, right: 210, bottom: 232}) as DOMRect;
+        env.dispatch(host, 'pointermove', true, {clientX: 195, clientY: 218});
+        env.runFrames();
+        expect(controls.hidden).toBe(false);
+
+        // 两个并发槽都被其他页占满时，点击“重新翻译”立即切到 loading 反馈而非残留空 translated 微胶囊。
+        const p2 = deferred<typeof result>(), p3 = deferred<typeof result>(), pRetry = deferred<typeof result>();
+        client.translate.mockReturnValueOnce(p2.promise).mockReturnValueOnce(p3.promise).mockReturnValueOnce(pRetry.promise);
+        secondTop = 260; thirdTop = 480;
+        for (const [name, callback] of env.windowObject.addEventListener.mock.calls) if (name === 'scroll') (callback as EventListener)(new Event('scroll'));
+        env.runFrames(); vi.advanceTimersByTime(180); env.runFrames(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(3);
+
+        const retranslateBtn = controls.querySelector<HTMLButtonElement>('.fr-image-retranslate')!;
+        const feedback = env.roots[0].querySelector<HTMLElement>('.fr-image-feedback')!;
+        env.dispatch(retranslateBtn, 'click');
+        expect(controls.hidden).toBe(true);
+        expect(feedback.hidden).toBe(false);
+        expect(feedback.dataset.phase).toBe('loading');
+
+        p2.resolve(result); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(4);
+        pRetry.resolve(result); p3.resolve(result); await flush();
+        expect(env.bitmap()).not.toBeNull();
+    });
+    it('后台预译进度不会覆盖正在处理的可见漫画页进度', async () => {
+        const env = readerPage();
+        settings.imageTranslationMangaPrefetchPages = 1;
+        const offscreen = addSecondHoverImage(env, () => ({left: 20, right: 420, top: 2000, bottom: 2200, width: 400, height: 200} as DOMRect));
+        offscreen.className = 'zao-image';
+        const pVisible = deferred<typeof result>(), pPrefetch = deferred<typeof result>();
+        client.translate.mockReturnValueOnce(pVisible.promise).mockReturnValueOnce(pPrefetch.promise);
+        const statuses: MangaTranslationStatus[] = [], stop = subscribeMangaTranslation(status => statuses.push(status));
+        toggleMangaTranslation(); await flush(); env.runFrames(); await flush();
+        expect(client.translate).toHaveBeenCalledTimes(2);
+
+        client.translate.mock.calls[0][3].onProgress('translating', 70);
+        expect(statuses.at(-1)?.stage).toBe('translating');
+        expect(statuses.at(-1)?.progress).toBe(72);
+
+        // 后台预译上报低进度不得冲掉可见页的 translating / 72。
+        client.translate.mock.calls[1][3].onProgress('preparing', 10);
+        expect(statuses.at(-1)?.stage).toBe('translating');
+        expect(statuses.at(-1)?.progress).toBe(72);
+
+        // 可见页完成后，仅剩预译页在跑，预译进度正常发布。
+        pVisible.resolve(result); await flush();
+        client.translate.mock.calls[1][3].onProgress('recognizing', 50);
+        expect(statuses.at(-1)?.prefetching).toBe(true);
+        expect(statuses.at(-1)?.stage).toBe('recognizing');
+        pPrefetch.resolve(result); await flush();
+        stop();
+    });
  });
+
+it('正文文本新增不重复读取图片资源身份，但 picture 新 source 与移除仍立即失效', async () => {
+    const env = setup();
+    const picture = document.createElement('picture');
+    env.parent.append(picture); picture.append(env.image);
+    env.hover(); env.click(); await flush();
+    expect(env.bitmap()).not.toBeNull();
+    const read = vi.spyOn(env.image, 'getAttribute');
+    const unrelated = document.createElement('div'); document.body.append(unrelated);
+    const record = {type: 'childList', target: unrelated, addedNodes: [document.createTextNode('update')], removedNodes: []} as unknown as MutationRecord;
+    for (let count = 0; count < 1000; count++) env.observers[0].callback([record], {} as MutationObserver);
+    expect(read.mock.calls.filter(([name]) => name === 'srcset')).toHaveLength(0);
+    expect(env.bitmap()).not.toBeNull();
+    const source = document.createElement('source'); source.setAttribute('srcset', 'https://example.test/other.png'); picture.prepend(source);
+    env.observers[0].callback([{type: 'childList', target: picture, addedNodes: [source], removedNodes: []} as unknown as MutationRecord], {} as MutationObserver);
+    expect(env.bitmap()).toBeNull();
+    expect(env.image.style.opacity).not.toBe('0');
+    env.click(); await flush(); expect(env.bitmap()).not.toBeNull();
+    picture.remove();
+    env.observers[0].callback([{type: 'childList', target: env.parent, addedNodes: [], removedNodes: [picture]} as unknown as MutationRecord], {} as MutationObserver);
+    expect(env.observers[0].disconnect).toHaveBeenCalled();
+});
+
+it('正文文本触发的响应式换图在下一帧复核并恢复原图', async () => {
+    const env = setup(); env.hover(); env.click(); await flush();
+    expect(env.bitmap()).not.toBeNull();
+    Object.defineProperty(env.image, 'currentSrc', {configurable: true, get: () => 'https://example.test/reselected.png'});
+    const paragraph = document.createElement('p'); document.body.append(paragraph);
+    env.observers[0].callback([{type: 'childList', target: paragraph, addedNodes: [document.createTextNode('content')], removedNodes: []} as unknown as MutationRecord], {} as MutationObserver);
+    env.runFrames();
+    expect(env.bitmap()).toBeNull(); expect(env.image.style.opacity).not.toBe('0');
+});
+
+it('正文文本更新后在途结果即使先于帧返回也不能覆盖已换源的图片', async () => {
+    const pending = deferred<typeof result>(); client.translate.mockReturnValueOnce(pending.promise);
+    const env = setup(); env.hover(); env.click(); await flush();
+    Object.defineProperty(env.image, 'currentSrc', {configurable: true, get: () => 'https://example.test/reselected.png'});
+    const paragraph = document.createElement('p'); document.body.append(paragraph);
+    env.observers[0].callback([{type: 'childList', target: paragraph, addedNodes: [document.createTextNode('content')], removedNodes: []} as unknown as MutationRecord], {} as MutationObserver);
+    pending.resolve(result); await flush();
+    expect(env.bitmap()).toBeNull(); expect(env.image.style.opacity).not.toBe('0');
+});
+
+it.each(['head', 'style'] as const)('%s 中新增文本仍同步复核图片资源', async tag => {
+    const env = setup(); env.hover(); env.click(); await flush(); expect(env.bitmap()).not.toBeNull();
+    Object.defineProperty(env.image, 'currentSrc', {configurable: true, get: () => 'https://example.test/reselected.png'});
+    const target = tag === 'head' ? document.head : document.createElement('style');
+    if (tag === 'style') document.body.append(target);
+    env.observers[0].callback([{type: 'childList', target, addedNodes: [document.createTextNode('content')], removedNodes: []} as unknown as MutationRecord], {} as MutationObserver);
+    expect(env.bitmap()).toBeNull(); expect(env.image.style.opacity).not.toBe('0');
+});
+
+it.each(['throw', 'missing'] as const)('正文元素 closest %s 时保守复核并继续调度布局', async mode => {
+    const env = setup(); env.hover(); env.click(); await flush(); expect(env.bitmap()).not.toBeNull();
+    Object.defineProperty(env.image, 'currentSrc', {configurable: true, get: () => 'https://example.test/reselected.png'});
+    const target = document.createElement('p'); document.body.append(target);
+    Object.defineProperty(target, 'closest', {configurable: true, value: mode === 'throw' ? () => {throw new Error('host override');} : undefined});
+    expect(() => env.observers[0].callback([{type: 'childList', target, addedNodes: [document.createTextNode('content')], removedNodes: []} as unknown as MutationRecord], {} as MutationObserver)).not.toThrow();
+    expect(env.bitmap()).toBeNull(); expect(env.windowObject.requestAnimationFrame).toHaveBeenCalled();
+});
+
+it('大量文本节点的批量更新采用有界保守检查', async () => {
+    const env = setup(); env.hover(); env.click(); await flush(); expect(env.bitmap()).not.toBeNull();
+    Object.defineProperty(env.image, 'currentSrc', {configurable: true, get: () => 'https://example.test/reselected.png'});
+    const target = document.createElement('p'); document.body.append(target);
+    env.observers[0].callback([{type: 'childList', target, addedNodes: Array.from({length: 9}, () => document.createTextNode('x')), removedNodes: []} as unknown as MutationRecord], {} as MutationObserver);
+    expect(env.bitmap()).toBeNull();
+});
+
+it('新增纯非媒体元素跳过同步资源复核，新增媒体或样式节点立即复核', async () => {
+    const env = setup(); env.hover(); env.click(); await flush(); expect(env.bitmap()).not.toBeNull();
+    const read = vi.spyOn(env.image, 'getAttribute');
+    const host = document.createElement('div'); document.body.append(host);
+    const plainCard = document.createElement('div');
+    plainCard.append(document.createElement('span'));
+    env.observers[0].callback([{type: 'childList', target: host, addedNodes: [plainCard], removedNodes: []} as unknown as MutationRecord], {} as MutationObserver);
+    expect(read.mock.calls.filter(([name]) => name === 'srcset')).toHaveLength(0);
+
+    Object.defineProperty(env.image, 'currentSrc', {configurable: true, get: () => 'https://example.test/reselected.png'});
+    const styleNode = document.createElement('style');
+    env.observers[0].callback([{type: 'childList', target: host, addedNodes: [styleNode], removedNodes: []} as unknown as MutationRecord], {} as MutationObserver);
+    expect(env.bitmap()).toBeNull();
+
+    env.click(); await flush(); expect(env.bitmap()).not.toBeNull();
+    Object.defineProperty(env.image, 'currentSrc', {configurable: true, get: () => 'https://example.test/reselected-2.png'});
+    const wrapper = document.createElement('div');
+    wrapper.append(document.createElement('img'));
+    env.observers[0].callback([{type: 'childList', target: host, addedNodes: [wrapper], removedNodes: []} as unknown as MutationRecord], {} as MutationObserver);
+    expect(env.bitmap()).toBeNull();
+});
+
+it('getImageData 对无需缩放的 data:/blob: 光栅图片走零 Canvas 直通路径，异常或需缩放时安全回退 Canvas', async () => {
+    const env = setup();
+    const img = document.createElement('img') as HTMLImageElement;
+    Object.defineProperties(img, {
+        naturalWidth: {configurable: true, value: 800, writable: true},
+        naturalHeight: {configurable: true, value: 1200, writable: true},
+        currentSrc: {configurable: true, get: () => img.src},
+    });
+
+    // 1. Direct raster data: URL returns immediately without touching canvas
+    const jpegData = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+    img.src = jpegData;
+    const prevCanvasCount = env.canvases.length;
+    expect(await getImageData(img)).toBe(jpegData);
+    expect(env.canvases.length).toBe(prevCanvasCount);
+
+    // 2. Non-raster data: URL (SVG) falls back to Canvas
+    img.src = 'data:image/svg+xml;base64,PHN2Zy8+';
+    expect(await getImageData(img)).toBe('data:image/png;base64,source');
+    expect(env.canvases.length).toBe(prevCanvasCount + 1);
+
+    // 3. Empty src falls back to Canvas
+    img.src = '';
+    expect(await getImageData(img)).toBe('data:image/png;base64,source');
+
+    // 4. Direct blob: JPEG uses fetch + FileReader without creating a Canvas
+    img.src = 'blob:https://mangaplus.shueisha.co.jp/page-1';
+    const fetchMock = vi.fn<(...args: any[]) => Promise<any>>(async () => ({
+        ok: true,
+        blob: async () => new Blob(['jpeg-bytes'], {type: 'image/jpeg'}),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const canvasBeforeBlob = env.canvases.length;
+    expect(await getImageData(img)).toBe('data:image/png;base64,source');
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(env.canvases.length).toBe(canvasBeforeBlob);
+
+    // 5. Non-ok response, SVG blob, empty blob, oversize blob, and fetch error all fall back cleanly to Canvas
+    for (const impl of [
+        async () => ({ok: false, blob: async () => new Blob(['x'], {type: 'image/jpeg'})}),
+        async () => ({ok: true, blob: async () => new Blob(['<svg/>'], {type: 'image/svg+xml'})}),
+        async () => ({ok: true, blob: async () => new Blob([], {type: 'image/jpeg'})}),
+        async () => ({ok: true, blob: async () => ({type: 'image/jpeg', size: 20 * 1024 * 1024})}),
+        async () => { throw new TypeError('revoked blob'); },
+    ]) {
+        fetchMock.mockImplementationOnce(impl as never);
+        const before = env.canvases.length;
+        expect(await getImageData(img)).toBe('data:image/png;base64,source');
+        expect(env.canvases.length).toBe(before + 1);
+    }
+
+    // 6. Scale < 1 (exceeds MAX_IMAGE_READ_EDGE) skips direct fast path and downscales via Canvas
+    img.src = jpegData;
+    Object.defineProperty(img, 'naturalWidth', {configurable: true, value: 9000, writable: true});
+    const beforeScale = env.canvases.length;
+    expect(await getImageData(img)).toBe('data:image/png;base64,source');
+    expect(env.canvases.length).toBe(beforeScale + 1);
+
+    // 7. Abort and timeout propagation on blob: fast path
+    Object.defineProperty(img, 'naturalWidth', {configurable: true, value: 800, writable: true});
+    img.src = 'blob:https://mangaplus.shueisha.co.jp/page-abort';
+    const controller = new AbortController();
+    fetchMock.mockImplementationOnce((_url: string, init?: {signal?: AbortSignal}) => new Promise((_res, rej) => {
+        init?.signal?.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), {name: 'AbortError'})));
+    }) as never);
+    const pendingAbort = getImageData(img, {signal: controller.signal});
+    controller.abort();
+    await expect(pendingAbort).rejects.toMatchObject({name: 'AbortError'});
+
+    // Timeout during fetch
+    vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+    try {
+        fetchMock.mockImplementationOnce((_url: string, init?: {signal?: AbortSignal}) => new Promise((_res, rej) => {
+            init?.signal?.addEventListener('abort', () => rej(new Error('fetch timed out')));
+        }) as never);
+        const pendingTimeout = getImageData(img, {timeoutMs: 10});
+        vi.advanceTimersByTime(15);
+        await expect(pendingTimeout).rejects.toThrow('图片读取超时');
+    } finally {
+        vi.useRealTimers();
+    }
+
+    // FileReader error and non-string result fall back cleanly to Canvas
+    const OrigReader = globalThis.FileReader;
+    class ErrorReader {
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        readyState = 0;
+        result: unknown = null;
+        abort = vi.fn();
+        readAsDataURL = () => { void Promise.resolve().then(() => this.onerror?.()); };
+    }
+    vi.stubGlobal('FileReader', ErrorReader);
+    fetchMock.mockImplementationOnce(async () => ({ok: true, blob: async () => new Blob(['x'], {type: 'image/webp'})}));
+    await expect(getImageData(img)).rejects.toThrow('图片数据读取失败');
+
+    class NonStringReader {
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        readyState = 0;
+        result: unknown = new ArrayBuffer(4);
+        abort = vi.fn();
+        readAsDataURL = () => { void Promise.resolve().then(() => this.onload?.()); };
+    }
+    vi.stubGlobal('FileReader', NonStringReader);
+    fetchMock.mockImplementationOnce(async () => ({ok: true, blob: async () => new Blob(['x'], {type: 'image/png'})}));
+    await expect(getImageData(img)).rejects.toThrow('图片数据读取失败');
+    // Abort while FileReader is actively reading a blob cancels reader cleanly
+    class SlowReader {
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        readyState = 0;
+        result: unknown = null;
+        abort = vi.fn(() => { this.readyState = 2; });
+        readAsDataURL = () => { this.readyState = 1; };
+    }
+    vi.stubGlobal('FileReader', SlowReader);
+    const abortDuringRead = new AbortController();
+    fetchMock.mockImplementationOnce(async () => ({ok: true, blob: async () => new Blob(['x'], {type: 'image/jpeg'})}));
+    const pendingReaderAbort = getImageData(img, {signal: abortDuringRead.signal});
+    await flush();
+    abortDuringRead.abort();
+    await expect(pendingReaderAbort).rejects.toMatchObject({name: 'AbortError'});
+    vi.stubGlobal('FileReader', OrigReader);
+
+    // 8. preferOpaqueJpeg encodes opaque manga canvas as JPEG 0.92 and keeps PNG when alpha < 255
+    img.src = 'https://example.test/manga-opaque.jpg';
+    const beforeOpaque = env.canvases.length;
+    await getImageData(img, {preferOpaqueJpeg: true});
+    expect(env.canvases[beforeOpaque].toBlob).toHaveBeenCalledWith(expect.any(Function), 'image/jpeg', 0.92);
+    expect(env.canvases.every(c => c.width === 0 && c.height === 0)).toBe(true);
+
+    // Transparent canvas falls back to lossless PNG
+    const origImpl = vi.mocked(document.createElement).getMockImplementation()!;
+    vi.mocked(document.createElement).mockImplementation(((tag: string) => {
+        const el = origImpl(tag);
+        if (tag === 'canvas' && env.canvases.length === beforeOpaque + 4) {
+            (el as HTMLCanvasElement).getContext = vi.fn(() => ({
+                drawImage: vi.fn(),
+                getImageData: vi.fn(() => ({data: new Uint8ClampedArray([255, 255, 255, 128])})),
+            })) as never;
+        }
+        return el;
+    }) as never);
+    await getImageData(img, {preferOpaqueJpeg: true});
+    expect(env.canvases[beforeOpaque + 2].toBlob).toHaveBeenCalledWith(expect.any(Function), 'image/png');
+    vi.mocked(document.createElement).mockImplementation(origImpl);
+
+    // 9. retryFailedMangaTranslation returns 0 when mounted without failures and 0 when unmounted
+    expect(retryFailedMangaTranslation()).toBe(0);
+    unmountImageTranslator();
+    expect(retryFailedMangaTranslation()).toBe(0);
+});
+
+it('普通单图翻译完成后支持按住无损对比原图与一键清除缓存重新翻译', async () => {
+    const env = setup();
+    mountImageTranslator();
+    env.dispatch(env.image, 'pointerover', true, {clientX: 40, clientY: 220});
+    vi.advanceTimersByTime(600);
+    env.dispatch(env.button(), 'click');
+    await flush(); env.runFrames(); await flush();
+    expect(client.translate).toHaveBeenCalledOnce();
+    expect((env.bitmap() as HTMLElement).style.visibility).toBe('visible');
+    expect(env.image.style.opacity).toBe('0');
+
+    // 按住原图按钮 >= 180ms 临时露出原图而不销毁译图，松开瞬间恢复译图且不触发点击还原
+    const button = env.button();
+    env.dispatch(button, 'pointerdown', true, {button: 0});
+    vi.advanceTimersByTime(200);
+    expect((env.bitmap() as HTMLElement).style.visibility).toBe('hidden');
+    expect(env.image.style.opacity).not.toBe('0');
+    env.dispatch(button, 'pointerup', true);
+    expect((env.bitmap() as HTMLElement).style.visibility).toBe('visible');
+    expect(env.image.style.opacity).toBe('0');
+    env.dispatch(button, 'click', true);
+    expect((env.bitmap() as HTMLElement).style.visibility).toBe('visible');
+
+    // 点击单图重新翻译按钮清空缓存并重新发起翻译
+    const retranslateBtn = env.roots[0].querySelector<HTMLButtonElement>('.fr-image-retranslate')!;
+    expect(retranslateBtn.hidden).toBe(false);
+    env.dispatch(retranslateBtn, 'click', true);
+    await flush(); env.runFrames(); await flush();
+    expect(client.translate).toHaveBeenCalledTimes(2);
+    expect(env.bitmap()).not.toBeNull();
+
+    // 禁用图片翻译后点击重新翻译安全忽略
+    settings.disableImageTranslator = true;
+    env.dispatch(retranslateBtn, 'click', true);
+    await flush();
+    expect(client.translate).toHaveBeenCalledTimes(2);
+});

@@ -1,0 +1,1481 @@
+/**
+ * @file scripts/testing/wxt-vite-helpers.ts
+ * 文件职责：封装 WXT 各入口组的 Vite/Rolldown 构建插件注入、按组插件裁剪、原生 transform 过滤与分块策略。
+ * 主要内容：
+ * - 提供非后台远程配置存储、未使用 @ai-sdk/gateway 桩、受限子 frame 正文提取/站点规则替代及按入口裁剪中文目录插件；
+ * - 提供按入口组裁剪无关 Vite 插件与挂接 Rolldown 原生 transform 过滤器的优化钩子；
+ * - 提供模块 Worker 分组与扩展 UI 页面共享 chunk 拆分函数。
+ * 模块边界：纯构建期 Vite/Rolldown 配置变换函数，不涉及浏览器清单、归档压缩或运行时状态。
+ */
+import fs from 'node:fs';
+import {basename, resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import vue from '@vitejs/plugin-vue';
+import type {Entrypoint, EntrypointGroup} from 'wxt';
+import type {InlineConfig} from 'vite';
+import {scopedChineseCatalogBuildPlugin} from '../i18n/scopedChineseCatalogPlugin';
+
+const PROJECT_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+
+const SUBFRAME_CONTENT_SCRIPT_NAMES = new Set(['youtubeEmbed', 'videoSubtitleFrame', 'supportedFrame', 'neteaseMailFrame']);
+export const SHARED_CONTENT_SCRIPT_NAMES: ReadonlySet<string> = new Set([
+    'content',
+    'supportedFrame',
+    'neteaseMailFrame',
+    'videoSubtitleFrame',
+]);
+const SHADOW_UI_CONTENT_SCRIPT_NAMES = new Set(['content', 'neteaseMailFrame']);
+const VIRTUAL_ISOLATED_CS_PREFIX = '\0virtual:wxt-content-script-isolated-world-entrypoint?';
+const CONTENT_PRELOAD_HELPER_ID = '\0vite/preload-helper.js';
+const UNPREFIXED_CONTENT_PRELOAD_HELPER_ID = 'vite/preload-helper.js';
+const CONTENT_SAFE_PRELOAD_HELPER_CODE = 'export const __vitePreload = (baseModule) => baseModule();\n';
+const WXT_SHADOW_ROOT_MODULE = /[\\/]wxt[\\/]dist[\\/]utils[\\/]content-script-ui[\\/]shadow-root\.mjs$/u;
+const WXT_CUSTOM_EVENTS_MODULE = /[\\/]wxt[\\/]dist[\\/]utils[\\/]internal[\\/]custom-events\.mjs$/u;
+const WXT_CONTENT_SCRIPT_CONTEXT_MODULE = /[\\/]wxt[\\/]dist[\\/]utils[\\/]content-script-context\.mjs$/u;
+const WXT_LOCATION_WATCHER_MODULE = /[\\/]wxt[\\/]dist[\\/]utils[\\/]internal[\\/]location-watcher\.mjs$/u;
+const SUBFRAME_CATALOG_HOSTS: Readonly<Record<string, readonly string[]>> = {
+    neteaseMailFrame: ['mail.163.com', 'mail.126.com', 'mail.yeah.net'],
+    supportedFrame: ['hf.space', 'disqus.com', 'www.kaggleusercontent.com', 'mail.qq.com', 'courses.edx.org'],
+};
+const BRIDGE_OR_WORKLET_NAMES = new Set([
+    'bilibiliCaptionBridge',
+    'shadowBridge',
+    'xVideoBridge',
+    'youtubeBridge',
+    'youtubeEmbedBridge',
+    'videoPcmWorklet',
+]);
+
+function isAllBridgesOrWorklet(entrypoints: readonly {name?: string}[]): boolean {
+    return entrypoints.length > 0 && entrypoints.every((entrypoint) =>
+        typeof entrypoint.name === 'string' && BRIDGE_OR_WORKLET_NAMES.has(entrypoint.name));
+}
+
+const NON_CONTENT_SCRIPT_PLUGIN_NAMES = new Set([
+    'fluentread-shared-onnx',
+    'fluentread-kokoro-transformers',
+    'fluentread-transformers-v3-slim',
+    'fluentread-kokoro-phonemizer',
+    'fluentread-fontkit-slim',
+    'fluentread-pdfjs-modern',
+    'fluentread-pdflib-standard-fonts-slim',
+    'fluentread-pdflib-pako-dedup',
+    'fluentread-ai-sdk-gateway-stub',
+    'wllama-static-extension-worker',
+    'fluentread-pinned-pdfjs-bidi',
+    'fluentread-dictionary-script-runtime',
+    'fluentread-deeplx-runtime-fetch',
+]);
+
+type RolldownTransformFilter = {
+    id?: RegExp | {include?: RegExp[]; exclude?: RegExp[]};
+    code?: RegExp;
+};
+
+const ROLLDOWN_TRANSFORM_FILTERS: Readonly<Record<string, RolldownTransformFilter>> = {
+    unimport: {
+        id: {
+            include: [/\.[jt]sx?$/, /\.vue(?:\?vue.*)?$/],
+            exclude: [/[\\/]node_modules[\\/]/, /[\\/]\.git[\\/]/, /[\\/]src[\\/](?:core|shared)[\\/]/],
+        },
+        code: /\b(?:ContentScriptContext|InvalidMatchPattern|MatchPattern|browser|createIframeUi|createIntegratedUi|createShadowRootUi|defineAppConfig|defineBackground|defineContentScript|defineUnlistedScript|defineWxtPlugin|fakeBrowser|getAppConfig|injectScript|storage|useAppConfig)\b/,
+    },
+    'fluentread-extension-csp-vendor': {
+        id: /(?:^|[\\/])(?:regenerator-runtime[\\/]runtime\.js|jszip[\\/]dist[\\/]jszip\.min\.js|pdfjs-dist[\\/]legacy[\\/]build[\\/]pdf\.mjs|@pdf-lib[\\/]fontkit[\\/]dist[\\/]fontkit\.es\.js|lodash-es[\\/]_root\.js|@vue[\\/]runtime-dom[\\/]dist[\\/]runtime-dom\.esm-bundler\.js)$/,
+    },
+    'fluentread-fontkit-slim': {id: /(?:^|[\\/])@pdf-lib[\\/]fontkit[\\/]dist[\\/]fontkit\.es\.js$/},
+    'fluentread-defuddle-entity-decoder': {id: /(?:^|[\\/])defuddle[\\/]dist[\\/]index\.js$/},
+    'fluentread-deferred-franc-models': {id: /(?:^|[\\/])franc-min[\\/]index\.js$/},
+    'wllama-static-extension-worker': {id: /@wllama[\\/]wllama[\\/]esm[\\/]index\.js$/},
+};
+
+/**
+ * Vercel AI SDK（ai@7）无条件静态导入 @ai-sdk/gateway 以支持字符串模型 ID 路由，
+ * 而 FluentRead 始终传入显式 LanguageModel 实例，永不走 Vercel AI Gateway；
+ * 在后台等非内容脚本构建中以极简显式抛错桩替代之，避免将 76 KB+ 网关逻辑与 schema 打入 background.js。
+ */
+export function aiSdkGatewayStubBuildPlugin() {
+    const virtualId = '\0fluentread-ai-sdk-gateway-stub';
+    const aiSdkImporter = /[\\/]node_modules[\\/]ai[\\/]/u;
+    return {
+        name: 'fluentread-ai-sdk-gateway-stub',
+        enforce: 'pre' as const,
+        resolveId(source: string, importer?: string) {
+            if (source === '@ai-sdk/gateway' && importer && aiSdkImporter.test(importer)) {
+                return virtualId;
+            }
+            return null;
+        },
+        load(id: string) {
+            if (id !== virtualId) return null;
+            return [
+                'export class GatewayError extends Error { static isInstance() { return false; } }',
+                'export class GatewayAuthenticationError extends GatewayError { static isInstance() { return false; } }',
+                'const unsupported = () => { throw new Error("FluentRead does not use @ai-sdk/gateway; pass an explicit LanguageModel instance."); };',
+                'export const createGateway = unsupported;',
+                'export const gateway = Object.assign(unsupported, {',
+                '    specificationVersion: "v4",',
+                '    languageModel: unsupported,',
+                '    embeddingModel: unsupported,',
+                '    textEmbeddingModel: unsupported,',
+                '    imageModel: unsupported,',
+                '    transcriptionModel: unsupported,',
+                '    speechModel: unsupported,',
+                '    rerankingModel: unsupported,',
+                '    videoModel: unsupported,',
+                '    speechTranslationModel: unsupported,',
+                '});',
+            ].join('\n');
+        },
+    };
+}
+
+/** 内容脚本和扩展 UI 永远通过 runtime 代理读取后台权威配置。通用配置存储运行时同时
+ * 装配后台加密 IndexedDB（Dexie、加密与旧存储迁移），这些非后台入口无需解析它们；
+ * 只对明确不包含后台的构建组使用纯远程实现，MV2 background page 仍保留数据库端口。
+ */
+export function remoteConfigStorageBuildPlugin(projectRoot = PROJECT_ROOT) {
+    const runtimeModule = /\/src\/platform\/storage\/configStorageRuntime(?:\.ts)?$/u;
+    const remoteRuntime = resolve(projectRoot, 'src/platform/storage/remoteConfigStorageRuntime.ts');
+    return {
+        name: 'fluentread-remote-config-storage',
+        enforce: 'pre' as const,
+        resolveId(source: string) {
+            return runtimeModule.test(source) ? remoteRuntime : null;
+        },
+    };
+}
+
+export function extendRemoteConfigBuildConfig(
+    entrypoints: readonly {type: string; name?: string}[],
+    viteConfig: {plugins?: unknown[]},
+): void {
+    const remoteOnlyTypes = new Set(['content-script', 'popup', 'options', 'unlisted-page', 'sidepanel']);
+    if (entrypoints.length === 0
+        || isAllBridgesOrWorklet(entrypoints)
+        || !entrypoints.every((entrypoint) => remoteOnlyTypes.has(entrypoint.type))) return;
+    viteConfig.plugins = [...(viteConfig.plugins ?? []), remoteConfigStorageBuildPlugin()];
+}
+
+/**
+ * 扩展最低支持 Chrome/Edge 137、Firefox 140、Safari 26，全部原生支持现代 PDF.js 6 API；
+ * 仅在扩展构建期将 pdfjs-dist/legacy/build/* 映射为无损现代 ESM 门面，不做任何源码分段裁剪，由 Rolldown 原生 tree-shake 未导出模块，不影响 Node 单测、Obsidian 与 Zotero。
+ */
+export function pdfjsModernBuildPlugin(projectRoot = PROJECT_ROOT) {
+    const modernMain = resolve(projectRoot, 'node_modules/pdfjs-dist/build/pdf.mjs');
+    const modernWorkerUrl = `${resolve(projectRoot, 'node_modules/pdfjs-dist/build/pdf.worker.min.mjs')}?url`;
+    const virtualFacadeId = '\0fluentread-pdfjs-modern-facade';
+    const modernMainPattern = /[\\/]node_modules[\\/]pdfjs-dist[\\/]build[\\/]pdf\.mjs$/u;
+    const globalAttachOnlyPattern = /\{\s*globalThis\._pdfjsTestingUtils\s*=\s*\{[\s\S]*?\};\s*\}\s*globalThis\.pdfjsLib\s*=\s*\{[\s\S]*?\};/u;
+    return {
+        name: 'fluentread-pdfjs-modern',
+        enforce: 'pre' as const,
+        resolveId(source: string) {
+            if (source === 'pdfjs-dist/legacy/build/pdf.mjs') return virtualFacadeId;
+            if (source === 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url') return modernWorkerUrl;
+            return null;
+        },
+        load(id: string) {
+            if (id !== virtualFacadeId) return null;
+            return `export {GlobalWorkerOptions, OPS, PDFDataRangeTransport, TextLayer, getDocument} from ${JSON.stringify(modernMain)};\n`;
+        },
+        transform: {
+            filter: {id: modernMainPattern},
+            handler(code: string, id: string) {
+                if (!modernMainPattern.test(id)) return null;
+                if (!globalAttachOnlyPattern.test(code)) return null;
+                return {code: code.replace(globalAttachOnlyPattern, ''), map: null};
+            },
+        },
+    };
+}
+
+/**
+ * FluentRead 扩展 PDF 导出始终通过 fontkit 嵌入自有 Unicode 字体，从不调用 pdf-lib 标准 14 字体 AFM 度量表；
+ * 仅在扩展构建期剥离 @pdf-lib/standard-fonts/es/Font.js 中 138 KB 预压缩 AFM JSON，保留 FontNames 与 Encoding 契约。
+ */
+export function pdfLibStandardFontsSlimBuildPlugin() {
+    const targetPattern = /[\\/]@pdf-lib[\\/]standard-fonts[\\/]es[\\/]Font\.js$/u;
+    const virtualId = '\0fluentread-pdflib-standard-fonts-slim';
+    return {
+        name: 'fluentread-pdflib-standard-fonts-slim',
+        enforce: 'pre' as const,
+        resolveId(source: string, importer?: string) {
+            if (importer && /[\\/]@pdf-lib[\\/]standard-fonts[\\/]es[\\/]/u.test(importer)
+                && (source === './Font' || source === './Font.js')) {
+                return virtualId;
+            }
+            if (targetPattern.test(source)) return virtualId;
+            return null;
+        },
+        load(id: string) {
+            if (id !== virtualId) return null;
+            return [
+                'export var FontNames;',
+                '(function (FontNames) {',
+                '  FontNames["Courier"] = "Courier";',
+                '  FontNames["CourierBold"] = "Courier-Bold";',
+                '  FontNames["CourierOblique"] = "Courier-Oblique";',
+                '  FontNames["CourierBoldOblique"] = "Courier-BoldOblique";',
+                '  FontNames["Helvetica"] = "Helvetica";',
+                '  FontNames["HelveticaBold"] = "Helvetica-Bold";',
+                '  FontNames["HelveticaOblique"] = "Helvetica-Oblique";',
+                '  FontNames["HelveticaBoldOblique"] = "Helvetica-BoldOblique";',
+                '  FontNames["TimesRoman"] = "Times-Roman";',
+                '  FontNames["TimesRomanBold"] = "Times-Bold";',
+                '  FontNames["TimesRomanItalic"] = "Times-Italic";',
+                '  FontNames["TimesRomanBoldItalic"] = "Times-BoldItalic";',
+                '  FontNames["Symbol"] = "Symbol";',
+                '  FontNames["ZapfDingbats"] = "ZapfDingbats";',
+                '})(FontNames || (FontNames = {}));',
+                'export var Font = {',
+                '  load: function (fontName) {',
+                '    throw new Error("PDF standard font metrics are excluded from extension builds; embed a Unicode font instead (" + fontName + ").");',
+                '  },',
+                '};',
+            ].join('\n');
+        },
+    };
+}
+
+/**
+ * 统一扩展内全部 pako 引用至根目录 pako@2.1.0 ESM 规范实路径（解决 pnpm 符号链接重复与 pdf-lib / @pdf-lib/fontkit / jszip 各自携带 pako@1.0.x 的 4 份重复打包问题）；
+ * 将 jszip 改为源码入口 jszip/lib/index.js 并以原生 Promise 与微任务替代 lie / setimmediate / readable-stream，彻底移除 jszip.min.js 内嵌 pako 与 setImmediate 字符串执行路径；
+ * 同时剥离 @pdf-lib/upng/UPNG.js 中未使用的 UPNG.encode / quantize 编码路径与对 pako 的导入（pdf-lib 仅调用 UPNG.decode / UPNG.toRGBA8）。
+ */
+export function pdfLibPakoDedupBuildPlugin(projectRoot = PROJECT_ROOT) {
+    const resolveReal = (relativePath: string): string => {
+        const candidate = resolve(projectRoot, relativePath);
+        try {
+            return fs.realpathSync(candidate);
+        } catch {
+            return candidate;
+        }
+    };
+    const rootPakoEsm = resolveReal('node_modules/pako/dist/pako.esm.mjs');
+    const jszipLibEntry = resolveReal('node_modules/jszip/lib/index.js');
+    const jszipLibPattern = /[\\/]jszip[\\/]lib[\\/]/u;
+    const pakoSelfPattern = /[\\/]pako[\\/]/u;
+    const upngModulePattern = /[\\/]@pdf-lib[\\/]upng[\\/]UPNG\.js$/u;
+    const jszipUtilsPattern = /[\\/]jszip[\\/]lib[\\/]utils\.js$/u;
+    const jszipNodeUtilsPattern = /[\\/]jszip[\\/]lib[\\/]nodejsUtils\.js$/u;
+    const upngPakoImport = "import pako from 'pako';";
+    const upngEncodeStart = 'UPNG.encode = function(bufs, w, h, ps, dels, tabs, forbidPlte)';
+    const upngDefaultExport = 'export default UPNG;';
+    const virtualLieId = '\0fluentread-jszip-lie-stub';
+    const virtualEmptyId = '\0fluentread-jszip-empty-stub';
+    const virtualPkgId = '\0fluentread-jszip-pkg-stub';
+    return {
+        name: 'fluentread-pdflib-pako-dedup',
+        enforce: 'pre' as const,
+        resolveId(source: string, importer?: string) {
+            if (source === 'pako' && (!importer || !pakoSelfPattern.test(importer))) {
+                return rootPakoEsm;
+            }
+            if (source === 'jszip') {
+                return jszipLibEntry;
+            }
+            if (importer && jszipLibPattern.test(importer)) {
+                if (source === 'lie') return virtualLieId;
+                if (source === 'readable-stream' || source === 'stream' || source === 'setimmediate') return virtualEmptyId;
+                if (source === 'package.json') return virtualPkgId;
+            }
+            return null;
+        },
+        load(id: string) {
+            if (id === virtualLieId) return 'export default Promise;\n';
+            if (id === virtualEmptyId) return 'export default {};\n';
+            if (id === virtualPkgId) return 'export default {version: "3.10.1"};\n';
+            return null;
+        },
+        transform: {
+            filter: {id: /(?:@pdf-lib[\\/]upng[\\/]UPNG\.js|jszip[\\/]lib[\\/](?:utils|nodejsUtils)\.js)$/u},
+            handler(code: string, id: string) {
+                if (upngModulePattern.test(id)) {
+                    const encodeIndex = code.indexOf(upngEncodeStart);
+                    const exportIndex = encodeIndex >= 0 ? code.indexOf(upngDefaultExport, encodeIndex) : -1;
+                    if (encodeIndex < 0 || exportIndex < 0 || !code.includes(upngPakoImport)) return null;
+                    const stripped = (code.slice(0, encodeIndex) + code.slice(exportIndex))
+                        .replace(upngPakoImport, '');
+                    return {code: stripped, map: null};
+                }
+                if (jszipUtilsPattern.test(id)) {
+                    if (!code.includes('setImmediate(function () {')) return null;
+                    const transformed = code
+                        .replace('require("setimmediate");', '')
+                        .replace('setImmediate(function () {', 'Promise.resolve().then(function () {');
+                    return {code: transformed, map: null};
+                }
+                if (jszipNodeUtilsPattern.test(id)) {
+                    if (!code.includes('isNode : typeof Buffer !== "undefined"')) return null;
+                    return {code: code.replace('isNode : typeof Buffer !== "undefined"', 'isNode : false'), map: null};
+                }
+                return null;
+            },
+        },
+    };
+}
+
+/**
+ * 受限子 frame 内容脚本（嵌入播放器、受限评论/文档 frame、网易邮箱正文 frame）仅需已清洗的脱离 DOM 文本作为上下文，
+ * 不必各自内联 Defuddle + Turndown + MathML-to-LaTeX 正文提取器；顶层网页与扩展页仍保留完整提取器。
+ */
+export function subframePageContextBuildPlugin(projectRoot = PROJECT_ROOT) {
+    const extractorModule = /[\\/]src[\\/]services[\\/]translation[\\/]context[\\/]readableExtractor(?:\.ts)?$/u;
+    const browserContextImporter = /[\\/]src[\\/]services[\\/]translation[\\/]context[\\/]browser\.ts$/u;
+    const subframeExtractor = resolve(projectRoot, 'src/services/translation/context/subframeReadableExtractor.ts');
+    return {
+        name: 'fluentread-subframe-page-context',
+        enforce: 'pre' as const,
+        resolveId(source: string, importer?: string) {
+            if (extractorModule.test(source)) return subframeExtractor;
+            if ((source === './readableExtractor' || source === './readableExtractor.ts')
+                && importer && browserContextImporter.test(importer)) {
+                return subframeExtractor;
+            }
+            return null;
+        },
+    };
+}
+
+export function extendSubframePageContextBuildConfig(
+    entrypoints: readonly {type: string; name?: string}[],
+    viteConfig: {plugins?: unknown[]},
+): void {
+    if (entrypoints.length === 0 || !entrypoints.every((entrypoint) =>
+        entrypoint.type === 'content-script' && typeof entrypoint.name === 'string' && SUBFRAME_CONTENT_SCRIPT_NAMES.has(entrypoint.name))) return;
+    viteConfig.plugins = [...(viteConfig.plugins ?? []), subframePageContextBuildPlugin()];
+}
+
+const CONTENT_SITE_RULES_SCRIPT_NAMES = new Set([
+    ...SUBFRAME_CONTENT_SCRIPT_NAMES,
+    ...SHARED_CONTENT_SCRIPT_NAMES,
+]);
+
+/**
+ * 内容脚本（顶层网页与受限子 frame）只消费后台已规范化的域名名单，写入站点规则也会经由后台权威使用完整 tldts 归一化，
+ * 不必在每张网页中加载 125 KB+ 的 tldts Public Suffix 数据表；后台与扩展 UI 页面继续保留完整 tldts 实现。
+ */
+export function subframeSiteRulesBuildPlugin(projectRoot = PROJECT_ROOT) {
+    const domainModule = /[\\/]src[\\/]core[\\/]site-rules[\\/]domain(?:\.ts)?$/u;
+    const relativeDomainImporter = /[\\/]src[\\/]core[\\/]/u;
+    const subframeDomain = resolve(projectRoot, 'src/core/site-rules/subframeDomain.ts');
+    return {
+        name: 'fluentread-subframe-site-rules',
+        enforce: 'pre' as const,
+        resolveId(source: string, importer?: string) {
+            if (domainModule.test(source)) return subframeDomain;
+            if ((source === '../site-rules/domain' || source === '../site-rules/domain.ts')
+                && importer && relativeDomainImporter.test(importer)) {
+                return subframeDomain;
+            }
+            return null;
+        },
+    };
+}
+
+export function extendSubframeSiteRulesBuildConfig(
+    entrypoints: readonly {type: string; name?: string}[],
+    viteConfig: {plugins?: unknown[]},
+): void {
+    if (entrypoints.length === 0 || !entrypoints.every((entrypoint) =>
+        entrypoint.type === 'content-script' && typeof entrypoint.name === 'string' && CONTENT_SITE_RULES_SCRIPT_NAMES.has(entrypoint.name))) return;
+    viteConfig.plugins = [...(viteConfig.plugins ?? []), subframeSiteRulesBuildPlugin()];
+}
+
+function hostPatternMatchesSubframeHost(pattern: string, host: string): boolean {
+    const normalizedPattern = pattern.trim().toLowerCase();
+    const normalizedHost = host.trim().toLowerCase();
+    if (!normalizedPattern || normalizedPattern === '*') return true;
+    const base = normalizedPattern.startsWith('*.') ? normalizedPattern.slice(2) : normalizedPattern;
+    if (base.includes('*')) return true;
+    return base === normalizedHost
+        || base.endsWith(`.${normalizedHost}`)
+        || normalizedHost.endsWith(`.${base}`);
+}
+
+/**
+ * 受限子 frame（neteaseMailFrame、supportedFrame）只在固定白名单主机上运行，
+ * 构建期按其允许主机静态裁剪站点适配 JSON（established、websites、profiles），避免把全量 129 KB 规则复制进每个子 frame。
+ */
+export function subframeSiteCatalogBuildPlugin(entrypointName: string, projectRoot = PROJECT_ROOT) {
+    const allowedHosts = SUBFRAME_CATALOG_HOSTS[entrypointName];
+    if (!allowedHosts) return null;
+    const catalogDir = resolve(projectRoot, 'src/core/site-adaptation/catalog');
+    const targetFiles = new Set(['established.json', 'websites.json', 'profiles.json'].map(name => resolve(catalogDir, name)));
+    const virtualPrefix = `\0fluentread-subframe-site-catalog:${entrypointName}:`;
+    let cached: {established: unknown[]; websites: unknown[]; profiles: Record<string, unknown>} | undefined;
+    const loadFiltered = () => {
+        if (cached) return cached;
+        type RawRule = {match?: {hosts?: unknown}; profile?: unknown};
+        const matchesAllowed = (rule: RawRule): boolean => {
+            const hosts = rule.match?.hosts;
+            if (!Array.isArray(hosts) || hosts.length === 0) return true;
+            return hosts.some(pattern => typeof pattern === 'string'
+                && allowedHosts.some(host => hostPatternMatchesSubframeHost(pattern, host)));
+        };
+        const established = (JSON.parse(fs.readFileSync(resolve(catalogDir, 'established.json'), 'utf8')) as RawRule[]).filter(matchesAllowed);
+        const websites = (JSON.parse(fs.readFileSync(resolve(catalogDir, 'websites.json'), 'utf8')) as RawRule[]).filter(matchesAllowed);
+        const allProfiles = JSON.parse(fs.readFileSync(resolve(catalogDir, 'profiles.json'), 'utf8')) as Record<string, unknown>;
+        const usedProfiles = new Set<string>();
+        for (const rule of [...established, ...websites]) {
+            if (typeof rule.profile === 'string' && rule.profile in allProfiles) usedProfiles.add(rule.profile);
+        }
+        const profiles = Object.fromEntries([...usedProfiles].sort().map(name => [name, allProfiles[name]]));
+        cached = {established, websites, profiles};
+        return cached;
+    };
+    return {
+        name: 'fluentread-subframe-site-catalog',
+        enforce: 'pre' as const,
+        resolveId(source: string, importer?: string) {
+            if (!importer || !source.endsWith('.json')) return null;
+            const resolved = resolve(importer.split('?')[0], '..', source);
+            if (!targetFiles.has(resolved)) return null;
+            return `${virtualPrefix}${basename(resolved, '.json')}.js`;
+        },
+        load(id: string) {
+            if (!id.startsWith(virtualPrefix)) return null;
+            const key = id.slice(virtualPrefix.length, -'.js'.length) as 'established' | 'websites' | 'profiles';
+            return `export default ${JSON.stringify(loadFiltered()[key])};`;
+        },
+    };
+}
+
+export function extendSubframeSiteCatalogBuildConfig(
+    entrypoints: readonly {type: string; name?: string}[],
+    viteConfig: {plugins?: unknown[]},
+): void {
+    if (entrypoints.length !== 1) return;
+    const [entrypoint] = entrypoints;
+    if (entrypoint.type !== 'content-script' || typeof entrypoint.name !== 'string') return;
+    const plugin = subframeSiteCatalogBuildPlugin(entrypoint.name);
+    if (!plugin) return;
+    viteConfig.plugins = [...(viteConfig.plugins ?? []), plugin];
+}
+
+/** 内容脚本与后台仅注入其产物实际可达的中文界面条目；极轻 MAIN 世界桥/AudioWorklet 跳过注入，所有扩展 UI 页面继续共享完整中文目录块。 */
+export function extendScopedChineseCatalogBuildConfig(
+    entrypoints: readonly {type: string; name?: string}[],
+    viteConfig: {plugins?: unknown[]},
+): void {
+    const scopedTypes = new Set(['content-script', 'background']);
+    if (entrypoints.length === 0
+        || isAllBridgesOrWorklet(entrypoints)
+        || !entrypoints.every((entrypoint) => scopedTypes.has(entrypoint.type))) return;
+    viteConfig.plugins = [...(viteConfig.plugins ?? []), scopedChineseCatalogBuildPlugin()];
+}
+
+/** 按入口构建组裁剪不可能命中的 Vite 插件，减少 13 组串行构建中无关插件的 hook 调度开销。 */
+export function pruneEntrypointVitePlugins(
+    entrypoints: readonly {type: string; name?: string}[],
+    viteConfig: {plugins?: unknown[]},
+): void {
+    if (entrypoints.length === 0 || !Array.isArray(viteConfig.plugins) || viteConfig.plugins.length === 0) return;
+    const removed = new Set<string>();
+    const allBridgesOrWorklet = isAllBridgesOrWorklet(entrypoints);
+    const allNonUiScripts = entrypoints.every((entrypoint) =>
+        entrypoint.type === 'background' || entrypoint.type === 'unlisted-script'
+        || (typeof entrypoint.name === 'string' && BRIDGE_OR_WORKLET_NAMES.has(entrypoint.name)));
+    const allContentScripts = entrypoints.every((entrypoint) => entrypoint.type === 'content-script');
+    const allSubframeContentScripts = allContentScripts && entrypoints.every((entrypoint) =>
+        typeof entrypoint.name === 'string' && SUBFRAME_CONTENT_SCRIPT_NAMES.has(entrypoint.name));
+    if (allNonUiScripts) {
+        removed.add('vite:vue');
+        removed.add('fluentread-defuddle-entity-decoder');
+    }
+    if (allContentScripts || allBridgesOrWorklet) {
+        for (const name of NON_CONTENT_SCRIPT_PLUGIN_NAMES) removed.add(name);
+    }
+    if (allSubframeContentScripts || allBridgesOrWorklet) {
+        removed.add('fluentread-defuddle-entity-decoder');
+    }
+    if (allBridgesOrWorklet) {
+        removed.add('fluentread-deferred-franc-models');
+        removed.add('fluentread-extension-csp-vendor');
+    }
+    if (removed.size === 0) return;
+    viteConfig.plugins = viteConfig.plugins.filter((plugin) => {
+        if (!plugin || typeof plugin !== 'object' || Array.isArray(plugin)) return true;
+        const name = (plugin as {name?: unknown}).name;
+        return typeof name !== 'string' || !removed.has(name);
+    });
+}
+
+/**
+ * 阻止 Rolldown/OXC 压缩器把 tldts 的 68 KB Public Suffix 字符串常量内联到 3 处调用点，
+ * 避免 background.js 与两份 domain-parser chunk 各自重复携带 ~136 KB 冗余字面量。
+ */
+export function tldtsLabelTextNoInlineBuildPlugin() {
+    const tldtsTrieModule = /[\\/]node_modules[\\/]tldts[\\/]dist[\\/]es6[\\/]src[\\/]data[\\/]trie\.js$/u;
+    const labelDeclPattern = /\bexport const labelText = ("[^"]+");/u;
+    return {
+        name: 'fluentread-tldts-no-inline',
+        transform: {
+            filter: {id: tldtsTrieModule},
+            handler(code: string, id: string) {
+                if (!tldtsTrieModule.test(id)) return null;
+                if (!labelDeclPattern.test(code)) return null;
+                const transformed = code.replace(
+                    labelDeclPattern,
+                    'export let labelText = $1;\nif (typeof labelText !== "string") labelText = "";',
+                );
+                return {code: transformed, map: null};
+            },
+        },
+    };
+}
+
+/**
+ * 内容脚本运行在任意第三方宿主页面（含启用 `require-trusted-types-for 'script'` 的站点），
+ * 禁用 Vue 模板编译器 `hoistStatic` 以杜绝 `stringifyStatic -> createStaticVNode -> insertStaticContent(innerHTML)`；
+ * 扩展 UI 页面保留默认静态提升与字符串化优化。
+ */
+export function configureContentScriptVuePlugin(
+    entrypoints: readonly {type: string; name?: string}[],
+    viteConfig: {plugins?: unknown[]},
+): void {
+    if (entrypoints.length === 0
+        || !Array.isArray(viteConfig.plugins)
+        || viteConfig.plugins.length === 0
+        || !entrypoints.every((entrypoint) => entrypoint.type === 'content-script')) return;
+    let replaced = false;
+    const nextPlugins = viteConfig.plugins.map((plugin) => {
+        if (!plugin || typeof plugin !== 'object' || Array.isArray(plugin)) return plugin;
+        if ((plugin as {name?: unknown}).name !== 'vite:vue') return plugin;
+        replaced = true;
+        return vue({template: {compilerOptions: {hoistStatic: false}}});
+    });
+    if (replaced) viteConfig.plugins = nextPlugins;
+}
+
+/** 为 legacy Rollup/unplugin transform 挂接 Rolldown 原生过滤器，在 Rust 侧跳过无关模块以减少跨边界调用。 */
+export function attachRolldownTransformFilters(viteConfig: {plugins?: unknown[]}): void {
+    if (!Array.isArray(viteConfig.plugins) || viteConfig.plugins.length === 0) return;
+    const apply = (entry: unknown): unknown => {
+        if (Array.isArray(entry)) return entry.map(apply);
+        if (!entry || typeof entry !== 'object') return entry;
+        const plugin = entry as {name?: unknown; transform?: unknown};
+        if (typeof plugin.name !== 'string') return entry;
+        const filter = ROLLDOWN_TRANSFORM_FILTERS[plugin.name];
+        if (!filter || !plugin.transform) return entry;
+        if (typeof plugin.transform === 'function') {
+            return {...plugin, transform: {filter, handler: plugin.transform}};
+        }
+        if (typeof plugin.transform === 'object' && !('filter' in plugin.transform)) {
+            return {...plugin, transform: {...plugin.transform, filter}};
+        }
+        return entry;
+    };
+    viteConfig.plugins = viteConfig.plugins.map(apply);
+}
+
+const MODULE_WORKER_NAMES: ReadonlySet<string> = new Set([
+    'localTranslationWorker',
+    'localTtsWorker',
+    'videoTranscriptionWorker',
+    'mangaInferenceWorker',
+    'readingAnnotationWorker',
+    'dictionaryImportWorker',
+]);
+
+const EXTENSION_UI_PAGE_TYPES: ReadonlySet<string> = new Set(['popup', 'options', 'unlisted-page', 'sidepanel']);
+
+/** 这些入口都由 new Worker(..., {type: 'module'}) 启动，可共享一次 ESM 构建及依赖 chunk。 */
+export function groupModuleWorkers(groups: EntrypointGroup[]): void {
+    const workers = groups.filter((group): group is Entrypoint =>
+        !Array.isArray(group) && group.type === 'unlisted-script' && MODULE_WORKER_NAMES.has(group.name));
+    if (workers.length < 2) return;
+    const index = groups.indexOf(workers[0]);
+    for (const worker of workers) groups.splice(groups.indexOf(worker), 1);
+    // 只组合明确使用模块加载的自有 Worker；classic background 与轻桥仍由 WXT 单独打包。
+    groups.splice(index, 0, workers);
+}
+
+function isModuleBackgroundEntrypoint(entry: {type: string; options?: unknown}): boolean {
+    return entry.type === 'background'
+        && (entry.options as {type?: unknown} | undefined)?.type === 'module';
+}
+
+/**
+ * 将同属扩展源的模块 Worker（以及 Chrome/Edge MV3 的 ESM background service worker）合并入扩展 UI 页面多页构建组，
+ * 使后台、词典与离屏 Worker 直接复用 UI 页面已有的 Dexie、tldts、JSZip、pako、ONNX 工具与共享逻辑块，消除跨组重复打包。
+ */
+export function mergeModuleWorkersIntoExtensionPages(groups: EntrypointGroup[]): void {
+    const pagesIndex = groups.findIndex((group) => Array.isArray(group) && hasExtensionUiPages(group));
+    if (pagesIndex < 0) return;
+    const pagesGroup = groups[pagesIndex] as Entrypoint[];
+    const workersIndex = groups.findIndex((group) => Array.isArray(group)
+        && group.length > 0
+        && group.every((entry) => entry.type === 'unlisted-script' && MODULE_WORKER_NAMES.has(entry.name)));
+    if (workersIndex >= 0) {
+        const workersGroup = groups[workersIndex] as Entrypoint[];
+        pagesGroup.push(...workersGroup);
+        groups.splice(workersIndex, 1);
+    }
+    for (let index = groups.length - 1; index >= 0; index -= 1) {
+        const group = groups[index];
+        if (!Array.isArray(group) && isModuleBackgroundEntrypoint(group)) {
+            pagesGroup.push(group);
+            groups.splice(index, 1);
+        } else if (Array.isArray(group) && group.length === 1 && isModuleBackgroundEntrypoint(group[0])) {
+            pagesGroup.push(group[0]);
+            groups.splice(index, 1);
+        }
+    }
+}
+
+/** 判断当前构建组是否为共享 ESM 依赖块的内容脚本组合。 */
+export function isSharedContentScriptGroup(entrypoints: readonly {type: string; name?: string}[]): boolean {
+    return entrypoints.length >= 2 && entrypoints.every((entrypoint) =>
+        entrypoint.type === 'content-script'
+        && typeof entrypoint.name === 'string'
+        && SHARED_CONTENT_SCRIPT_NAMES.has(entrypoint.name));
+}
+
+/** 判断构建组是否包含扩展 UI 页面（允许同时合并模块 Worker 及 MV3 ESM background）。 */
+export function hasExtensionUiPages(entrypoints: readonly {type: string; name?: string; options?: unknown}[]): boolean {
+    return entrypoints.length > 0
+        && entrypoints.some((entrypoint) => EXTENSION_UI_PAGE_TYPES.has(entrypoint.type))
+        && entrypoints.every((entrypoint) => EXTENSION_UI_PAGE_TYPES.has(entrypoint.type)
+            || (entrypoint.type === 'unlisted-script' && typeof entrypoint.name === 'string' && MODULE_WORKER_NAMES.has(entrypoint.name))
+            || isModuleBackgroundEntrypoint(entrypoint));
+}
+
+/**
+ * 跨构建组共享的纯 ESM 依赖清单：由内容脚本构建组统一导出至 content-scripts/chunks/shared-*.esm.js，
+ * 扩展 UI 页面、模块 Worker 与 MV3 ESM background 直接通过同源绝对路径 import 复用，消除跨构建组重复打包。
+ */
+export interface SharedContentBridgeTarget {
+    readonly entryName: string;
+    readonly virtualId: string;
+    readonly runtimeUrl: string;
+    readonly exportCode: string;
+    readonly bareSpecifiers?: readonly string[];
+    readonly localFiles?: readonly string[];
+    readonly aliasLocalFiles?: readonly string[];
+}
+
+const SHARED_CONTENT_BRIDGE_PREFIX = '\0fluentread-shared-entry:';
+
+function defineBridgeBundle(
+    id: string,
+    options: {
+        bareSpecifiers?: readonly string[];
+        defaultOnlyBareSpecifiers?: readonly string[];
+        localFiles?: readonly string[];
+        aliasLocalFiles?: readonly string[];
+    },
+): SharedContentBridgeTarget {
+    const lines: string[] = [];
+    const bareSpecifiers: string[] = [];
+    for (const specifier of options.bareSpecifiers ?? []) {
+        bareSpecifiers.push(specifier);
+        lines.push(`export * from '${specifier}';`);
+    }
+    for (const specifier of options.defaultOnlyBareSpecifiers ?? []) {
+        bareSpecifiers.push(specifier);
+        lines.push(`export {default} from '${specifier}';`);
+    }
+    const localFiles = options.localFiles ?? [];
+    for (const localFile of localFiles) {
+        lines.push(`export * from '@/${localFile.replace(/\.ts$/u, '')}';`);
+    }
+    const aliasLocalFiles = options.aliasLocalFiles ?? [];
+    return {
+        entryName: `shared-${id}`,
+        virtualId: `${SHARED_CONTENT_BRIDGE_PREFIX}${id}`,
+        runtimeUrl: `/content-scripts/chunks/shared-${id}.esm.js`,
+        exportCode: `${lines.join('\n')}\n`,
+        ...(bareSpecifiers.length > 0 ? {bareSpecifiers} : {}),
+        ...(localFiles.length > 0 ? {localFiles} : {}),
+        ...(aliasLocalFiles.length > 0 ? {aliasLocalFiles} : {}),
+    };
+}
+
+export const SHARED_CONTENT_BRIDGE_TARGETS: readonly SharedContentBridgeTarget[] = [
+    defineBridgeBundle('vue', {
+        bareSpecifiers: ['vue'],
+        localFiles: ['src/ui/i18n/legacyDom.ts'],
+    }),
+    defineBridgeBundle('defuddle', {defaultOnlyBareSpecifiers: ['defuddle']}),
+    defineBridgeBundle('markdown', {
+        bareSpecifiers: ['entities'],
+        localFiles: [
+            'src/services/translation/context/markdown.ts',
+            'src/shared/text/htmlEntities.ts',
+        ],
+    }),
+    defineBridgeBundle('core', {
+        bareSpecifiers: ['@ctrl/tinycolor', '@wxt-dev/storage', 'franc-min'],
+        localFiles: [
+            // Language detection & pure text utilities
+            'src/core/language/detect.ts',
+            'src/core/language/identify.ts',
+            'src/core/language/chineseVariants.ts',
+            'src/core/language/chineseText.ts',
+            'src/core/language/statistical.ts',
+            'src/core/language/functionWordData.ts',
+            'src/core/language/codes.ts',
+            'src/core/language/catalog.ts',
+            'src/core/language/technicalTokens.ts',
+            'src/core/language/lexicon.ts',
+            'src/core/language/supplement.ts',
+            'src/core/language/scripts.ts',
+            'src/core/language/partOfSpeech.ts',
+            'src/core/language/chinese.ts',
+            // Config model, schemas, catalogs & pure normalization
+            'src/core/config/model/configClass.ts',
+            'src/core/config/model/normalizeConfig.ts',
+            'src/core/config/model/providerNormalization.ts',
+            'src/core/config/model/normalizeVideoAndMedia.ts',
+            'src/core/config/model/modelMigration.ts',
+            'src/core/config/model/interactionDefaults.ts',
+            'src/core/config/model/clone.ts',
+            'src/core/config/constants.ts',
+            'src/core/config/validation.ts',
+            'src/core/config/writing.ts',
+            'src/core/config/translationAppearance.ts',
+            'src/core/config/videoSubtitleAppearance.ts',
+            'src/core/config/videoSentenceLearningAppearance.ts',
+            'src/core/config/videoSubtitleShortcut.ts',
+            'src/core/config/mangaSiteCatalog.ts',
+            'src/core/config/mangaReaderProfiles.ts',
+            'src/core/config/interfaceAppearance.ts',
+            'src/core/config/localTranslation.ts',
+            'src/core/config/selectionTts.ts',
+            'src/core/config/selectionDictionary.ts',
+            'src/core/config/compositeTranslation.ts',
+            'src/core/config/credentialBinding.ts',
+            'src/core/config/vision.ts',
+            'src/core/config/catalog/models.ts',
+            'src/core/config/catalog/options.ts',
+            'src/core/config/catalog/services.ts',
+            'src/core/config/catalog/regions.ts',
+            'src/core/config/catalog/prompts.ts',
+            'src/core/config/catalog/targetLanguageLabels.ts',
+            'src/core/config/catalog/serviceTypes.ts',
+            'src/core/config/sentenceHighlight.ts',
+            'src/core/config/quickTranslation.ts',
+            'src/core/config/dictionaryWorkspace.ts',
+            'src/core/config/freeTranslation.ts',
+            'src/core/config/apiKeyCheckIdentity.ts',
+            'src/core/config/doubaoSeedTranslation.ts',
+            'src/core/config/deeplx.ts',
+            'src/core/config/deepl.ts',
+            'src/core/config/azure.ts',
+            'src/core/config/serviceAvailability.ts',
+            'src/core/config/informationHighlight.ts',
+            'src/core/config/credentials.ts',
+            'src/core/config/mutations.ts',
+            'src/core/config/transfer.ts',
+            'src/core/config/nativeAsr.ts',
+            'src/core/config/translationLoadingStyle.ts',
+            'src/core/config/pageTranslation.ts',
+            'src/core/config/customOpenAI.ts',
+            'src/core/config/requestLimits.ts',
+            'src/core/config/localTts.ts',
+            'src/core/config/paragraphCopy.ts',
+            'src/core/config/manga.ts',
+            'src/core/config/scheduling.ts',
+            'src/core/config/commandPalette.ts',
+            'src/core/config/sectionTranslation.ts',
+            'src/core/config/areaTranslation.ts',
+            'src/core/config/customBody.ts',
+            'src/core/config/modelThinking.ts',
+            'src/core/config/apiKeys.ts',
+            'src/core/config/requestHeaders.ts',
+            'src/core/config/aiMultiSegment.ts',
+            'src/core/config/translationCache.ts',
+            'src/core/config/videoCourse.ts',
+            'src/core/config/aiRequestTimeout.ts',
+            // Core domain, glossary, privacy, site-adaptation, hotkey, harness, messaging, i18n pure helpers
+            'src/core/glossary/match.ts',
+            'src/core/glossary/protection.ts',
+            'src/core/glossary/commonWebTerms.ts',
+            'src/core/glossary/transfer.ts',
+            'src/core/glossary/model.ts',
+            'src/core/glossary/revisionMemo.ts',
+            'src/core/privacy/detect.ts',
+            'src/core/privacy/policy.ts',
+            'src/core/site-adaptation/catalog.ts',
+            'src/core/site-adaptation/compiler.ts',
+            'src/core/site-adaptation/schema.ts',
+            'src/core/site-adaptation/facebookPublicPostDialogLabel.ts',
+            'src/core/site-adaptation/facebookPublicPostReplySummary.ts',
+            'src/core/site-adaptation/facebookPublicPostControls.ts',
+            'src/core/site-adaptation/bbcCreditCaption.ts',
+            'src/core/site-adaptation/xGifLabel.ts',
+            'src/core/download/progress.ts',
+            'src/core/context-menu/domain.ts',
+            'src/core/messaging/video.ts',
+            'src/core/messaging/readingAnnotation.ts',
+            'src/core/messaging/validation.ts',
+            'src/core/messaging/inference.ts',
+            'src/core/hotkey/index.ts',
+            'src/core/harness/evidence.ts',
+            'src/core/harness/promptDefaults.ts',
+            'src/core/i18n/language.ts',
+            'src/core/i18n/serviceLabels.ts',
+            'src/core/i18n/remoteLanguagePacks.ts',
+            'src/core/assets/mirrors.ts',
+            'src/core/tts/speechProgress.ts',
+            'src/core/readingAnnotation.ts',
+            'src/core/personal-corrections/matching.ts',
+            'src/core/personal-corrections/model.ts',
+            'src/core/personal-corrections/store.ts',
+            // Core & service translation pure modules
+            'src/core/translation/documentLiterals.ts',
+            'src/core/translation/text.ts',
+            'src/core/translation/layout.ts',
+            'src/core/translation/engine.ts',
+            'src/core/translation/dom.ts',
+            'src/core/translation/serialization.ts',
+            'src/core/translation/inlineCodeProtocol.ts',
+            'src/core/translation/engineDiscovery.ts',
+            'src/core/translation/nativeBatch.ts',
+            'src/core/translation/resultValidation.ts',
+            'src/core/translation/wrappedParagraphs.ts',
+            'src/core/translation/adapters/declarative.ts',
+            'src/core/translation/targetResult.ts',
+            'src/core/translation/documentInlineMarkers.ts',
+            'src/core/translation/inlineCodeMarkers.ts',
+            'src/core/translation/emojiLiterals.ts',
+            'src/core/translation/layoutMeasurements.ts',
+            'src/core/translation/subtitleContext.ts',
+            'src/core/translation/languages.ts',
+            'src/core/translation/result.ts',
+            'src/services/translation/requestSnapshot.ts',
+            'src/services/translation/context/discourse.ts',
+            'src/services/translation/context/pageDiscourse.ts',
+            'src/services/translation/context/policy.ts',
+            'src/services/translation/types.ts',
+            'src/services/translation/errors.ts',
+            'src/services/translation/capabilities.ts',
+            'src/services/translation/requestScheduler.ts',
+            // Pure worker-clean feature, platform & service utilities (never include webextension-polyfill / WXT browser APIs)
+            'src/features/video-subtitle/frameProtocol.ts',
+            'src/features/video-subtitle/transcription.ts',
+            'src/features/image-translation/core.ts',
+            'src/features/image-translation/background/imageTextTranslator.ts',
+            'src/features/image-translation/services/remoteImage.ts',
+            'src/features/image-translation/services/mangaNumeric.ts',
+            'src/features/image-translation/services/imageEncoding.ts',
+            'src/features/image-translation/mangaPatchResult.ts',
+            'src/features/image-translation/ocrLanguages.ts',
+            'src/features/image-translation/textBoundary.ts',
+            'src/features/image-translation/resultReadiness.ts',
+            'src/features/image-translation/failure.ts',
+            'src/features/image-translation/progress.ts',
+            'src/features/selection-translation/domain/selectionFilter.ts',
+            'src/features/selection-translation/domain/shadowSelection.ts',
+            'src/features/selection-translation/domain/directionAndState.ts',
+            'src/features/selection-translation/domain/popupPosition.ts',
+            'src/features/selection-translation/content/clickSelection.ts',
+            'src/features/selection-translation/protocol.ts',
+            'src/features/selection-translation/speech/browserSpeech.ts',
+            'src/features/selection-translation/dictionary/presentation.ts',
+            'src/features/selection-translation/dictionary/model.ts',
+            'src/features/selection-translation/services/wordNormalization.ts',
+            'src/features/selection-translation/pageZoom.ts',
+            'src/features/reading-assistant/evidenceAnchor.ts',
+            'src/features/reading-assistant/sentenceAnalysis.ts',
+            'src/features/reading-assistant/answerFormat.ts',
+            'src/features/reading-assistant/selectionContext.ts',
+            'src/features/information-highlight/domain/keywords.ts',
+            'src/features/information-highlight/domain/presentation.ts',
+            'src/features/vocabulary/domain/expressionMatcher.ts',
+            'src/features/vocabulary/materialOriginalText.ts',
+            'src/features/vocabulary/materialModel.ts',
+            'src/features/vocabulary/source.ts',
+            'src/features/vocabulary/materialSource.ts',
+            'src/features/vocabulary/materialProtocol.ts',
+            'src/features/vocabulary/protocol.ts',
+            'src/features/full-page-translation/qqMailFrames.ts',
+            'src/features/full-page-translation/embeddedFrames.ts',
+            'src/features/full-page-translation/neteaseMailFrames.ts',
+            'src/features/full-page-translation/toolbarStatus.ts',
+            'src/features/area-translation/core.ts',
+            'src/features/document-translation/core/paperPdfSites.ts',
+            'src/features/document-translation/core/materialLocator.ts',
+            'src/features/hypothesis/selection.ts',
+            'src/features/share-card/export.ts',
+            'src/platform/http/errors.ts',
+            'src/platform/http/runtime.ts',
+            'src/platform/dom/visualViewport.ts',
+            'src/platform/browser/capabilities.ts',
+            'src/platform/storage/credentialContext.ts',
+            'src/platform/storage/configEncryption.ts',
+            'src/platform/assets/verifiedAssetCache.ts',
+            'src/platform/chatgpt-plan/buildMode.ts',
+            'src/services/config/application.ts',
+            'src/services/config/authority.ts',
+            'src/services/config/mutationClient.ts',
+            'src/services/config/historyRuntime.ts',
+            'src/services/config/history.ts',
+            'src/services/config/count.ts',
+            'src/services/config/protocol.ts',
+            'src/services/config/schema.ts',
+            'src/services/personal-corrections/protocol.ts',
+            'src/shared/dom/editingTarget.ts',
+            'src/shared/dom/downloadTextFile.ts',
+            'src/shared/function/throttle.ts',
+            'src/shared/function/truncateUtf16.ts',
+            'src/shared/function/sha256.ts',
+            'src/ui/translationLoadingIndicator.ts',
+        ],
+        aliasLocalFiles: [
+            'src/core/config/model.ts',
+            'src/core/config/sensitiveKeys.ts',
+            'src/core/personal-corrections/public.ts',
+        ],
+    }),
+];
+
+const SHARED_CORE_CHUNK_MODULE_PATHS: readonly string[] = [
+    ...(SHARED_CONTENT_BRIDGE_TARGETS.find((target) => target.entryName === 'shared-core')?.localFiles ?? []),
+    'src/core/config/sensitiveKeys.ts',
+    'src/core/config/sectionTranslationRules.ts',
+    'src/platform/dom/fullscreen.ts',
+    'src/core/site-adaptation/officialRelease.ts',
+    'src/features/selection-translation/core.ts',
+    'src/features/information-highlight/domain/frequencyData.ts',
+    'src/core/config/harness.ts',
+    'src/core/config/inputTranslation.ts',
+    'src/core/config/writingReadiness.ts',
+    'src/core/config/nativeBatch.ts',
+    'src/core/config/mangaNormalization.ts',
+    'src/core/config/model/normalizeProvidersAndLimits.ts',
+    'src/core/config/model/normalizeInputAndShortcuts.ts',
+    'src/core/translation/slotProtocol.ts',
+    'src/core/translation/documentMathProtection.ts',
+    'src/core/translation/current.ts',
+];
+
+const SHARED_CORE_CHUNK_PATTERN = new RegExp(
+    `(?:[\\\\/]node_modules[\\\\/](?:@ctrl[\\\\/]tinycolor|dequal|async-mutex|franc-min)[\\\\/]|[\\\\/]src[\\\\/]shared[\\\\/](?!text[\\\\/]htmlEntities(?:\\.[jt]s)?$)|[\\\\/]src[\\\\/]core[\\\\/](?:language|config|glossary|privacy|site-adaptation|download|context-menu|messaging|personal-corrections|translation)[\\\\/]|[\\\\/](?:${SHARED_CORE_CHUNK_MODULE_PATHS
+        .map((file) => file.replace(/\.ts$/u, '').replace(/[.*+?^${}()|[\]\\]/gu, '\\$&').replaceAll('/', '[\\\\/]'))
+        .join('|')})(?:\\.[jt]s)?$)`,
+    'u',
+);
+
+const SHARED_CONTENT_BRIDGE_BY_VIRTUAL_ID = new Map(
+    SHARED_CONTENT_BRIDGE_TARGETS.map((target) => [target.virtualId, target]),
+);
+
+/**
+ * 在扩展 UI 页面、模块 Worker 与 MV3 ESM background 构建组中，将已随内容脚本产出的纯共享 ESM 模块改为同源外部引用，
+ * 复用 content-scripts/chunks/shared-*.esm.js 单一副本，不扩大 web_accessible_resources 暴露面。
+ */
+const CONFIG_STORE_MODULE_PATTERN = /[\\/]src[\\/]services[\\/]config[\\/]store\.ts$/u;
+const CORE_I18N_INDEX_PATTERN = /[\\/]src[\\/]core[\\/]i18n[\\/]index\.ts$/u;
+const CONFIG_STORE_APP_LINE = 'const application = createConfigApplication({storage: configStorage, trustedContext: isTrustedCredentialStorageContext()});';
+const CONFIG_STORE_START_LINE = 'void application.start();';
+const CORE_I18N_STAR_REEXPORT = "export * from './language';";
+const CORE_I18N_NAMED_REEXPORT = "export {DEFAULT_UI_LANGUAGE, UI_LANGUAGE_BUNDLE_DIRECTORY, getUiLanguageBundlePath, UI_LANGUAGE_OPTIONS, normalizeUiLanguage, resolveUiLanguageFromLocale, getUiLanguageDisplayLabel} from './language';";
+
+function transformSharedRealmConfigStore(code: string, id: string): {code: string; map: null} | null {
+    const cleanId = id.split('?', 1)[0] ?? id;
+    if (!CONFIG_STORE_MODULE_PATTERN.test(cleanId)) return null;
+    if (!code.includes(CONFIG_STORE_APP_LINE) || !code.includes(CONFIG_STORE_START_LINE)) return null;
+    const transformed = code
+        .replace(
+            CONFIG_STORE_APP_LINE,
+            'const __frStoreHolder = globalThis as {__FLUENTREAD_CONFIG_APP__?: ReturnType<typeof createConfigApplication>};\n'
+            + 'const __frExistingApp = __frStoreHolder.__FLUENTREAD_CONFIG_APP__;\n'
+            + 'const application = __frExistingApp ?? (__frStoreHolder.__FLUENTREAD_CONFIG_APP__ = createConfigApplication({storage: configStorage, trustedContext: isTrustedCredentialStorageContext()}));',
+        )
+        .replace(CONFIG_STORE_START_LINE, 'if (!__frExistingApp) void application.start();');
+    return {code: transformed, map: null};
+}
+
+export function extensionSharedContentBridgePlugin(projectRoot = PROJECT_ROOT) {
+    const exactSourceMap = new Map<string, string>();
+    const localPathMap = new Map<string, string>();
+    for (const target of SHARED_CONTENT_BRIDGE_TARGETS) {
+        for (const bareSpecifier of target.bareSpecifiers ?? []) {
+            exactSourceMap.set(bareSpecifier, target.runtimeUrl);
+        }
+        for (const localFile of [...(target.localFiles ?? []), ...(target.aliasLocalFiles ?? [])]) {
+            const fullPath = normalizeModulePath(resolve(projectRoot, localFile));
+            localPathMap.set(fullPath, target.runtimeUrl);
+            if (fullPath.endsWith('.ts')) {
+                localPathMap.set(fullPath.slice(0, -3), target.runtimeUrl);
+            }
+        }
+    }
+    const matchLocalPath = (candidate: string): string | null => {
+        const base = normalizeModulePath(candidate.split('?', 1)[0] ?? candidate);
+        return localPathMap.get(base) ?? null;
+    };
+    const resolveLocalTarget = (source: string, importer?: string): string | null => {
+        if (source.startsWith('@/')) {
+            return matchLocalPath(resolve(projectRoot, source.slice(2)));
+        }
+        if (source.startsWith('.') && importer && !importer.startsWith('\0')) {
+            const importerPath = importer.split('?', 1)[0] ?? importer;
+            return matchLocalPath(resolve(importerPath, '..', source));
+        }
+        if (source.startsWith('/') || /^[A-Za-z]:[\\/]/u.test(source)) {
+            return matchLocalPath(source);
+        }
+        return null;
+    };
+    return {
+        name: 'fluentread-extension-shared-content-bridge',
+        enforce: 'pre' as const,
+        resolveId(source: string, importer?: string) {
+            const direct = exactSourceMap.get(source);
+            if (direct) return {id: direct, external: 'absolute' as const};
+            const local = resolveLocalTarget(source, importer);
+            if (local) return {id: local, external: 'absolute' as const};
+            return null;
+        },
+        transform: {
+            filter: {id: /(?:[\\/]src[\\/]services[\\/]config[\\/]store\.ts|[\\/]src[\\/]core[\\/]i18n[\\/]index\.ts)$/u},
+            handler(code: string, id: string) {
+                const cleanId = id.split('?', 1)[0] ?? id;
+                if (CORE_I18N_INDEX_PATTERN.test(cleanId) && code.includes(CORE_I18N_STAR_REEXPORT)) {
+                    return {code: code.replace(CORE_I18N_STAR_REEXPORT, CORE_I18N_NAMED_REEXPORT), map: null};
+                }
+                return transformSharedRealmConfigStore(code, id);
+            },
+        },
+    };
+}
+
+export function extendExtensionSharedContentBridgeConfig(
+    entrypoints: readonly {type: string; name?: string}[],
+    viteConfig: {plugins?: unknown[]},
+): void {
+    if (!hasExtensionUiPages(entrypoints)) return;
+    viteConfig.plugins = [extensionSharedContentBridgePlugin(), ...(viteConfig.plugins ?? [])];
+}
+
+/**
+ * 将四个重型内容脚本（顶层网页、受限子 frame、网易邮箱、视频字幕子 frame）合并为单次 ESM 构建，
+ * 共享 Vue / 翻译核心 / i18n / 配置等 chunk，并各自生成轻量 classic 加载器保持原有清单与隔离世界入口。
+ */
+export function groupContentScriptRuntimes(groups: EntrypointGroup[]): void {
+    const runtimes = groups.filter((group): group is Entrypoint =>
+        !Array.isArray(group) && group.type === 'content-script' && SHARED_CONTENT_SCRIPT_NAMES.has(group.name));
+    if (runtimes.length < 2) return;
+    const index = groups.indexOf(runtimes[0]);
+    for (const runtime of runtimes) groups.splice(groups.indexOf(runtime), 1);
+    groups.splice(index, 0, runtimes);
+}
+
+export interface SharedContentScriptEntry {
+    readonly type: string;
+    readonly name: string;
+    readonly inputPath?: string;
+    readonly options?: object;
+}
+
+interface SharedContentBundleChunk {
+    readonly type: 'chunk';
+    readonly fileName: string;
+    code?: string;
+    readonly imports?: readonly string[];
+    readonly dynamicImports?: readonly string[];
+    readonly viteMetadata?: {readonly importedCss?: ReadonlySet<string>};
+}
+
+interface SharedContentBundleAsset {
+    readonly type: 'asset';
+    readonly fileName: string;
+    readonly source: string | Uint8Array;
+}
+
+type SharedContentBundleItem = SharedContentBundleChunk | SharedContentBundleAsset;
+
+function normalizeModulePath(value: string): string {
+    return value.replaceAll('\\', '/');
+}
+
+function buildClassicContentScriptLoader(name: string, esmEntryPath: string, isProduction: boolean): string {
+    const esmLiteral = JSON.stringify(esmEntryPath);
+    const guardRuntime = 'let r,id;try{r=(typeof browser!=="undefined"?browser:chrome)?.runtime;id=r?.id;}catch{}if(!id)return;';
+    const mailProtocolGuard = '/^(?:imap|mailbox|imap-message|mailbox-message|news|snews|nntp):$/i';
+    const loadEsm = `let u;try{u=r.getURL(${esmLiteral});}catch{return;}void import(u).then(m=>{if(typeof m?.__fluentReadBoot!=="function")throw new Error("Missing __fluentReadBoot");return m.__fluentReadBoot();}).catch(e=>{try{if(!r?.id||(globalThis.location?.origin==="null"&&!${mailProtocolGuard}.test(globalThis.location?.protocol||"")))return;}catch{return;}throw e;});`;
+    if (SHADOW_UI_CONTENT_SCRIPT_NAMES.has(name)) {
+        const cssLiteral = JSON.stringify(`/content-scripts/${name}.css`);
+        const warnFn = isProduction ? '()=>{}' : 'console.warn.bind(console)';
+        const loadCssFn = `(()=>{let p,c;return()=>{try{if(!r?.id)return Promise.resolve("");}catch{return Promise.resolve("");}return c?Promise.resolve(c):p||(p=(async()=>{let u="";try{if(!r?.id)return"";u=r.getURL(${cssLiteral});const res=await fetch(u);if(!res.ok)throw new Error(\`HTTP \${res.status}\`);const t=await res.text();if(t)c=t;return t;}catch(e){let a=false;try{a=Boolean(r?.id);}catch{}if(a&&typeof r?.sendMessage==="function"){try{const bg=await r.sendMessage({type:"loadContentUiCss",path:${cssLiteral}});if(bg?.success&&typeof bg.css==="string"&&bg.css){c=bg.css;return bg.css;}}catch{}}if(a)w(\`Failed to load styles @ \${u}\`,e);return"";}})().finally(()=>{p=undefined;}));};})()`;
+        return `(()=>{${guardRuntime}const w=${warnFn};(globalThis.__FLUENTREAD_CONTENT_UI_CSS__??={})[${JSON.stringify(name)}]={reset:"/* WXT Shadow Root Reset */ :host{all:initial !important;}",loadCss:${loadCssFn}};${loadEsm}})();\n`;
+    }
+    return `(()=>{${guardRuntime}${loadEsm}})();\n`;
+}
+
+function collectReachableChunkCss(
+    entryFileName: string,
+    chunks: ReadonlyMap<string, SharedContentBundleChunk>,
+): string[] {
+    const visited = new Set<string>();
+    const collected: string[] = [];
+    const seenCss = new Set<string>();
+    const visit = (fileName: string): void => {
+        if (visited.has(fileName)) return;
+        visited.add(fileName);
+        const chunk = chunks.get(fileName);
+        if (!chunk) return;
+        for (const imported of chunk.imports ?? []) visit(imported);
+        for (const dynamicImport of chunk.dynamicImports ?? []) visit(dynamicImport);
+        for (const cssFile of chunk.viteMetadata?.importedCss ?? []) {
+            if (!seenCss.has(cssFile)) {
+                seenCss.add(cssFile);
+                collected.push(cssFile);
+            }
+        }
+    };
+    visit(entryFileName);
+    return collected;
+}
+
+const WXT_SHADOW_ROOT_ENTRY_CSS_BLOCK = [
+    '\tif (ctx.options?.cssInjectionMode === "ui") {',
+    '\t\tconst entryCss = await loadCss();',
+    '\t\tcss.push(entryCss.replaceAll(":root", ":host"));',
+    '\t}',
+    '\tconst { shadowCss, documentCss } = splitShadowRootCss(css.join("\\n").trim());',
+    '\tconst { isolatedElement: uiContainer, parentElement: shadowHost, shadow } = await createIsolatedElement({',
+    '\t\tname: options.name,',
+    '\t\tcss: { textContent: shadowCss },',
+    '\t\tmode: options.mode ?? "open",',
+    '\t\tisolateEvents: options.isolateEvents',
+    '\t});',
+].join('\n');
+
+const WXT_SHADOW_ROOT_POOLED_ENTRY_CSS_BLOCK = [
+    '\tlet __frPooledSheet = null;',
+    '\tlet __frPooledShadowCss = "";',
+    '\tlet __frEntryDocumentCss = "";',
+    '\tif (ctx.options?.cssInjectionMode === "ui") {',
+    '\t\tconst entryCss = await (__frEntryUi ? __frEntryUi.loadCss() : loadCss(ctx?.contentScriptName));',
+    '\t\tif (entryCss) {',
+    '\t\t\tconst __frCanAdopt = typeof CSSStyleSheet === "function" && "replaceSync" in CSSStyleSheet.prototype;',
+    '\t\t\tif (__frCanAdopt) {',
+    '\t\t\t\tconst __frCache = globalThis.__FLUENTREAD_SHARED_ENTRY_CSS__ ??= new Map();',
+    '\t\t\t\tconst __frKey = ctx?.contentScriptName ?? "";',
+    '\t\t\t\tlet __frParsed = __frCache.get(__frKey);',
+    '\t\t\t\tif (!__frParsed || __frParsed.raw !== entryCss || __frParsed.ctor !== CSSStyleSheet) {',
+    '\t\t\t\t\tconst __frSplit = splitShadowRootCss(entryCss.replaceAll(":root", ":host"));',
+    '\t\t\t\t\tlet __frSheet = null;',
+    '\t\t\t\t\ttry {',
+    '\t\t\t\t\t\t__frSheet = new CSSStyleSheet();',
+    '\t\t\t\t\t\t__frSheet.replaceSync(__frSplit.shadowCss);',
+    '\t\t\t\t\t} catch { __frSheet = null; }',
+    '\t\t\t\t\t__frParsed = { raw: entryCss, ctor: CSSStyleSheet, sheet: __frSheet, shadowCss: __frSplit.shadowCss, documentCss: __frSplit.documentCss };',
+    '\t\t\t\t\t__frCache.set(__frKey, __frParsed);',
+    '\t\t\t\t}',
+    '\t\t\t\tif (__frParsed.sheet) {',
+    '\t\t\t\t\t__frPooledSheet = __frParsed.sheet;',
+    '\t\t\t\t\t__frPooledShadowCss = __frParsed.shadowCss;',
+    '\t\t\t\t\t__frEntryDocumentCss = __frParsed.documentCss;',
+    '\t\t\t\t} else { css.push(__frParsed.shadowCss); __frEntryDocumentCss = __frParsed.documentCss; }',
+    '\t\t\t} else { css.push(entryCss.replaceAll(":root", ":host")); }',
+    '\t\t}',
+    '\t}',
+    '\tconst { shadowCss, documentCss: __frLocalDocCss } = splitShadowRootCss(css.join("\\n").trim());',
+    '\tconst documentCss = [__frLocalDocCss, __frEntryDocumentCss].filter(Boolean).join("\\n");',
+    '\tconst { isolatedElement: uiContainer, parentElement: shadowHost, shadow } = await createIsolatedElement({',
+    '\t\tname: options.name,',
+    '\t\tcss: { textContent: shadowCss },',
+    '\t\tmode: options.mode ?? "open",',
+    '\t\tisolateEvents: options.isolateEvents',
+    '\t});',
+    '\tif (__frPooledSheet) {',
+    '\t\ttry { shadow.adoptedStyleSheets = [...shadow.adoptedStyleSheets, __frPooledSheet]; }',
+    '\t\tcatch { if (__frPooledShadowCss) { const __frFallback = document.createElement("style"); __frFallback.textContent = __frPooledShadowCss; shadow.append(__frFallback); } }',
+    '\t}',
+].join('\n');
+
+function transformWxtShadowRootEntryCss(
+    code: string,
+    resetLine: string,
+    loadCallLine: string,
+    loadDeclPattern: RegExp,
+): string {
+    let transformed = code.replace(
+        resetLine,
+        'const __frEntryUi = globalThis.__FLUENTREAD_CONTENT_UI_CSS__?.[ctx?.contentScriptName];\n\t'
+        + 'if (!options.inheritStyles) css.push(__frEntryUi?.reset ?? `/* WXT Shadow Root Reset */ :host{all:initial !important;}`);',
+    );
+    if (transformed.includes(WXT_SHADOW_ROOT_ENTRY_CSS_BLOCK)) {
+        transformed = transformed.replace(WXT_SHADOW_ROOT_ENTRY_CSS_BLOCK, WXT_SHADOW_ROOT_POOLED_ENTRY_CSS_BLOCK);
+    } else {
+        transformed = transformed.replace(
+            loadCallLine,
+            'const entryCss = await (__frEntryUi ? __frEntryUi.loadCss() : loadCss(ctx?.contentScriptName));',
+        );
+    }
+    return transformed.replace(
+        loadDeclPattern,
+        'async function loadCss(entryName = import.meta.env.ENTRYPOINT) {\n\tconst url = browser.runtime.getURL(`/content-scripts/${entryName}.css`);',
+    );
+}
+
+/**
+ * 为共享 ESM 内容脚本构建组修复多入口 ENTRYPOINT 标识、Shadow UI 样式路由，
+ * 并在 generateBundle 后置阶段按各入口依赖图重建原始 `content-scripts/<name>.css` 与轻量 classic 加载器。
+ */
+export function sharedContentScriptBuildPlugin(
+    entrypoints: readonly SharedContentScriptEntry[],
+    isProduction = true,
+) {
+    const inputPathToName = new Map<string, string>();
+    for (const entrypoint of entrypoints) {
+        if (typeof entrypoint.inputPath === 'string') {
+            inputPathToName.set(normalizeModulePath(entrypoint.inputPath), entrypoint.name);
+        }
+    }
+    const resetLine = 'if (!options.inheritStyles) css.push(`/* WXT Shadow Root Reset */ :host{all:initial !important;}`);';
+    const loadCallLine = 'const entryCss = await loadCss();';
+    const loadDeclPattern = /async function loadCss\(\)\s*\{\s*const url = browser\.runtime\.getURL\(`\/content-scripts\/\$\{import\.meta\.env\.ENTRYPOINT\}\.css`\);/u;
+    const virtualIifeStart = 'const result = (async () => {';
+    const virtualInitPlugins = 'initPlugins();';
+    const virtualIifeEnd = '})();';
+    const virtualDefaultExport = 'export { result as default };';
+    const customEventSuper = 'super(WxtLocationChangeEvent.EVENT_NAME, {});';
+    const customEventCtor = 'constructor(newUrl, oldUrl) {';
+    const uniqueEventDeclPattern = /function getUniqueEventName\(eventName\)\s*\{\s*return `\$\{browser\?\.runtime\?\.id\}:\$\{import\.meta\.env\.ENTRYPOINT\}:\$\{eventName\}`;\s*\}/u;
+    const ctxAddListenerCall = 'type.startsWith("wxt:") ? getUniqueEventName(type) : type';
+    const ctxStopOldPattern = /stopOldScripts\(\)\s*\{\s*document\.dispatchEvent\(new CustomEvent\(ContentScriptContext\.SCRIPT_STARTED_MESSAGE_TYPE,([\s\S]*?)type:\s*ContentScriptContext\.SCRIPT_STARTED_MESSAGE_TYPE,/u;
+    const ctxListenNewerPattern = /listenForNewerScripts\(\)\s*\{\s*const cb = \(event\) => \{([\s\S]*?)document\.addEventListener\(ContentScriptContext\.SCRIPT_STARTED_MESSAGE_TYPE, cb\);\s*this\.onInvalidated\(\(\) => document\.removeEventListener\(ContentScriptContext\.SCRIPT_STARTED_MESSAGE_TYPE, cb\)\);\s*\}/u;
+    const locationWatcherEvent = 'new WxtLocationChangeEvent(newUrl, lastUrl)';
+
+    return {
+        name: 'fluentread-shared-content-scripts',
+        resolveId: {
+            order: 'pre' as const,
+            handler(source: string) {
+                if (source === CONTENT_PRELOAD_HELPER_ID || source === UNPREFIXED_CONTENT_PRELOAD_HELPER_ID) {
+                    return CONTENT_PRELOAD_HELPER_ID;
+                }
+                if (SHARED_CONTENT_BRIDGE_BY_VIRTUAL_ID.has(source)) {
+                    return source;
+                }
+                return null;
+            },
+        },
+        load: {
+            order: 'pre' as const,
+            handler(id: string) {
+                if (id === CONTENT_PRELOAD_HELPER_ID || id === UNPREFIXED_CONTENT_PRELOAD_HELPER_ID) {
+                    return CONTENT_SAFE_PRELOAD_HELPER_CODE;
+                }
+                const sharedTarget = SHARED_CONTENT_BRIDGE_BY_VIRTUAL_ID.get(id);
+                if (sharedTarget) {
+                    return sharedTarget.exportCode;
+                }
+                return null;
+            },
+        },
+        transform: {
+            order: 'pre' as const,
+            handler(code: string, id: string) {
+                if (id.startsWith(VIRTUAL_ISOLATED_CS_PREFIX)) {
+                    const inputPath = normalizeModulePath(id.slice(VIRTUAL_ISOLATED_CS_PREFIX.length));
+                    const entryName = inputPathToName.get(inputPath);
+                    if (!entryName) return null;
+                    if (!code.includes('import.meta.env.ENTRYPOINT')
+                        || !code.includes(virtualIifeStart)
+                        || !code.includes(virtualInitPlugins)
+                        || !code.includes(virtualIifeEnd)
+                        || !code.includes(virtualDefaultExport)) {
+                        throw new Error('WXT content-script-isolated-world-entrypoint.mjs 结构已变化，无法安全生成可重入启动入口');
+                    }
+                    const transformed = code
+                        .replaceAll('import.meta.env.ENTRYPOINT', JSON.stringify(entryName))
+                        .replace(virtualIifeStart, 'let __frPluginsInitialized = false;\nexport async function __fluentReadBoot() {')
+                        .replace(virtualInitPlugins, 'if (!__frPluginsInitialized) { __frPluginsInitialized = true; initPlugins(); }')
+                        .replace(virtualIifeEnd, '}')
+                        .replace(virtualDefaultExport, 'export default __fluentReadBoot;');
+                    return {code: transformed, map: null};
+                }
+                const cleanId = id.split('?', 1)[0] ?? id;
+                const sharedStore = transformSharedRealmConfigStore(code, cleanId);
+                if (sharedStore) return sharedStore;
+                if (WXT_CUSTOM_EVENTS_MODULE.test(cleanId)) {
+                    if (!code.includes(customEventCtor) || !code.includes(customEventSuper) || !uniqueEventDeclPattern.test(code)) {
+                        throw new Error('WXT custom-events.mjs 结构已变化，无法安全修复共享内容脚本事件命名空间');
+                    }
+                    const transformed = code
+                        .replace(customEventCtor, 'constructor(newUrl, oldUrl, contentScriptName) {')
+                        .replace(
+                            customEventSuper,
+                            'super(contentScriptName ? getUniqueEventName("wxt:locationchange", contentScriptName) : WxtLocationChangeEvent.EVENT_NAME, {});',
+                        )
+                        .replace(
+                            uniqueEventDeclPattern,
+                            'function getUniqueEventName(eventName, contentScriptName = "content") {\n\treturn `${browser?.runtime?.id}:${contentScriptName}:${eventName}`;\n}',
+                        );
+                    return {code: transformed, map: null};
+                }
+                if (WXT_CONTENT_SCRIPT_CONTEXT_MODULE.test(cleanId)) {
+                    if (!code.includes(ctxAddListenerCall) || !ctxStopOldPattern.test(code) || !ctxListenNewerPattern.test(code)) {
+                        throw new Error('WXT content-script-context.mjs 结构已变化，无法安全修复共享内容脚本上下文事件命名空间');
+                    }
+                    const transformed = code
+                        .replace(ctxAddListenerCall, 'type.startsWith("wxt:") ? getUniqueEventName(type, this.contentScriptName) : type')
+                        .replace(
+                            ctxStopOldPattern,
+                            'stopOldScripts() {\n\t\tconst __frStartedType = getUniqueEventName("wxt:content-script-started", this.contentScriptName);\n\t\tdocument.dispatchEvent(new CustomEvent(__frStartedType,$1type: __frStartedType,',
+                        )
+                        .replace(
+                            ctxListenNewerPattern,
+                            'listenForNewerScripts() {\n\t\tconst __frStartedType = getUniqueEventName("wxt:content-script-started", this.contentScriptName);\n\t\tconst cb = (event) => {$1document.addEventListener(__frStartedType, cb);\n\t\tthis.onInvalidated(() => document.removeEventListener(__frStartedType, cb));\n\t}',
+                        );
+                    return {code: transformed, map: null};
+                }
+                if (WXT_LOCATION_WATCHER_MODULE.test(cleanId)) {
+                    if (!code.includes(locationWatcherEvent)) {
+                        throw new Error('WXT location-watcher.mjs 结构已变化，无法安全透传共享内容脚本名称');
+                    }
+                    return {
+                        code: code.replaceAll(locationWatcherEvent, 'new WxtLocationChangeEvent(newUrl, lastUrl, ctx.contentScriptName)'),
+                        map: null,
+                    };
+                }
+                if (!WXT_SHADOW_ROOT_MODULE.test(cleanId)) return null;
+                if (!code.includes(resetLine) || !code.includes(loadCallLine) || !loadDeclPattern.test(code)) {
+                    throw new Error('WXT shadow-root.mjs 结构已变化，无法安全适配共享内容脚本样式加载器');
+                }
+                return {
+                    code: transformWxtShadowRootEntryCss(code, resetLine, loadCallLine, loadDeclPattern),
+                    map: null,
+                };
+            },
+        },
+        generateBundle: {
+            order: 'post' as const,
+            handler(
+                this: {emitFile: (file: {type: 'asset'; fileName: string; source: string}) => void},
+                _options: unknown,
+                bundle: Record<string, SharedContentBundleItem>,
+            ) {
+                const chunks = new Map<string, SharedContentBundleChunk>();
+                const intermediateCss = new Map<string, string>();
+                for (const [fileName, item] of Object.entries(bundle)) {
+                    if (item.type === 'chunk') {
+                        chunks.set(fileName, item);
+                    } else if (item.type === 'asset' && fileName.endsWith('.css')) {
+                        const text = typeof item.source === 'string'
+                            ? item.source
+                            : Buffer.from(item.source).toString('utf8');
+                        intermediateCss.set(fileName, text);
+                    }
+                }
+                for (const entrypoint of entrypoints) {
+                    const esmFileName = `content-scripts/chunks/${entrypoint.name}.esm.js`;
+                    if (!chunks.has(esmFileName)) {
+                        throw new Error(`共享内容脚本 ESM 入口缺失：${esmFileName}`);
+                    }
+                    const cssInjectionMode = (entrypoint.options as {cssInjectionMode?: unknown} | undefined)?.cssInjectionMode;
+                    if (cssInjectionMode === 'ui') {
+                        const cssFiles = collectReachableChunkCss(esmFileName, chunks);
+                        const combinedCss = cssFiles
+                            .map((cssFile) => intermediateCss.get(cssFile) ?? '')
+                            .filter((part) => part.length > 0)
+                            .join('\n');
+                        if (combinedCss.length > 0) {
+                            this.emitFile({
+                                type: 'asset',
+                                fileName: `content-scripts/${entrypoint.name}.css`,
+                                source: combinedCss,
+                            });
+                        }
+                    }
+                    this.emitFile({
+                        type: 'asset',
+                        fileName: `content-scripts/${entrypoint.name}.js`,
+                        source: buildClassicContentScriptLoader(entrypoint.name, esmFileName, isProduction),
+                    });
+                }
+                for (const cssFile of intermediateCss.keys()) {
+                    delete bundle[cssFile];
+                }
+                // 动态导入的 SFC CSS 已合并进 content-scripts/<name>.css，清除残留的 __vite__mapDeps CSS 路径引用。
+                if (intermediateCss.size > 0) {
+                    for (const chunk of chunks.values()) {
+                        if (typeof chunk.code !== 'string' || !chunk.code.includes('assets/cs-')) continue;
+                        let nextCode = chunk.code;
+                        for (const cssFile of intermediateCss.keys()) {
+                            nextCode = nextCode
+                                .replaceAll(`"${cssFile}"`, '""')
+                                .replaceAll(`'${cssFile}'`, "''")
+                                .replaceAll(`\`${cssFile}\``, '``');
+                        }
+                        chunk.code = nextCode;
+                    }
+                }
+            },
+        },
+    };
+}
+
+/** 配置共享内容脚本 ESM 组的独立 chunk 目录、禁用宿主文档 modulePreload 并挂载加载器生成插件。 */
+export function configureSharedContentScriptBuild(
+    entrypoints: readonly SharedContentScriptEntry[],
+    config: InlineConfig,
+    isProduction = config.mode === 'production',
+): void {
+    if (!isSharedContentScriptGroup(entrypoints)) return;
+    const build = config.build ??= {};
+    build.modulePreload = false;
+    const applyOutput = (container: {output?: unknown; preserveEntrySignatures?: unknown; input?: unknown}): void => {
+        container.preserveEntrySignatures = 'exports-only';
+        if (container.input && typeof container.input === 'object' && !Array.isArray(container.input)) {
+            const inputRecord = container.input as Record<string, string>;
+            for (const target of SHARED_CONTENT_BRIDGE_TARGETS) {
+                if (!(target.entryName in inputRecord)) {
+                    inputRecord[target.entryName] = target.virtualId;
+                }
+            }
+        }
+        const output = container.output ??= {};
+        for (const target of (Array.isArray(output) ? output : [output]) as Record<string, unknown>[]) {
+            target.entryFileNames = 'content-scripts/chunks/[name].esm.js';
+            target.chunkFileNames = 'content-scripts/chunks/[name]-[hash].js';
+            target.assetFileNames = 'assets/cs-[name]-[hash].[ext]';
+            if (target.codeSplitting === undefined && target.manualChunks === undefined) {
+                target.codeSplitting = {
+                    groups: [
+                        {name: 'cs-shared-core', priority: 35, test: SHARED_CORE_CHUNK_PATTERN},
+                        {name: 'vue-runtime', priority: 30, test: /(?:[\\/]node_modules[\\/](?:@vue[\\/](?:reactivity|runtime-core|runtime-dom|shared)|vue)[\\/]|[\\/]src[\\/]ui[\\/]i18n[\\/]legacyDom(?:\.[jt]s)?$)/u},
+                        {name: 'cs-extractor', priority: 28, test: /(?:[\\/]node_modules[\\/](?:defuddle|turndown|mathml-to-latex|entities)[\\/]|fluentread-entities-slim|[\\/]src[\\/](?:services[\\/]translation[\\/]context[\\/]markdown|shared[\\/]text[\\/]htmlEntities)(?:\.[jt]s)?$)/u},
+                    ],
+                };
+            }
+        }
+    };
+    const buildRecord = build as Record<string, {output?: unknown; input?: unknown} | undefined>;
+    if (buildRecord.rollupOptions) applyOutput(buildRecord.rollupOptions);
+    applyOutput(build.rolldownOptions ??= {});
+    config.plugins = [...(config.plugins ?? []), sharedContentScriptBuildPlugin(entrypoints, isProduction)];
+}
+
+/** 页面与合并后的模块 Worker 共用的框架、域名数据、简体中文目录与按域合并块，大幅减少碎片 chunk 与 ZIP 目录开销。 */
+export function configureExtensionUiChunks(entrypoints: readonly {type: string; name?: string}[], config: InlineConfig): void {
+    if (!hasExtensionUiPages(entrypoints) || config.build?.lib) return;
+    const build = config.build ??= {};
+    const rolldown = build.rolldownOptions ??= {};
+    const output = rolldown.output ??= {};
+    for (const target of Array.isArray(output) ? output : [output]) {
+        if (target.codeSplitting !== undefined || target.manualChunks !== undefined) continue;
+        target.codeSplitting = {
+            groups: [
+                // 将极小的 Vite 异步预加载辅助函数独立成块，防止 Rolldown 将其塞进重型功能块导致 popup/options 冷启动连带拉入 AI/OCR/PDF 运行时。
+                {name: 'vite-preload', priority: 50, test: /vite[\\/]preload-helper\.js$/u},
+                {name: 'vendor-storage', priority: 35, test: /[\\/]node_modules[\\/](?:dexie|jszip|pako|@noble[\\/])[\\/]/u},
+                {name: 'vue-runtime', priority: 30, test: /[\\/]node_modules[\\/](?:@vue[\\/](?:reactivity|runtime-core|runtime-dom|shared)|vue)[\\/]/u},
+                {name: 'domain-parser', priority: 30, test: /[\\/]node_modules[\\/](?:tldts|tldts-core)[\\/]/u},
+                {name: 'zh-cn-catalog', priority: 30, test: /(?:[\\/]src[\\/]core[\\/]i18n[\\/]messages[\\/](?!pdfWorkspace(?:\.[jt]s)?$)|fluentread-compact-zh-cn)/u},
+                {name: 'pdf-export', priority: 30, test: /[\\/]node_modules[\\/](?:pdf-lib|@pdf-lib[\\/][^\\/]+)[\\/]/u},
+                {name: 'pdf-reader', priority: 30, test: /[\\/]node_modules[\\/]pdfjs-dist[\\/](?!.*\?url$)(?!build[\\/]pdf\.worker\.min\.mjs$)/u},
+                {name: 'vendor-ai', priority: 30, test: /(?:[\\/]node_modules[\\/](?:@huggingface[\\/][^\\/]+|onnxruntime-web|onnxruntime-common)[\\/]|fluentread-(?:shared-onnx|kokoro-|transformers-v3-slim))/u},
+                {name: 'vendor-utils', priority: 30, test: /[\\/]node_modules[\\/](?:@ctrl[\\/]tinycolor|lodash-es)[\\/]/u},
+            ],
+        };
+    }
+}

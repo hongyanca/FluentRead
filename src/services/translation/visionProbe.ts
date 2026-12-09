@@ -2,19 +2,24 @@
  * @file src/services/translation/visionProbe.ts
  * 文件职责：结合手动设置、有效探测缓存与内置规则决定当前模型识图能力，并复用共享翻译链路探测未知模型。
  * 主要内容：冻结配置与严格测试提示词，生成随机 PNG，发送受信图片请求；缓存加载与探测共用调用者预算，取消和超时不写能力结论，只有匹配答案或明确图片输入拒绝落盘，缓存仅保存身份摘要与时间。
- * 模块边界：通过注入的翻译和存储端口执行副作用，不实现厂商协议、不读取页面图片、不改写用户配置或提示词。
+ * 模块边界：通过注入的翻译和存储端口执行副作用；消息名称由同层 types.ts 纯契约提供，本实现不再导出消息名称；不实现厂商协议、不读取页面图片、不改写用户配置或提示词。
  */
 import {resolveAreaRecognitionRoute, resolveModelVisionCapability, supportsVisionTransport, type AreaRecognitionRouteInput} from '@/src/core/config/vision';
 import {createVisionProbeIdentity, matchesVisionProbeAnswer, normalizeVisionProbeRecords, VISION_PROBE_TIMEOUT_MS,
     type VisionProbeRecord, type VisionProbeResult} from '@/src/core/config/visionProbe';
 import {createVisionProbeImage} from '@/src/core/translation/visionProbeImage';
-import {attachTranslationImageInput, attachTranslationProviderConfig, attachTranslationRequestControl,
-    createTranslationProviderConfigSnapshot, markTranslationRemainingBudget} from './requestSnapshot';
+import {normalizePrivacyPolicy} from '@/src/core/privacy/policy';
+import {
+    allowPrivacyImageInput,
+    attachTranslationImageInput,
+    attachTranslationProviderConfig,
+    attachTranslationRequestControl,
+    createTranslationProviderConfigSnapshot,
+    markTranslationRemainingBudget,
+} from './requestSnapshot';
 import type {TranslationConfigSource, TranslationRequestMessage} from './types';
 
 export interface VisionProbeConfig extends TranslationConfigSource {modelVision?: Record<string, Record<string, boolean>>;}
-export const VISION_PROBE_MESSAGE = 'fluentReadModelVisionProbe';
-export const VISION_PROBE_CANCEL_MESSAGE = 'fluentReadModelVisionProbeCancel';
 export interface VisionProbePersistence {load(): Promise<unknown>; save(records: VisionProbeRecord[]): Promise<void>;}
 export interface VisionProbeOptions {force?: boolean; probeUnknown?: boolean; signal?: AbortSignal; timeoutMs?: number;}
 
@@ -26,7 +31,8 @@ export function freezeVisionProbeConfig(source: VisionProbeConfig): VisionProbeC
 export function prepareModelVisionRoute(source: VisionProbeConfig & AreaRecognitionRouteInput,
     resolve: (config: VisionProbeConfig, service: string, model: string, options: VisionProbeOptions) => Promise<VisionProbeResult>) {
     const frozen = {...freezeVisionProbeConfig(source), areaRecognitionMode: source.areaRecognitionMode,
-        areaTranslationService: source.areaTranslationService};
+        areaTranslationService: source.areaTranslationService,
+        featureModels: source.featureModels};
     const route = resolveAreaRecognitionRoute(frozen);
     return async (options: VisionProbeOptions) => {
         if (frozen.areaRecognitionMode !== 'prefer-vision') return route;
@@ -49,15 +55,28 @@ export function createModelVisionProbe(deps: {
     let loaded: Promise<void> | undefined;
     let writes = Promise.resolve();
     const active = new Map<string, ActiveVisionProbe>();
+    const invalidated = new Set<string>();
     const load = () => loaded ??= deps.storage.load().then(value => { records = normalizeVisionProbeRecords(value, now()); })
         .catch(error => { loaded = undefined; throw error; });
-    const save = () => {
-        const snapshot = normalizeVisionProbeRecords(records, now());
-        const write = writes.catch(() => undefined).then(() => deps.storage.save(snapshot));
+    const updateRecords = (update: (current: VisionProbeRecord[]) => VisionProbeRecord[], signal?: AbortSignal, committedIdentity?: string) => {
+        const write = writes.catch(() => undefined).then(async () => {
+            signal?.throwIfAborted();
+            const previous = normalizeVisionProbeRecords(records.filter(item => !invalidated.has(item.identity)), now());
+            const snapshot = normalizeVisionProbeRecords(update(previous), now());
+            await deps.storage.save(snapshot);
+            signal?.throwIfAborted();
+            if (committedIdentity) invalidated.delete(committedIdentity);
+            records = snapshot;
+            for (const identity of invalidated) {
+                if (!records.some(record => record.identity === identity)) invalidated.delete(identity);
+            }
+        });
         writes = write;
         return write;
     };
     const cached = (identity: string): VisionProbeResult | undefined => {
+        // 强制探测启动后，等待清除落盘时也不能继续使用旧结果。
+        if (invalidated.has(identity) || active.has(identity)) return undefined;
         records = normalizeVisionProbeRecords(records, now());
         const record = records.find(item => item.identity === identity);
         return record ? {capability: record.capability, source: 'probe', checkedAt: record.checkedAt} : undefined;
@@ -110,21 +129,23 @@ export function createModelVisionProbe(deps: {
         }
     }
     async function execute(source: TranslationConfigSource, service: string, model: string, identity: string, signal: AbortSignal): Promise<VisionProbeResult> {
-        records = records.filter(item => item.identity !== identity);
-        await save();
+        if (records.some(item => item.identity === identity)) invalidated.add(identity);
+        await updateRecords(current => current.filter(item => item.identity !== identity), signal);
         signal.throwIfAborted();
         const random = deps.random ? deps.random() : crypto.getRandomValues(new Uint8Array(3));
         const challenge = createVisionProbeImage(random);
         const prompt = 'Read the six hexadecimal characters visible in the image, from left to right. Reply with exactly those six characters, with no other text. If you cannot read the image, reply UNKNOWN. Do not guess.';
         const snapshot = createTranslationProviderConfigSnapshot({...source, translationMaxRetries: 0,
+            privacyProtection: normalizePrivacyPolicy({enabled: false}),
+            privacyProtectionSecretTerms: [],
             system_role: {...source.system_role, [service]: 'You are an image transcription engine. Read only the supplied image.'},
             user_role: {...source.user_role, [service]: prompt},
         });
-        const request = attachTranslationImageInput(attachTranslationProviderConfig(attachTranslationRequestControl(markTranslationRemainingBudget({
+        const request = allowPrivacyImageInput(attachTranslationImageInput(attachTranslationProviderConfig(attachTranslationRequestControl(markTranslationRemainingBudget({
             origin: prompt, sourceLanguage: 'en', targetLanguage: 'zh-Hans', serviceOverride: service, modelOverride: model,
             thinkingOverride: false, enableAIContext: false, pageContext: '', context: '', glossaryIds: [], useCache: false,
             requestTimeoutMs: VISION_PROBE_TIMEOUT_MS,
-        }), {signal, ownershipKey: `vision-probe:${identity}`}), snapshot), challenge.image);
+        }), {signal, ownershipKey: `vision-probe:${identity}`}), snapshot), challenge.image));
         let capability: VisionProbeResult['capability'];
         try {
             const text = await deps.translate(request);
@@ -137,8 +158,7 @@ export function createModelVisionProbe(deps: {
         }
         if (capability === 'unknown') return {capability, source: 'unknown'};
         const checkedAt = now();
-        records = [{identity, capability, checkedAt}, ...records];
-        await save();
+        await updateRecords(current => [{identity, capability, checkedAt}, ...current.filter(item => item.identity !== identity)], signal, identity);
         signal.throwIfAborted();
         return {capability, source: 'probe', checkedAt};
     }

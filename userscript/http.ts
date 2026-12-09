@@ -1,4 +1,5 @@
-import type {RuntimeFetch} from '@/src/platform/http/runtime';
+import type {RuntimeFetch, RuntimeFetchPolicy} from '@/src/platform/http/runtime';
+import {readFreeGuestRequest} from '@/src/platform/http/freeGuestHeaders';
 import {getUserscriptFunction} from './api';
 
 export function parseResponseHeaders(rawHeaders = ''): Headers {
@@ -21,7 +22,7 @@ export function parseResponseHeaders(rawHeaders = ''): Headers {
 // Fetch 规范禁止这些状态携带响应体，即使脚本管理器给出空 responseText。
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
-function responseFromUserscript(response: UserscriptXmlHttpResponse): Response {
+function responseFromUserscript(response: UserscriptXmlHttpResponse, policy?: RuntimeFetchPolicy): Response {
     // GM 请求只承接 HTTP(S)。status 0 或缺失表示管理器没有取得有效 HTTP 响应，
     // 不能伪装成 200，否则翻译调度会把网络失败计为成功并吞掉后备/重试。
     const status = response.status;
@@ -30,12 +31,24 @@ function responseFromUserscript(response: UserscriptXmlHttpResponse): Response {
     }
     // Via 只明确支持 responseText，未声明桌面脚本管理器提供的可选
     // responseType/anonymous 扩展，因此以文本作为可移植基线。
-    const body = NULL_BODY_STATUSES.has(status) ? null : response.responseText ?? String(response.response || '');
+    let body = NULL_BODY_STATUSES.has(status) ? null : response.responseText ?? String(response.response || '');
+    const headers = parseResponseHeaders(response.responseHeaders);
+    const limit = policy?.errorBodyLimit;
+    // 管理器已缓冲 responseText；先限制非成功正文，避免 Response 再复制任意长字符串。
+    // UTF-8 字节数不会小于 UTF-16 单元数，故仅对长度不超限的字符串做有界编码。
+    if (body !== null && (status < 200 || status >= 300) && limit
+        && Number.isSafeInteger(limit.maxBytes) && limit.maxBytes >= 0
+        && (body.length > limit.maxBytes || new TextEncoder().encode(body).byteLength > limit.maxBytes)) {
+        body = limit.replacement;
+        headers.delete('content-length');
+        headers.delete('content-encoding');
+        headers.set('content-type', 'application/json');
+    }
     const statusText = /^[\t\x20-\x7e\x80-\xff]*$/u.test(response.statusText || '') ? response.statusText || '' : '';
     return new Response(body as BodyInit | null, {
         status,
         statusText,
-        headers: parseResponseHeaders(response.responseHeaders),
+        headers,
     });
 }
 
@@ -56,8 +69,34 @@ function headersToRecord(headers: Headers): Record<string, string> {
     return result;
 }
 
-/** 合并 Request 与 RequestInit；必要时先克隆并读取一次性请求体，供 GM API 复用。 */
-async function resolveRequest(input: RequestInfo | URL, init?: RequestInit): Promise<{
+/** 只读取自有克隆；取消立即结束准备，不等待 tee 另一分支或底层取消握手。 */
+async function readRequestBody(request: Request, signal: AbortSignal): Promise<ArrayBuffer> {
+    const reader = request.body?.getReader();
+    if (!reader) return new ArrayBuffer(0);
+    const onAbort = () => {void reader.cancel().catch(() => undefined);};
+    signal.addEventListener('abort', onAbort, {once: true});
+    try {
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+        while (true) {
+            const {done, value} = await reader.read();
+            if (signal.aborted) throw abortError();
+            if (done) break;
+            chunks.push(value);
+            length += value.byteLength;
+        }
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) {bytes.set(chunk, offset); offset += chunk.byteLength;}
+        return bytes.buffer;
+    } finally {
+        signal.removeEventListener('abort', onAbort);
+        reader.releaseLock();
+    }
+}
+
+/** 合并 Request 与 RequestInit；仅 GM 传输需要读取克隆正文，原生 fetch 直接接管原请求。 */
+async function resolveRequest(input: RequestInfo | URL, init: RequestInit | undefined, bufferBody: boolean): Promise<{
     url: string;
     method: string;
     headers: Headers;
@@ -66,12 +105,14 @@ async function resolveRequest(input: RequestInfo | URL, init?: RequestInit): Pro
     signal?: AbortSignal | null;
 }> {
     if (input instanceof Request) {
-        const request = input.clone();
+        const request = input;
+        const signal = init?.signal || request.signal;
+        if (bufferBody && signal.aborted) throw abortError();
         const headers = new Headers(request.headers);
         new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
         let body = init?.body;
-        if (body === undefined && request.method !== 'GET' && request.method !== 'HEAD') {
-            body = await request.arrayBuffer();
+        if (bufferBody && body === undefined && request.method !== 'GET' && request.method !== 'HEAD') {
+            body = await readRequestBody(request.clone(), signal);
         }
         return {
             url: request.url,
@@ -79,7 +120,7 @@ async function resolveRequest(input: RequestInfo | URL, init?: RequestInit): Pro
             headers,
             body,
             credentials: init?.credentials || request.credentials,
-            signal: init?.signal || request.signal,
+            signal,
         };
     }
 
@@ -103,13 +144,39 @@ function shouldUseNativeFetch(url: string): boolean {
     }
 }
 
+/** 访客 Cookie 依赖管理器的匿名、特殊头和禁止重定向能力；未知实现不能静默附带账户 Cookie。 */
+function supportsAnonymousFreeGuest(): boolean {
+    const info = typeof GM_info !== 'undefined' ? GM_info : typeof GM !== 'undefined' ? GM?.info : undefined;
+    const version = info?.version?.match(/^(\d+)\.(\d+)(?:[.\-]|$)/u);
+    return info?.scriptHandler === 'Tampermonkey' && Boolean(version)
+        && (Number(version![1]) > 5 || Number(version![1]) === 5 && Number(version![2]) >= 5)
+        && /^(?:chrome|chromium|firefox|edge|msedge|opera|brave)$/iu.test(info?.platform?.browserName || '')
+        && /^(?:mac|macos|win|windows|linux)$/iu.test(info?.platform?.os || '');
+}
+
 /** 以旧式或现代 GM 请求 API 实现兼容 fetch 的传输层。 */
-export const userscriptFetch: RuntimeFetch = async (input, init) => {
-    const request = await resolveRequest(input, init);
+export const userscriptFetch: RuntimeFetch = async (input, init, policy) => {
     const gmRequest = getUserscriptFunction('GM_xmlhttpRequest', 'xmlHttpRequest');
+    const url = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
+    const native = !gmRequest || shouldUseNativeFetch(url);
+    const request = await resolveRequest(input, init, !native);
+    const freeGuest = readFreeGuestRequest(request.url, request.method, request.headers);
     // GM_xmlhttpRequest 只接管 HTTP(S) 跨域请求；blob/data 等协议仍交给网页原生 fetch。
-    if (!gmRequest || shouldUseNativeFetch(request.url)) {
+    if (native) {
+        if (freeGuest) throw Object.assign(new Error(freeGuest.errorMessage), {freeFailure: 'unavailable', freeGuestUnavailable: true});
         return globalThis.fetch(input, init);
+    }
+
+    const anonymousFreeGuest = request.url === 'https://miraitranslate.com/trial/' || Boolean(freeGuest);
+    if (anonymousFreeGuest && !supportsAnonymousFreeGuest()) {
+        throw Object.assign(new Error(freeGuest?.errorMessage || '当前运行环境无法发送匿名访客请求。'), {freeFailure: 'unavailable', freeGuestUnavailable: true});
+    }
+
+    if (freeGuest) {
+        request.headers = freeGuest.headers;
+        request.headers.set('Cookie', freeGuest.cookie);
+        request.headers.set('Origin', freeGuest.origin);
+        request.headers.set('Referer', freeGuest.referer);
     }
 
     if (request.signal?.aborted) throw abortError();
@@ -138,16 +205,18 @@ export const userscriptFetch: RuntimeFetch = async (input, init) => {
 
         request.signal?.addEventListener('abort', onAbort, {once: true});
         try {
-            const result = gmRequest({
+            const result = gmRequest!({
                 method: request.method,
                 url: request.url,
                 headers: headersToRecord(request.headers),
                 data: request.body ?? undefined,
+                ...(anonymousFreeGuest || request.credentials === 'omit' ? {anonymous: true} : {}),
+                ...(freeGuest ? {redirect: 'error' as const} : {}),
                 onload(response: UserscriptXmlHttpResponse) {
                     // 完成门先关闭再构造 Response；构造失败必须 reject，否则调用方与后续 abort 都无法结算。
                     finish(() => {
                         try {
-                            resolve(responseFromUserscript(response));
+                            resolve(responseFromUserscript(response, policy));
                         } catch (error) {
                             reject(error);
                         }
@@ -172,7 +241,7 @@ export const userscriptFetch: RuntimeFetch = async (input, init) => {
                 result.then(
                     (response: UserscriptXmlHttpResponse) => finish(() => {
                         try {
-                            resolve(responseFromUserscript(response));
+                            resolve(responseFromUserscript(response, policy));
                         } catch (error) {
                             reject(error);
                         }

@@ -16,27 +16,17 @@ vi.mock('webextension-polyfill', () => ({
     default: { runtime: { sendMessage: vi.fn() } },
 }));
 import {
-    getVideoSubtitleDownloadErrorMessage,
-    getVideoServiceLabel,
-    getVideoPretranslationWindowMs,
-    getVisibleVideoAiCue,
-    mergeVideoAiSubtitleCues,
-    isYouTubeVideoPage,
-    isXHostPage,
-    isXVideoPage,
-    isSupportedVideoPage,
-    normalizeVideoSubtitleDisplayMode,
-    normalizeVideoCaptionText,
-    readVisibleCaptionText,
-    revealVideoSubtitleTranslation,
-    translateVideoSubtitleCues,
-    VIDEO_CAPTION_SEGMENT_SELECTOR,
-} from '@/src/features/video-subtitle/content/runtime';
-import {applyVideoDisplayState, findVideoPlayer, findCaptionContainer} from '@/src/features/video-subtitle/content/ui';
+    getVideoSubtitleDownloadErrorMessage, isYouTubeVideoPage, isYouTubeEmbedPage, isHtmlMediaPage, isXHostPage, isXVideoPage, isSupportedVideoPage,
+    normalizeVideoSubtitleDisplayMode, readVisibleCaptionText, VIDEO_CAPTION_SEGMENT_SELECTOR,
+} from '@/src/features/video-subtitle/content/ui';
+import {getVideoServiceLabel, getVideoPretranslationWindowMs} from '@/src/features/video-subtitle/content/serviceProfile';
+import {getVisibleVideoAiCue, mergeVideoAiSubtitleCues} from '@/src/features/video-subtitle/content/video-ai/cueTimeline';
+import {normalizeVideoCaptionText, revealVideoSubtitleTranslation, translateVideoSubtitleCues} from '@/src/features/video-subtitle/content/subtitleLogic';
+import {applyVideoDisplayState, findVideoPlayer, findCaptionContainer, getVisibleCaptionSegments, renderVideoReadingAnnotation, clearRenderedVideoTranslation} from '@/src/features/video-subtitle/content/ui';
 import {validateYoutubeTimedTextMessage} from '@/src/features/video-subtitle/content/youtubeTimedTextMessage';
 import {config} from '@/src/services/config/store';
 import { normalizeVideoSubtitleFontSize } from '@/src/core/config/model';
-import {registerAllUiLanguageBundles} from '@/src/core/i18n/bundles';
+import {registerAllUiLanguageBundles} from './helpers/uiLanguageBundles';
 
 // 本文件断言非中文界面文案；扩展运行时按需加载，测试中一次注册全部语言资源包。
 registerAllUiLanguageBundles();
@@ -46,6 +36,30 @@ afterEach(() => {
 });
 
 describe('YouTube 视频字幕识别', () => {
+    it('读音使用独立纯文本节点，不把标注混入原文、译文或原生字幕读取', () => {
+        const {document, window} = parseHTML('<html><body><div id="movie_player"><div id="captions"><span class="ytp-caption-segment">今日はいい天気です。</span></div></div></body></html>');
+        vi.stubGlobal('document', document); vi.stubGlobal('window', window); vi.stubGlobal('HTMLElement', window.HTMLElement);
+        const player = document.getElementById('movie_player')!, native = document.getElementById('captions')!;
+        expect(renderVideoReadingAnnotation(player, '')).toBe(false);
+        expect(document.getElementById('fluent-read-video-subtitle-reading')).toBeNull();
+        // 无布局端口下直接创建已有渲染层，避免把注音文本用 innerHTML 解释。
+        const panel = document.createElement('div'); panel.id = 'fluent-read-video-subtitle-panel';
+        const source = document.createElement('div'); source.id = 'fluent-read-video-subtitle-original'; source.textContent = '今日はいい天気です。';
+        const translation = document.createElement('div'); translation.id = 'fluent-read-video-subtitle'; translation.textContent = '今天天气真好。';
+        const layer = document.createElement('div'); layer.id = 'fluent-read-video-subtitle-layer'; layer.appendChild(panel); panel.append(source, translation); player.appendChild(layer);
+        expect(renderVideoReadingAnnotation(player, '<b>kyō</b> wa ii tenki desu.', 'ja')).toBe(true);
+        const reading = document.getElementById('fluent-read-video-subtitle-reading')!;
+        expect(reading.textContent).toBe('<b>kyō</b> wa ii tenki desu.'); expect(reading.querySelector('b')).toBeNull();
+        expect(reading.getAttribute('lang')).toBe('ja-Latn'); expect(reading.getAttribute('aria-label')).toBe('日语罗马音');
+        expect(source.textContent).toBe('今日はいい天気です。'); expect(translation.textContent).toBe('今天天气真好。');
+        expect(readVisibleCaptionText(native)).toBe('今日はいい天気です。');
+        const setAttrSpy = vi.spyOn(reading, 'setAttribute');
+        expect(renderVideoReadingAnnotation(player, '<b>kyō</b> wa ii tenki desu.', 'ja')).toBe(false);
+        expect(setAttrSpy).not.toHaveBeenCalled();
+        setAttrSpy.mockRestore();
+        clearRenderedVideoTranslation(document); expect(reading.textContent).toBe(''); expect(source.textContent).toBe('今日はいい天気です。');
+    });
+
     it('滚动窗口中只读取未被裁掉的字幕行，隐藏原生字形时仍能读取当前行', () => {
         const {document} = parseHTML('<div id="captions"><div class="ytp-caption-window-rollup"><span class="ytp-caption-segment">Old clipped line.</span><span class="ytp-caption-segment" style="visibility:hidden">Current line.</span><span class="ytp-caption-segment">New words.</span><span class="ytp-caption-segment">Outside below.</span></div></div>');
         const rollup = document.querySelector('.ytp-caption-window-rollup')!;
@@ -65,6 +79,51 @@ describe('YouTube 视频字幕识别', () => {
         expect(readVisibleCaptionText(rollup)).toContain('Outside below.');
     });
 
+    it.each([
+        ['强调', ['Very', 'very'], 'Very very'],
+        ['对话', ['No', 'no'], 'No no'],
+        ['歌词', ['Bye', 'bye'], 'Bye bye'],
+        ['逐词短语', ['Sea', 'otters', 'Sea', 'otters'], 'Sea otters Sea otters'],
+        ['大小写不同的整句', ['Hey! It works.', 'hey!  it WORKS.'], 'Hey! It works. hey! it WORKS.'],
+    ] as const)('合法重复：同一可见行中的%s不因片段边界丢失', (_name, parts, expected) => {
+        const {document} = parseHTML('<div id="captions"><span class="caption-visual-line"></span></div>');
+        const line = document.querySelector('.caption-visual-line')!;
+        for (const text of parts) {
+            const segment = document.createElement('span'); segment.className = 'ytp-caption-segment'; segment.textContent = text;
+            line.appendChild(segment);
+        }
+        expect(readVisibleCaptionText(document.getElementById('captions'))).toBe(expected);
+    });
+
+    it('合法重复：滚动窗口仅排除被裁切的同文旧行，仍保留同时可见的重复行', () => {
+        const {document} = parseHTML('<div id="captions" class="ytp-caption-window-rollup"><span class="caption-visual-line"><span class="ytp-caption-segment">A full sentence.</span></span><span class="caption-visual-line"><span class="ytp-caption-segment">A full sentence.</span></span></div>');
+        const container = document.getElementById('captions')!;
+        const [previous, current] = Array.from(container.querySelectorAll('.ytp-caption-segment'));
+        container.getBoundingClientRect = () => ({top: 100, bottom: 130, height: 30} as DOMRect);
+        previous.getBoundingClientRect = () => ({top: 70, bottom: 100, height: 30} as DOMRect);
+        current.getBoundingClientRect = () => ({top: 100, bottom: 130, height: 30} as DOMRect);
+        expect(readVisibleCaptionText(container)).toBe('A full sentence.');
+        previous.getBoundingClientRect = () => ({top: 90, bottom: 120, height: 30} as DOMRect);
+        expect(readVisibleCaptionText(container)).toBe('A full sentence. A full sentence.');
+    });
+
+    it('合法重复：fallback片段和动态重分段保留同一份完整原文', () => {
+        const {document} = parseHTML('<div id="captions"><span class="captions-text">No</span><span class="captions-text">no</span></div>');
+        const container = document.getElementById('captions')!;
+        expect(readVisibleCaptionText(container)).toBe('No no');
+        container.innerHTML = '<span class="ytp-caption-segment">No no</span>';
+        expect(readVisibleCaptionText(container)).toBe('No no');
+        container.innerHTML = '<span class="ytp-caption-segment">No</span><span class="ytp-caption-segment">no</span>';
+        expect(readVisibleCaptionText(container)).toBe('No no');
+    });
+
+    it('不同句保持拼接且单行内部的合法重复不被折叠', () => {
+        const mixed = parseHTML('<div id="captions"><span class="ytp-caption-segment">They open the shell.</span><span class="ytp-caption-segment">Sea otters have strong teeth.</span></div>');
+        expect(readVisibleCaptionText(mixed.document.getElementById('captions'))).toBe('They open the shell. Sea otters have strong teeth.');
+        const single = parseHTML('<div id="captions"><span class="ytp-caption-segment">Bye bye! Bye bye!</span></div>');
+        expect(readVisibleCaptionText(single.document.getElementById('captions'))).toBe('Bye bye! Bye bye!');
+    });
+
     it('只读取当前播放器内的字幕，忽略页面上残留的其他字幕容器', () => {
         const {document} = parseHTML('<html><body><div class="ytp-caption-window-container"><span class="ytp-caption-segment">Old player</span></div><div id="movie_player"><div id="ytp-caption-window-container"></div></div></body></html>');
         vi.stubGlobal('document', document);
@@ -76,6 +135,18 @@ describe('YouTube 视频字幕识别', () => {
     it('只把 YouTube 视频页识别为视频字幕目标', () => {
         expect(isYouTubeVideoPage({ hostname: 'www.youtube.com', pathname: '/watch' })).toBe(true);
         expect(isYouTubeVideoPage({ hostname: 'youtube-nocookie.com', pathname: '/embed/abc123' })).toBe(false);
+        expect(isYouTubeVideoPage({ hostname: 'www.youtube-nocookie.com', pathname: '/embed/abcdefghijk' })).toBe(true);
+        expect(isYouTubeVideoPage({ hostname: 'youtube-nocookie.com', pathname: '/embed/abcdefghijk/' })).toBe(true);
+        expect(isYouTubeVideoPage({ hostname: 'www.youtube-nocookie.com', pathname: '/watch' })).toBe(false);
+        expect(isYouTubeVideoPage({ hostname: 'www.youtube-nocookie.com', pathname: '/live/abcdefghijk' })).toBe(false);
+        expect(isYouTubeEmbedPage({ hostname: 'www.youtube-nocookie.com', pathname: '/embed/abcdefghijk' })).toBe(true);
+        expect(isYouTubeEmbedPage({ hostname: 'youtube-nocookie.com.evil.test', pathname: '/embed/abcdefghijk' })).toBe(false);
+        expect(isHtmlMediaPage({ hostname: 'www.youtube-nocookie.com', pathname: '/embed/abcdefghijk' })).toBe(false);
+        expect(isYouTubeVideoPage({ hostname: 'www.youtube.com', pathname: '/live/abcdefghijk' })).toBe(true);
+        expect(isYouTubeVideoPage({ hostname: 'www.youtube.com', pathname: '/live/abcdefghijk/' })).toBe(true);
+        expect(isYouTubeVideoPage({ hostname: 'www.youtube.com', pathname: '/live/short' })).toBe(false);
+        expect(isYouTubeVideoPage({ hostname: 'www.youtube.com', pathname: '/live/abcdefghijk/more' })).toBe(false);
+        expect(isHtmlMediaPage({ hostname: 'www.youtube.com', pathname: '/live/abcdefghijk' })).toBe(false);
         expect(isYouTubeVideoPage({ hostname: 'www.youtube.com', pathname: '/shorts/abc123' })).toBe(true);
         expect(isYouTubeVideoPage({ hostname: 'www.youtube.com', pathname: '/shorts' })).toBe(false);
         expect(isYouTubeVideoPage({ hostname: 'www.youtube.com', pathname: '/results' })).toBe(false);
@@ -90,6 +161,21 @@ describe('YouTube 视频字幕识别', () => {
         expect(isXHostPage({ hostname: 'twitter.com' })).toBe(true);
         expect(isXHostPage({ hostname: 'example.com' })).toBe(false);
         expect(isSupportedVideoPage({ hostname: 'x.com', pathname: '/cerebras/status/2089870131291943228' })).toBe(true);
+        expect(isSupportedVideoPage({ hostname: 'www.douyin.com', pathname: '/jingxuan/search/demo' })).toBe(false);
+        expect(isSupportedVideoPage({ hostname: 'www.kuaishou.com', pathname: '/short-video/123' })).toBe(false);
+        expect(isSupportedVideoPage({ hostname: 'www.xiaohongshu.com', pathname: '/explore/123' })).toBe(false);
+        expect(isSupportedVideoPage({ hostname: 'live.bilibili.com', pathname: '/123' })).toBe(false);
+        expect(isSupportedVideoPage({ hostname: 'www.bilibili.com', pathname: '/' })).toBe(false);
+        expect(isSupportedVideoPage({ hostname: 'www.bilibili.com', pathname: '/video/BV1xx411c7mD' })).toBe(true);
+        expect(isSupportedVideoPage({ hostname: 'www.bilibili.com', pathname: '/bangumi/play/ep12345' })).toBe(true);
+        expect(isSupportedVideoPage({ hostname: 'www.bilibili.com', pathname: '/cheese/play/ep456' })).toBe(true);
+        expect(isSupportedVideoPage({ hostname: 'www.netflix.com', pathname: '/watch/12345' })).toBe(true);
+        expect(isSupportedVideoPage({ hostname: 'player.vimeo.com', pathname: '/video/12345' })).toBe(true);
+        expect(isSupportedVideoPage({ hostname: 'www.coursera.org', pathname: '/learn/python/lecture/Ab12/intro' })).toBe(true);
+        expect(isHtmlMediaPage({ hostname: 'www.coursera.org', pathname: '/learn/python/lecture/Ab12/intro' })).toBe(true);
+        expect(isSupportedVideoPage({ hostname: 'podcast.example', pathname: '/episode' })).toBe(false);
+        expect(isHtmlMediaPage({ hostname: 'podcast.example', pathname: '/episode' })).toBe(false);
+        expect(isSupportedVideoPage({ hostname: 'example.com', pathname: '/blog' })).toBe(false);
     });
 
     it('X 覆盖链接在 isolate 播放器外时提升到当前 post 的最近共同祖先', () => {
@@ -139,40 +225,135 @@ describe('YouTube 视频字幕识别', () => {
     });
 
     it('按播放器中的字幕片段合并文本，并忽略空片段', () => {
-        const segments = [
-            { textContent: '  This is ', contains: () => false },
-            { textContent: 'a test.\n', contains: () => false },
-            { textContent: '', contains: () => false },
-        ];
-        const container = {
-            querySelectorAll: (selector: string) => {
-                expect(selector).toBe(VIDEO_CAPTION_SEGMENT_SELECTOR);
-                return segments;
-            },
-        } as unknown as Element;
+        const {document} = parseHTML('<div id="captions"><span class="ytp-caption-segment">  This is </span><span class="ytp-caption-segment">a test.\n</span><span class="ytp-caption-segment"></span></div>');
+        const container = document.getElementById('captions')!;
+        const query = vi.spyOn(container, 'querySelectorAll');
 
         expect(readVisibleCaptionText(container)).toBe('This is a test.');
+        expect(query).toHaveBeenCalledWith(VIDEO_CAPTION_SEGMENT_SELECTOR);
         expect(readVisibleCaptionText(null)).toBe('');
     });
 
-    it('优先读取叶子字幕片段，避免 YouTube 嵌套节点重复拼接', () => {
-        const child = { textContent: 'A subtitle.', contains: () => false };
-        const parent = { textContent: 'A subtitle.', contains: (node: unknown) => node === child };
-        const container = {
-            querySelectorAll: () => [parent, child],
-        } as unknown as Element;
+    it('保留外层字幕片段的完整文本，避免嵌套节点重复拼接', () => {
+        const {document} = parseHTML('<div id="captions"><span id="outer" class="ytp-caption-segment">Before <i><span class="ytp-caption-segment">A subtitle.</span></i> after.</span></div>');
+        const container = document.getElementById('captions')!;
 
-        expect(readVisibleCaptionText(container)).toBe('A subtitle.');
+        expect(getVisibleCaptionSegments(container)).toEqual([document.getElementById('outer')]);
+        expect(readVisibleCaptionText(container)).toBe('Before A subtitle. after.');
     });
 
     it('存在原生字幕片段时忽略字幕设置等 captions-text 文本', () => {
-        const subtitle = { textContent: 'the axioms and the basics.', contains: () => false };
-        const settings = { textContent: '英语（自动生成）点击 查看设置', contains: () => false };
-        const container = {
-            querySelectorAll: (selector: string) => selector === VIDEO_CAPTION_SEGMENT_SELECTOR ? [subtitle] : [settings],
-        } as unknown as Element;
+        const {document} = parseHTML('<div id="captions"><span id="subtitle" class="ytp-caption-segment">the axioms and the basics.</span><span class="captions-text">英语（自动生成）点击 查看设置</span></div>');
+        const container = document.getElementById('captions')!;
 
+        expect(getVisibleCaptionSegments(container)).toEqual([document.getElementById('subtitle')]);
         expect(readVisibleCaptionText(container)).toBe('the axioms and the basics.');
+    });
+
+    it.each([
+        {count: 10, wrapped: false},
+        {count: 50, wrapped: true},
+        {count: 200, wrapped: false},
+    ])('分离的 $count 个原生片段不执行两两 contains 扫描（wrapper=$wrapped）', ({count, wrapped}) => {
+        const {document} = parseHTML('<div id="captions"></div>');
+        const container = document.getElementById('captions')!;
+        const segments = Array.from({length: count}, (_, index) => {
+            const segment = document.createElement('span');
+            segment.className = 'ytp-caption-segment';
+            segment.textContent = `word-${index}`;
+            if (wrapped) {
+                const wrapper = document.createElement('i');
+                wrapper.appendChild(segment);
+                container.appendChild(wrapper);
+            } else container.appendChild(segment);
+            return segment;
+        });
+        const contains = segments.map(segment => vi.spyOn(segment, 'contains'));
+
+        expect(getVisibleCaptionSegments(container)).toEqual(segments);
+        expect(contains.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(0);
+        expect(readVisibleCaptionText(container)).toBe(segments.map(segment => segment.textContent).join(' '));
+        expect(contains.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(0);
+    });
+
+    it('同一节点后续重挂、跨容器移动与新插入都重新读取当前候选关系', () => {
+        const {document} = parseHTML('<main><div id="captions"><span id="outer" class="ytp-caption-segment">Before <span id="middle" class="ytp-caption-segment">middle <span id="inner" class="ytp-caption-segment">inner</span></span> after.</span></div><div id="other"></div></main>');
+        const container = document.getElementById('captions')!;
+        const other = document.getElementById('other')!;
+        const outer = document.getElementById('outer')!;
+        const middle = document.getElementById('middle')!;
+        const inner = document.getElementById('inner')!;
+
+        expect(getVisibleCaptionSegments(container)).toEqual([outer]);
+        expect(readVisibleCaptionText(container)).toBe('Before middle inner after.');
+        container.appendChild(inner);
+        expect(getVisibleCaptionSegments(container)).toEqual([outer, inner]);
+        expect(readVisibleCaptionText(container)).toBe('Before middle after. inner');
+        other.appendChild(inner);
+        expect(getVisibleCaptionSegments(container)).toEqual([outer]);
+        expect(getVisibleCaptionSegments(other)).toEqual([inner]);
+        middle.appendChild(inner);
+        const added = document.createElement('span');
+        added.className = 'ytp-caption-segment'; added.textContent = 'Added.';
+        container.appendChild(added);
+        expect(getVisibleCaptionSegments(container)).toEqual([outer, added]);
+        expect(readVisibleCaptionText(container)).toBe('Before middle inner after. Added.');
+    });
+
+    it('容器本身与候选集外的祖先不能排除容器内的片段', () => {
+        const {document} = parseHTML('<div class="ytp-caption-segment"><div id="captions" class="ytp-caption-segment"><i><span id="first" class="ytp-caption-segment">First.</span></i><span id="second" class="ytp-caption-segment">Second.</span></div></div>');
+        const container = document.getElementById('captions')!;
+        const expected = [document.getElementById('first'), document.getElementById('second')];
+        expect(getVisibleCaptionSegments(container)).toEqual(expected);
+        expect(readVisibleCaptionText(container)).toBe('First. Second.');
+        container.remove();
+        expect(getVisibleCaptionSegments(container)).toEqual(expected);
+        expect(readVisibleCaptionText(container)).toBe('First. Second.');
+    });
+
+    it('没有原生片段时 fallback 同样保留外层候选，空容器保持为空', () => {
+        const {document} = parseHTML('<div id="captions"><span id="outer" class="captions-text">Before <i><span class="captions-text">fallback</span></i> after.</span><span id="second" class="captions-text">Second.</span></div><div id="empty" class="captions-text"></div>');
+        const container = document.getElementById('captions')!;
+        expect(getVisibleCaptionSegments(container)).toEqual([document.getElementById('outer'), document.getElementById('second')]);
+        expect(readVisibleCaptionText(container)).toBe('Before fallback after. Second.');
+        expect(getVisibleCaptionSegments(document.getElementById('empty')!)).toEqual([]);
+        expect(readVisibleCaptionText(document.getElementById('empty'))).toBe('');
+    });
+
+    it('取得静态节点列表后同步卸载的真实独立片段仍保留文本', () => {
+        const {document} = parseHTML('<div id="captions"><span class="ytp-caption-segment">First.</span><span class="ytp-caption-segment">Second.</span></div>');
+        const container = document.getElementById('captions')!;
+        const segments = Array.from(container.querySelectorAll<HTMLElement>(VIDEO_CAPTION_SEGMENT_SELECTOR));
+        const query = container.querySelectorAll.bind(container);
+        vi.spyOn(container, 'querySelectorAll').mockImplementationOnce((selector: string) => {
+            const result = query(selector);
+            result.forEach(segment => segment.remove());
+            return result;
+        });
+        expect(getVisibleCaptionSegments(container)).toEqual(segments);
+        expect(segments.every(segment => segment.parentElement === null)).toBe(true);
+        expect(getVisibleCaptionSegments(container)).toEqual([]);
+    });
+
+    it('滚动窗口保持每片段几何读取，下一次调用立即采用新裁剪位置', () => {
+        const {document} = parseHTML('<div id="captions"><div class="ytp-caption-window-rollup"><span id="first" class="ytp-caption-segment">First.</span><span id="second" class="ytp-caption-segment">Second.</span></div></div>');
+        const container = document.getElementById('captions')!;
+        const rollup = container.querySelector<HTMLElement>('.ytp-caption-window-rollup')!;
+        const first = document.getElementById('first')!, second = document.getElementById('second')!;
+        let windowTop = 100;
+        const rollupRect = vi.fn(() => ({top: windowTop, bottom: windowTop + 40, height: 40} as DOMRect));
+        const firstRect = vi.fn(() => ({top: 100, bottom: 120, height: 20} as DOMRect));
+        const secondRect = vi.fn(() => ({top: 150, bottom: 170, height: 20} as DOMRect));
+        rollup.getBoundingClientRect = rollupRect;
+        first.getBoundingClientRect = firstRect;
+        second.getBoundingClientRect = secondRect;
+        expect(getVisibleCaptionSegments(container)).toEqual([first]);
+        expect(rollupRect).toHaveBeenCalledOnce();
+        expect(firstRect).toHaveBeenCalledOnce(); expect(secondRect).toHaveBeenCalledOnce();
+        windowTop = 140;
+        expect(getVisibleCaptionSegments(container)).toEqual([second]);
+        expect(rollupRect).toHaveBeenCalledTimes(2);
+        expect(firstRect).toHaveBeenCalledTimes(2); expect(secondRect).toHaveBeenCalledTimes(2);
     });
 
     it('保留播放器菜单需要的三种显示模式，并为服务显示用户可读名称', () => {
@@ -188,9 +369,12 @@ describe('YouTube 视频字幕识别', () => {
         expect(getVideoServiceLabel('microsoft')).toBe('微软翻译');
         expect(getVideoServiceLabel('custom-service')).toBe('custom-service');
         expect(getVideoServiceLabel('custom:team', customProviders)).toBe('团队视频模型');
+        expect(getVideoServiceLabel('composite:team', customProviders, [{id: 'composite:team', name: '团队视频组合', strategy: 'sequential', services: ['microsoft', 'openai'], timeoutMs: 12_000}])).toBe('团队视频组合');
         expect(getVideoPretranslationWindowMs('microsoft')).toBe(10_000);
         expect(getVideoPretranslationWindowMs('openai')).toBe(30_000);
         expect(getVideoPretranslationWindowMs('custom:team', customProviders)).toBe(30_000);
+        expect(getVideoPretranslationWindowMs('composite:team', customProviders, [{id: 'composite:team', name: '团队视频组合', strategy: 'smart', services: ['microsoft', 'custom:team'], timeoutMs: 12_000}])).toBe(30_000);
+        expect(getVideoPretranslationWindowMs('composite:machine', customProviders, [{id: 'composite:machine', name: '机器组合', strategy: 'sequential', services: ['microsoft', 'google'], timeoutMs: 12_000}])).toBe(10_000);
         expect(normalizeVideoSubtitleFontSize(undefined)).toBe(100);
         expect(normalizeVideoSubtitleFontSize(125)).toBe(130);
         expect(normalizeVideoSubtitleFontSize(10)).toBe(80);
@@ -273,6 +457,22 @@ describe('YouTube timedtext MAIN bridge 消息边界', () => {
         responseText,
     };
 
+    it('内嵌播放器只接收同主机与完整路径ID的字幕，查询参数不能冒领其他视频', () => {
+        const valid = new URL('https://www.youtube.com/embed/abcdefghijk?v=other-video');
+        vi.stubGlobal('window', {location: valid});
+        expect(isYouTubeEmbedPage()).toBe(true);
+        expect(isYouTubeVideoPage(valid)).toBe(true);
+        expect(validateYoutubeTimedTextMessage({...payload, url: 'https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=en'}, valid.href)?.cues).toHaveLength(1);
+        expect(validateYoutubeTimedTextMessage({...payload, url: 'https://www.youtube.com/api/timedtext?v=other-video&lang=en'}, valid.href)).toBeNull();
+        for (const href of ['https://youtube.com.evil.test/embed/abcdefghijk', 'https://youtube.com/embed/short-id',
+            'https://youtube.com/embed/abcdefghijk/more', 'https://youtube.com/embed/abcdefghijkl']) {
+            const invalid = new URL(href);
+            expect(isYouTubeEmbedPage(invalid)).toBe(false);
+            expect(validateYoutubeTimedTextMessage(payload, href)).toBeNull();
+        }
+        expect(isYouTubeEmbedPage(new URL('https://m.youtube.com/embed/aB_cD-eF123/'))).toBe(true);
+    });
+
     it('只接收绑定到当前 watch/shorts videoId 的真实 timedtext URL', () => {
         expect(validateYoutubeTimedTextMessage(
             payload,
@@ -286,6 +486,11 @@ describe('YouTube timedtext MAIN bridge 消息边界', () => {
             {...payload, url: 'https://www.youtube.com/api/timedtext?v=short-id&lang=en'},
             'https://www.youtube.com/shorts/short-id',
         )?.cues).toHaveLength(1);
+    });
+
+    it('拒绝超长桥接 URL，保留正常签名参数', () => {
+        expect(validateYoutubeTimedTextMessage({...payload, url: payload.url + '&sig=' + 'x'.repeat(100)}, 'https://www.youtube.com/watch?v=current-video')).not.toBeNull();
+        expect(validateYoutubeTimedTextMessage({...payload, url: payload.url + '&name=' + 'x'.repeat(32_768)}, 'https://www.youtube.com/watch?v=current-video')).toBeNull();
     });
 
     it('拒绝伪造协议、非 timedtext 资源与非播放页消息', () => {

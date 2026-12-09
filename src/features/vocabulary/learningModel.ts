@@ -1,7 +1,7 @@
 /**
  * @file src/features/vocabulary/learningModel.ts
  * 文件职责：定义单词与句子学习收藏的领域数据模型与纯状态算法，复用轻量协议的公共消息合同，覆盖多语种原文、上下文、掌握度、复习队列、会话推进及导入导出。
- * 主要内容：包含收藏与复习扩展类型、导入导出、解释合并与会话 guard；公共状态、选项、响应和消息常量只在 protocol 定义；学习语境复用统一表达匹配，用一个索引和挖空结果选择真实原句，不重复扫描已选语境。
+ * 主要内容：包含收藏与复习扩展类型、导入导出、带平台和原始时间点的视频语境、解释合并与会话 guard；公共合同只在 protocol 定义；学习语境复用统一表达匹配，用一个索引和挖空结果选择真实原句，不重复扫描已选语境。
  * 模块边界：此文件不访问 IndexedDB、浏览器消息或 UI；repository 负责持久化和清洗，protocol 提供公共消息合同，VocabularyBook.vue 只调用这些纯函数驱动学习流程。
  */
 import {createExpressionIndex, matchExpressions, type ExpressionIndex} from './domain/expressionMatcher';
@@ -15,6 +15,8 @@ import {
   type VocabularyScheduledReviewRating,
   type VocabularyListOptions,
   type VocabularyExportOptions,
+  type VocabularyDocumentSource,
+  type VocabularyVideoSource,
 } from './protocol';
 export {VOCABULARY_BOOK_MESSAGE, VOCABULARY_BOOK_CHANGED_MESSAGE};
 export type {
@@ -26,6 +28,8 @@ export type {
   VocabularyBookErrorCode,
   VocabularyBookResponse,
   VocabularyBookChangedMessage,
+  VocabularyDocumentSource,
+  VocabularyVideoSource,
 } from './protocol';
 
 export const VOCABULARY_BOOK_EXPORT_FORMAT = 'fluentread-vocabulary-book' as const;
@@ -77,14 +81,6 @@ function clozeWithIndex(context: string, index: ExpressionIndex): string {
   if (!parts.length) return '';
   parts.push(source.slice(end));
   return parts.join('');
-}
-
-/** 按统一词界挖空真实表达，支持连续中文及假名、组合字符与原文空白。 */
-export function buildVocabularyCloze(context: string, term: string): string {
-  const source = String(context || '');
-  const expression = String(term || '').trim();
-  if (!source || !expression) return '';
-  return clozeWithIndex(source, createExpressionIndex([{id: 'study', term: expression}]));
 }
 
 function studyContextWithCloze(entry: Pick<VocabularyEntry, 'term' | 'contexts'>): {context: VocabularyContext; cloze: string} | undefined {
@@ -149,6 +145,8 @@ export interface VocabularyContext {
   sourceUrl?: string;
   pageTitle?: string;
   capturedAt: number;
+  video?: VocabularyVideoSource;
+  document?: VocabularyDocumentSource;
 }
 
 export interface VocabularyEntry {
@@ -322,6 +320,14 @@ export interface VocabularyRemovalSnapshot {
   reviewLogs: VocabularyReviewLog[];
 }
 
+/** 只向可信扩展设置页展示的撤销票据；正文与复习记录保留在后台数据库。 */
+export type VocabularyUndoRecord = {id: string; createdAt: number; expiresAt: number} & (
+  | {state: 'pending'; snapshot: VocabularyRemovalSnapshot}
+  | {state: 'restored'}
+);
+
+export interface VocabularyUndoTicket {id: string; term: string; createdAt: number; expiresAt: number}
+
 /**
  * 导出中的上下文字段可选：隐私安全导出默认省略页面内容和位置，只保留采集时间。
  */
@@ -330,6 +336,8 @@ export interface VocabularyExportContext {
   text?: string;
   sourceUrl?: string;
   pageTitle?: string;
+  video?: VocabularyVideoSource;
+  document?: VocabularyDocumentSource;
 }
 
 export type VocabularyExportEntry = Omit<VocabularyEntry, 'contexts'> & {
@@ -363,6 +371,8 @@ export type VocabularyGetByTermRequest = {
 } & ({ term: string; word?: never } | { word: string; term?: never });
 
 export type VocabularyBookRequest =
+  | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'getRevision' }
+  | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'getBatch'; ids: string[] }
   | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'list'; options?: VocabularyListOptions }
   | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'get'; entryId: string }
   | VocabularyGetByTermRequest
@@ -378,7 +388,9 @@ export type VocabularyBookRequest =
   | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'relearn'; entryId: string }
   | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'getReviewLogs'; entryId: string }
   | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'remove'; entryId: string }
-  | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'removeWithSnapshot'; entryId: string }
+  | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'removeWithUndo'; entryId: string }
+  | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'listUndo' }
+  | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'restoreUndo' | 'discardUndo'; undoId: string }
   | { type: typeof VOCABULARY_BOOK_MESSAGE; action: 'clear' }
   | {
       type: typeof VOCABULARY_BOOK_MESSAGE;

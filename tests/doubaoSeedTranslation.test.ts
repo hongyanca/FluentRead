@@ -1,3 +1,4 @@
+import {withProviderSnapshot} from './helpers/providerSnapshot';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 const {config} = vi.hoisted(() => ({config: {} as Record<string, any>}));
@@ -118,13 +119,15 @@ describe('OpenAI Responses 协议共享工具', () => {
 });
 
 describe('Doubao-Seed-Translation provider', () => {
-    it('构造 Responses API 的 translation_options 载荷，自动源语言时省略 source_language', () => {
+    it('构造 Responses API 的 translation_options 载荷，自动源语言时省略 source_language 并强制非流式', () => {
         expect(buildDoubaoSeedTranslationRequestBody('hello', 'zh', undefined, 'm')).toEqual({
             model: 'm',
+            stream: false,
             input: [{role: 'user', content: [{type: 'input_text', text: 'hello', translation_options: {target_language: 'zh'}}]}],
         });
-        expect(buildDoubaoSeedTranslationRequestBody('hello', 'zh', 'en', 'm', '{"thinking":{"type":"disabled"}}'))
-            .toMatchObject({thinking: {type: 'disabled'}});
+        const merged = buildDoubaoSeedTranslationRequestBody('hello', 'zh', 'en', 'm', '{"thinking":{"type":"disabled"},"stream":true,"stream_options":{"include_usage":true}}');
+        expect(merged).toMatchObject({thinking: {type: 'disabled'}, stream: false});
+        expect(merged).not.toHaveProperty('stream_options');
         expect(buildDoubaoSeedTranslationRequestBody('hello', 'zh', 'en', 'm').input[0].content[0].translation_options)
             .toEqual({source_language: 'en', target_language: 'zh'});
     });
@@ -138,30 +141,65 @@ describe('Doubao-Seed-Translation provider', () => {
 
     it('发出带 Bearer 的 Responses 请求并返回译文', async () => {
         respond(responsesBody('你好', {input_tokens: 12, output_tokens: 3, total_tokens: 15}));
-        const signal = new AbortController().signal;
+        const controller = new AbortController();
 
-        await expect(doubaoSeedTranslation({origin: 'hello', abortSignal: signal} as any)).resolves.toBe('你好');
+        await expect(doubaoSeedTranslation(withProviderSnapshot({origin: 'hello', abortSignal: controller.signal} as any, config))).resolves.toBe('你好');
 
         const call = lastCall();
         expect(call.url).toBe(ARK_RESPONSES_URL);
         expect(call.headers.get('Authorization')).toBe('Bearer ark-key');
         expect(call.headers.get('Content-Type')).toBe('application/json');
-        expect(call.signal).toBe(signal);
+        expect(call.signal).toBeInstanceOf(AbortSignal);
+        expect(call.signal?.aborted).toBe(false);
         expect(call.body).toEqual({
             model: DOUBAO_SEED_TRANSLATION_MODEL_ID,
+            stream: false,
             input: [{role: 'user', content: [{type: 'input_text', text: 'hello', translation_options: {target_language: 'zh'}}]}],
         });
+    });
+
+    it('拒绝未完整完成的 Responses 响应并支持超时与取消', async () => {
+        for (const bad of [
+            {...responsesBody('部分'), error: {code: 'bad'}},
+            {...responsesBody('部分'), incomplete_details: {reason: 'max_output_tokens'}},
+            {...responsesBody('部分'), status: 'incomplete'},
+            {id: 'r', status: 'completed', output: [{type: 'message', content: [{type: 'refusal', refusal: 'no'}]}]},
+        ]) {
+            respond(bad);
+            await expect(doubaoSeedTranslation(withProviderSnapshot({origin: 'hello'} as any, config)))
+                .rejects.toMatchObject({kind: 'response', retryable: false, statusCode: 200});
+        }
+        vi.useFakeTimers();
+        try {
+            fetchMock.mockImplementation((_input, init) => new Promise((_, reject) => init!.signal!.addEventListener('abort',
+                () => reject(new DOMException('aborted', 'AbortError')), {once: true})));
+            const pending = doubaoSeedTranslation(withProviderSnapshot({origin: 'hello', requestTimeoutMs: 50} as any, config)).catch(err => err);
+            await vi.advanceTimersByTimeAsync(50);
+            await expect(pending).resolves.toMatchObject({name: 'TimeoutError', kind: 'timeout', retryable: true});
+        } finally {
+            vi.useRealTimers();
+        }
+        const abort = new AbortController();
+        fetchMock.mockImplementation(async () => new Response(new ReadableStream<Uint8Array>({
+            pull(stream) {
+                abort.abort();
+                stream.enqueue(new TextEncoder().encode(JSON.stringify(responsesBody('迟到'))));
+                stream.close();
+            },
+        }, {highWaterMark: 0})));
+        await expect(doubaoSeedTranslation(withProviderSnapshot({origin: 'hello', abortSignal: abort.signal} as any, config)))
+            .rejects.toMatchObject({name: 'AbortError'});
     });
 
     it('显式源语言随请求发出，源语言与目标语言相同时直接返回原文', async () => {
         Object.assign(config, {from: 'en', to: 'zh-Hant'});
         respond(responsesBody('你好'));
-        await expect(doubaoSeedTranslation({origin: 'hello'} as any)).resolves.toBe('你好');
+        await expect(doubaoSeedTranslation(withProviderSnapshot({origin: 'hello'} as any, config))).resolves.toBe('你好');
         expect(lastCall().body.input[0].content[0].translation_options)
             .toEqual({source_language: 'en', target_language: 'zh-Hant'});
 
         Object.assign(config, {from: 'zh-Hans', to: 'zh-CN'});
-        await expect(doubaoSeedTranslation({origin: '你好'} as any)).resolves.toBe('你好');
+        await expect(doubaoSeedTranslation(withProviderSnapshot({origin: '你好'} as any, config))).resolves.toBe('你好');
         expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
@@ -171,38 +209,38 @@ describe('Doubao-Seed-Translation provider', () => {
             return json(responsesBody(`译:${text}`));
         });
 
-        await expect(doubaoSeedTranslation({origin: ['a', 'b']} as any)).resolves.toEqual(['译:a', '译:b']);
+        await expect(doubaoSeedTranslation(withProviderSnapshot({origin: ['a', 'b']} as any, config))).resolves.toEqual(['译:a', '译:b']);
         expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 
     it('拒绝不支持的目标语言与未配置的模型，不发出请求', async () => {
         Object.assign(config, {to: 'he'});
-        await expect(doubaoSeedTranslation({origin: 'hello'} as any)).rejects.toThrow('不支持该目标语言');
+        await expect(doubaoSeedTranslation(withProviderSnapshot({origin: 'hello'} as any, config))).rejects.toThrow('不支持该目标语言');
 
         Object.assign(config, {to: 'zh-Hans', model: {[services.doubao]: ''}});
-        await expect(doubaoSeedTranslation({origin: 'hello'} as any)).rejects.toThrow('模型尚未配置');
+        await expect(doubaoSeedTranslation(withProviderSnapshot({origin: 'hello'} as any, config))).rejects.toThrow('模型尚未配置');
         expect(fetchMock).not.toHaveBeenCalled();
     });
 
     it('HTTP 失败与缺少输出文本都抛出可读错误', async () => {
         respond({error: {message: 'bad model'}}, {status: 400});
-        await expect(doubaoSeedTranslation({origin: 'hello'} as any)).rejects.toThrow('火山方舟翻译请求失败: 400');
+        await expect(doubaoSeedTranslation(withProviderSnapshot({origin: 'hello'} as any, config))).rejects.toThrow('火山方舟翻译请求失败: 400');
 
         respond({id: 'resp_2', output: []});
-        await expect(doubaoSeedTranslation({origin: 'hello'} as any)).rejects.toThrow('缺少 Responses API 输出文本');
+        await expect(doubaoSeedTranslation(withProviderSnapshot({origin: 'hello'} as any, config))).rejects.toThrow('缺少 Responses API 输出文本');
 
         fetchMock.mockImplementation(async () => new Response('not json', {status: 200}));
-        await expect(doubaoSeedTranslation({origin: 'hello'} as any)).rejects.toThrow('火山方舟返回的不是有效 JSON');
+        await expect(doubaoSeedTranslation(withProviderSnapshot({origin: 'hello'} as any, config))).rejects.toThrow('火山方舟返回的不是有效 JSON');
     });
 
     it('注册表按生效模型分流：翻译模型走 Responses，其余模型仍走 chat/completions', async () => {
         respond(responsesBody('你好'));
-        await expect(translationProviderRegistry[services.doubao]({origin: 'hello'})).resolves.toBe('你好');
+        await expect(translationProviderRegistry[services.doubao](withProviderSnapshot({origin: 'hello'}, config))).resolves.toBe('你好');
         expect(lastCall().url).toBe(ARK_RESPONSES_URL);
 
         Object.assign(config, {model: {[services.doubao]: 'doubao-seed-1-6-250615'}});
         respond({choices: [{message: {role: 'assistant', content: '你好'}, finish_reason: 'stop'}]});
-        await expect(translationProviderRegistry[services.doubao]({origin: 'hello'})).resolves.toBe('你好');
+        await expect(translationProviderRegistry[services.doubao](withProviderSnapshot({origin: 'hello'}, config))).resolves.toBe('你好');
         expect(lastCall().url).toBe('https://ark.cn-beijing.volces.com/api/v3/chat/completions');
     });
 });

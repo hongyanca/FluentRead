@@ -1,6 +1,6 @@
 ---
 title: Support FluentRead
-description: Support the FluentRead open-source project through WeChat Support or Ko-fi.
+description: Support FluentRead's continued open-source development through sponsorship, WeChat Support, or Ko-fi.
 ---
 
 <script setup>
@@ -9,10 +9,25 @@ import SupportOptions from '../../.vitepress/theme/SupportOptions.vue'
 
 # Support FluentRead
 
-FluentRead is an open-source project whose continued development is made possible by the generous support of its community. The project is licensed under GPL-3.0. Thank you for supporting its development and maintenance through feedback, code, documentation, or financial contributions.
+FluentRead is free and open-source under GPL-3.0 with zero paywalls. Support ongoing development through team sponsorship or voluntary contributions below, or anytime via the **Sponsor** button in the popup header.
 
 <SupportOptions en />
 
-To contribute to development, visit [GitHub](https://github.com/FluentRead/FluentRead). For help with the extension, [report an issue](https://github.com/FluentRead/FluentRead/issues).
+## Team sponsorship {#sponsorship}
 
-In the extension settings, “About FluentRead” uses one card for the introduction, version, website, documentation, source code, feedback, and support links. Click “Official website” or the brand icon or name in the upper-left corner to open the [FluentRead website](https://read.thinkstu.com) in a new tab. Click the WeChat support code to view the original image.
+Sponsors can showcase their brand name or logo, a short tagline, and a website link on our website and GitHub README. Every placement is clearly labeled as sponsorship, with duration and details agreed together.
+
+To discuss sponsorship, email [**a1914493943@gmail.com**](mailto:a1914493943@gmail.com?subject=FluentRead%20sponsorship) or [**1914493943@qq.com**](mailto:1914493943@qq.com?subject=FluentRead%20sponsorship), or [**scan the QR code to add us on WeChat**](/support/wechat-contact.jpg). Please include your project name, website, and preferred collaboration format.
+
+## Individual support
+
+Voluntary contributions through WeChat Support or Ko-fi above help sustain everyday maintenance. Every FluentRead feature stays open source and free for everyone.
+
+<div class="doc-next">
+  <p class="doc-next-label">Continue reading</p>
+  <div class="doc-next-links">
+    <a href="/en/guide/getting-started">Quick start →</a>
+    <a href="/en/guide/privacy">Privacy policy →</a>
+    <a href="/en/guide/faq">FAQ →</a>
+  </div>
+</div>
